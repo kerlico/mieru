@@ -32,7 +32,8 @@ public:
     ~MieruInbound();
 
     bool listen(const std::string& address, uint16_t port);
-    void add_user(const MieruAccount& account);
+    bool add_user(const MieruAccount& account);
+    bool remove_user(const std::string& email);
 
 private:
     void serve();
@@ -47,8 +48,13 @@ private:
     std::thread accept_thread_;
     bool stopping_{false};
     std::mutex users_mutex_;
-    // user-hint (4 bytes) -> (username, hashed password)
-    std::map<std::vector<uint8_t>, std::pair<std::string, std::vector<uint8_t>>> by_hint_;
+    struct StoredUser {
+        std::string email;
+        std::string username;
+        std::vector<uint8_t> hashed_password;
+    };
+    // email -> user entry
+    std::map<std::string, StoredUser> users_;
 };
 
 }  // namespace kerlico

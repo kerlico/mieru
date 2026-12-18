@@ -260,18 +260,18 @@ MieruInbound::~MieruInbound() {
     if (accept_thread_.joinable()) accept_thread_.join();
 }
 
-void MieruInbound::add_user(const MieruAccount& account) {
+bool MieruInbound::add_user(const MieruAccount& account) {
+    if (account.username.empty() || account.password.empty()) return false;
+    std::string key = account.email.empty() ? account.username : account.email;
     auto hashed = m::hash_password(account.password, account.username);
-    // The user hint for discovery: the first 4 bytes of sha256(username) —
-    // clients replace nonce[20..24] with sha256(username||nonce[0..16])[0..4],
-    // so the server registry can't index by hint alone; it indexes by the
-    // username hash prefix and verifies after decrypt.
-    std::vector<uint8_t> hint_input(account.username.begin(), account.username.end());
-    std::vector<uint8_t> digest(SHA256_DIGEST_LENGTH);
-    SHA256(hint_input.data(), hint_input.size(), digest.data());
-    std::vector<uint8_t> hint(digest.begin(), digest.begin() + 4);
     std::lock_guard<std::mutex> lock(users_mutex_);
-    by_hint_[hint] = {account.username, hashed};
+    users_[key] = StoredUser{key, account.username, std::move(hashed)};
+    return true;
+}
+
+bool MieruInbound::remove_user(const std::string& email) {
+    std::lock_guard<std::mutex> lock(users_mutex_);
+    return users_.erase(email) > 0;
 }
 
 bool MieruInbound::listen(const std::string& address, uint16_t port) {
@@ -316,25 +316,29 @@ void MieruInbound::handle_connection(int fd) {
         return;
     }
 
-    // Stateless discovery: try every user's three timeSalt keys.
+    // Stateless discovery: verify 4-byte nonce user hint first, then try three timeSalt keys.
     std::vector<uint8_t> meta_plain;
     std::string username;
+    std::string user_email;
     std::vector<uint8_t> session_key;
     {
         std::lock_guard<std::mutex> lock(users_mutex_);
         auto salts = m::time_salts(unix_now());
-        for (const auto& [hint, user] : by_hint_) {
-            // The client overwrites the nonce hint bytes, so the registry
-            // hint cannot index the wire; try every user.
-            (void)hint;
+        for (const auto& [email_key, user] : users_) {
+            std::vector<uint8_t> probe_nonce = nonce;
+            m::apply_user_hint(probe_nonce, user.username);
+            if (std::memcmp(probe_nonce.data() + 20, nonce.data() + 20, 4) != 0) {
+                continue;
+            }
             for (const auto& salt : salts) {
-                auto key = m::derive_key(user.second, salt);
+                auto key = m::derive_key(user.hashed_password, salt);
                 Aead attempt(key);
                 if (attempt.open(nonce.data(),
                                  std::vector<uint8_t>(meta_sealed,
                                                       meta_sealed + sizeof meta_sealed),
                                  meta_plain)) {
-                    username = user.first;
+                    username = user.username;
+                    user_email = user.email;
                     session_key = key;
                     break;
                 }
@@ -412,7 +416,7 @@ void MieruInbound::handle_connection(int fd) {
         return;
     }
 
-    Handoff flow{tag_, username, *destination, stream};
+    Handoff flow{tag_, user_email, *destination, stream};
     std::vector<Rule> no_rules;
     outbound_.dispatch(std::move(flow), no_rules, OutboundChoice::Default, stats_,
                        std::nullopt);
