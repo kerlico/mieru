@@ -1,9 +1,10 @@
 add_library(kerlico-mieru STATIC
   mieru.cpp
+  inbound.cpp
 )
 target_link_libraries(kerlico-mieru
   PUBLIC kerlico-core
-  PRIVATE kerlico-crypto pthread)
+  PRIVATE kerlico-crypto pthread kerlico-outbound)
 target_include_directories(kerlico-mieru
   PUBLIC ${CMAKE_SOURCE_DIR}/third_party/boringssl/include
   PUBLIC ${CMAKE_SOURCE_DIR}/src)
@@ -11,3 +12,7 @@ target_include_directories(kerlico-mieru
 add_executable(mieru_tests tests/mieru.cpp)
 target_link_libraries(mieru_tests PRIVATE kerlico-mieru kerlico-crypto)
 add_test(NAME mieru COMMAND mieru_tests)
+
+add_executable(mieru_inbound_tests tests/inbound.cpp)
+target_link_libraries(mieru_inbound_tests PRIVATE kerlico-mieru kerlico-crypto kerlico-outbound kerlico-core)
+add_test(NAME mieru_inbound COMMAND mieru_inbound_tests)

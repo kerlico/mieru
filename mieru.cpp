@@ -11,37 +11,36 @@ namespace kerlico::mieru {
 
 namespace {
 
-// PBKDF2-HMAC-SHA256 with an explicit iteration count, built on the
-// BoringSSL HKDF primitives (extract + expand with a counter).
+// Standard PBKDF2-HMAC-SHA256: U1 = HMAC(P, salt || BE32(block)),
+// Ui = HMAC(P, U(i-1)); T = U1 ^ U2 ^ ... ^ U(iterations).
 void pbkdf2_hmac_sha256(const uint8_t* password, size_t password_len,
                         const uint8_t* salt, size_t salt_len, uint64_t iterations,
                         size_t out_len, uint8_t* out) {
-    // PRK = HMAC-SHA256(salt, password)
-    uint8_t prk[SHA256_DIGEST_LENGTH];
-    unsigned prk_len = 0;
-    HMAC(EVP_sha256(), salt, int(salt_len), password, password_len, prk, &prk_len);
-
-    // T(i) = HMAC-SHA256(PRK, T(i-1) || BE32(i)), T(0) = empty
-    uint8_t block[SHA256_DIGEST_LENGTH];
     size_t done = 0;
-    uint32_t counter = 1;
+    uint32_t block_index = 1;
     while (done < out_len) {
-        uint8_t input[SHA256_DIGEST_LENGTH + 4];
-        size_t input_len = 0;
-        if (counter > 1) {
-            std::memcpy(input, block, SHA256_DIGEST_LENGTH);
-            input_len = SHA256_DIGEST_LENGTH;
+        // U1 = HMAC(P, salt || BE32(block_index))
+        std::vector<uint8_t> first(salt, salt + salt_len);
+        first.push_back(uint8_t(block_index >> 24));
+        first.push_back(uint8_t(block_index >> 16));
+        first.push_back(uint8_t(block_index >> 8));
+        first.push_back(uint8_t(block_index));
+        uint8_t u[SHA256_DIGEST_LENGTH];
+        unsigned u_len = 0;
+        HMAC(EVP_sha256(), password, int(password_len), first.data(), first.size(), u,
+             &u_len);
+        uint8_t t[SHA256_DIGEST_LENGTH];
+        std::memcpy(t, u, sizeof t);
+
+        for (uint64_t i = 1; i < iterations; ++i) {
+            unsigned len = 0;
+            HMAC(EVP_sha256(), password, int(password_len), u, sizeof u, u, &len);
+            for (size_t j = 0; j < sizeof t; ++j) t[j] ^= u[j];
         }
-        input[input_len++] = uint8_t(counter >> 24);
-        input[input_len++] = uint8_t(counter >> 16);
-        input[input_len++] = uint8_t(counter >> 8);
-        input[input_len++] = uint8_t(counter);
-        unsigned block_len = 0;
-        HMAC(EVP_sha256(), prk, sizeof prk, input, input_len, block, &block_len);
         size_t take = std::min(out_len - done, size_t(SHA256_DIGEST_LENGTH));
-        std::memcpy(out + done, block, take);
+        std::memcpy(out + done, t, take);
         done += take;
-        counter += 1;
+        block_index += 1;
     }
 }
 
