@@ -2,6 +2,7 @@
 // official formulas and test vectors (enfein/mieru pkg/cipher, pkg/protocol).
 
 #include "../mieru.hpp"
+#include "../bbr.hpp"
 
 #include <cassert>
 #include <cstdio>
@@ -223,6 +224,73 @@ int main() {
         assert(decoded->extracted_length == le.extracted_length);
         assert(decoded->mask_rotation == le.mask_rotation);
         assert(decoded->payload_length == le.payload_length);
+    }
+
+    // User-space UdpBbr congestion controller + pacer tests:
+    //   - Startup -> Drain -> ProbeBW state transitions on steady 10 MiB/s link
+    //   - Random packet loss (`on_loss()`) does NOT halve cwnd or btl_bw
+    //   - 10s min_rtt expiry triggers ProbeRTT (min cwnd) and exits back to ProbeBW
+    //   - Consecutive timeouts (>=4) clamp cwnd safely and recover on next ACK
+    //   - Pacing slots space packets smoothly according to pacing_rate_bps()
+    {
+        UdpBbr bbr(/*mss=*/1280);
+        auto t = std::chrono::steady_clock::now();
+        assert(bbr.state() == UdpBbr::State::Startup);
+
+        // Simulate 6 RTT rounds at ~10 MiB/s, 40ms RTT -> enters Drain -> ProbeBW.
+        const int64_t rtt_us = 40'000;
+        const size_t bytes_per_round = 400 * 1024;  // 400 KiB / 40ms = 10 MiB/s
+        for (int round = 0; round < 7; ++round) {
+            auto stamp = bbr.on_send(t, bytes_per_round);
+            t += std::chrono::microseconds(rtt_us);
+            bbr.on_ack(t, bytes_per_round, stamp, rtt_us, /*inflight=*/bytes_per_round / 2);
+        }
+        assert(bbr.has_bandwidth_sample());
+        assert(bbr.has_min_rtt());
+        assert(bbr.min_rtt_us() == rtt_us);
+        assert(bbr.btl_bw_bps() > 8.0 * 1024.0 * 1024.0);
+        assert(bbr.state() == UdpBbr::State::ProbeBW);
+
+        const size_t cwnd_before_loss = bbr.cwnd_segments();
+        const double bw_before_loss = bbr.btl_bw_bps();
+        assert(cwnd_before_loss > UdpBbr::kMinCwndSegs);
+
+        // Loss resilience: 10 random packet losses MUST NOT halve cwnd or btl_bw.
+        for (int i = 0; i < 10; ++i) bbr.on_loss();
+        assert(bbr.cwnd_segments() == cwnd_before_loss);
+        assert(bbr.btl_bw_bps() == bw_before_loss);
+
+        // Pacing slot advances monotonically by ~wire_bytes / pacing_rate_bps.
+        auto slot1 = bbr.reserve_pacing_slot(t, 1280);
+        auto slot2 = bbr.reserve_pacing_slot(t, 1280);
+        assert(slot2 > slot1);
+
+        // 4+ consecutive RTO timeouts clamp cwnd to kMinCwndSegs; next ACK recovers it.
+        for (int i = 0; i < 4; ++i) bbr.on_timeout();
+        assert(bbr.cwnd_segments() == UdpBbr::kMinCwndSegs);
+        {
+            auto stamp = bbr.on_send(t, bytes_per_round);
+            t += std::chrono::microseconds(rtt_us);
+            bbr.on_ack(t, bytes_per_round, stamp, rtt_us, bytes_per_round / 2);
+        }
+        assert(bbr.cwnd_segments() > UdpBbr::kMinCwndSegs);
+
+        // After 10s without a fresher min_rtt, enters ProbeRTT and exits after 200ms.
+        t += std::chrono::seconds(11);
+        {
+            auto stamp = bbr.on_send(t, bytes_per_round);
+            t += std::chrono::microseconds(rtt_us);
+            bbr.on_ack(t, bytes_per_round, stamp, rtt_us + 5000, bytes_per_round / 2);
+        }
+        assert(bbr.state() == UdpBbr::State::ProbeRTT);
+        assert(bbr.cwnd_segments() == UdpBbr::kMinCwndSegs);
+        t += std::chrono::milliseconds(250);
+        {
+            auto stamp = bbr.on_send(t, bytes_per_round);
+            t += std::chrono::microseconds(rtt_us);
+            bbr.on_ack(t, bytes_per_round, stamp, rtt_us, bytes_per_round / 2);
+        }
+        assert(bbr.state() == UdpBbr::State::ProbeBW);
     }
 
     std::printf("mieru crypto tests ok\n");

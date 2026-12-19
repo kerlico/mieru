@@ -1,4 +1,6 @@
 #include "inbound.hpp"
+#include "bbr.hpp"
+#include "../../core/socket_tune.hpp"
 
 #include <openssl/rand.h>
 
@@ -99,14 +101,14 @@ int send_flags() {
 }
 
 void set_socket_common(int fd, bool is_tcp) {
+    if (is_tcp) {
+        kerlico::tune_tcp_socket(fd);
+        return;
+    }
 #ifdef SO_NOSIGPIPE
     int one = 1;
     ::setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
 #endif
-    if (is_tcp) {
-        int nodelay = 1;
-        ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
-    }
 }
 
 std::string strip_brackets(const std::string& host) {
@@ -733,7 +735,8 @@ public:
           user_email_(std::move(user_email)),
           user_gen_(std::move(user_gen)),
           key_(std::move(key)),
-          aead_(key_) {}
+          aead_(key_),
+          bbr_(max_fragment_payload(is_tcp, mtu)) {}
 
     uint32_t id() const { return session_id_; }
     const PeerKey& peer() const { return peer_; }
@@ -946,10 +949,12 @@ private:
         uint8_t protocol{};
         uint8_t fragment{};
         std::vector<uint8_t> payload;
+        size_t wire_bytes{0};
         std::chrono::steady_clock::time_point sent_at{};
         std::chrono::milliseconds rto{200};
         uint8_t tx_count{1};
         uint8_t ack_count{0};
+        m::UdpBbr::SendStamp bbr_stamp{};
     };
 
     struct RetxItem {
@@ -1018,6 +1023,10 @@ private:
         }
         const auto now = std::chrono::steady_clock::now();
         bool acked_any = false;
+        size_t acked_wire_bytes = 0;
+        int64_t best_rtt_us = 0;
+        m::UdpBbr::SendStamp latest_stamp{};
+        bool have_stamp = false;
         for (auto it = flights_.begin(); it != flights_.end();) {
             uint32_t seq = it->first;
             if (seq_lt(seq, unack) && it->second.protocol != m::CloseSessionRequest) {
@@ -1026,7 +1035,18 @@ private:
                                              now - it->second.sent_at)
                                              .count();
                     update_rtt_locked(elapsed_us);
+                    if (best_rtt_us == 0 || elapsed_us < best_rtt_us) {
+                        best_rtt_us = std::max<int64_t>(elapsed_us, 1);
+                    }
                 }
+                if (inflight_bytes_ >= it->second.wire_bytes) {
+                    inflight_bytes_ -= it->second.wire_bytes;
+                } else {
+                    inflight_bytes_ = 0;
+                }
+                acked_wire_bytes += it->second.wire_bytes;
+                latest_stamp = it->second.bbr_stamp;
+                have_stamp = true;
                 acked_any = true;
                 it = flights_.erase(it);
             } else {
@@ -1034,6 +1054,9 @@ private:
             }
         }
         if (acked_any) {
+            if (!is_tcp_ && have_stamp && acked_wire_bytes > 0) {
+                bbr_.on_ack(now, acked_wire_bytes, latest_stamp, best_rtt_us, inflight_bytes_);
+            }
             last_close_progress_ = now;
             send_cv_.notify_all();
         }
@@ -1048,6 +1071,7 @@ private:
                 it->second.tx_count += 1;
                 it->second.sent_at = now;
                 it->second.rto = packet_tx_timeout(base_rto_locked(), it->second.tx_count);
+                bbr_.on_loss();
                 early_due.push_back(RetxItem{it->first, it->second.protocol, it->second.fragment,
                                              it->second.payload});
             }
@@ -1118,7 +1142,9 @@ private:
 
     uint32_t next_send_{0};
     std::map<uint32_t, Flight> flights_;
+    size_t inflight_bytes_{0};
     size_t pending_tx_{0};
+    m::UdpBbr bbr_;
     bool has_rtt_{false};
     int64_t srtt_us_{0};
     int64_t rttvar_us_{0};
@@ -1919,14 +1945,21 @@ bool MieruSession::emit_segment(uint8_t proto, uint32_t seq, uint8_t fragment,
         }
 
         if (track_flight && !is_tcp_) {
+            const auto now = std::chrono::steady_clock::now();
+            const size_t wire_bytes =
+                m::NONCE_LEN + m::METADATA_LEN + m::TAG_LEN + pad.prefix_len +
+                (payload_len > 0 ? (payload_len + m::TAG_LEN) : 0) + pad.suffix_len;
             Flight f;
             f.protocol = proto;
             f.fragment = fragment;
             if (payload_len > 0) f.payload.assign(payload, payload + payload_len);
-            f.sent_at = std::chrono::steady_clock::now();
+            f.wire_bytes = wire_bytes;
+            f.sent_at = now;
             f.rto = packet_tx_timeout(base_rto_locked(), 1);
             f.tx_count = 1;
             f.ack_count = 0;
+            f.bbr_stamp = bbr_.on_send(now, inflight_bytes_);
+            inflight_bytes_ += wire_bytes;
             flights_[seq] = std::move(f);
         }
     }
@@ -1940,7 +1973,14 @@ bool MieruSession::emit_segment(uint8_t proto, uint32_t seq, uint8_t fragment,
     if (st != MieruLink::SendStatus::Ok) {
         if (track_flight && !is_tcp_) {
             std::lock_guard<std::mutex> lock(mutex_);
-            flights_.erase(seq);
+            if (auto it = flights_.find(seq); it != flights_.end()) {
+                if (inflight_bytes_ >= it->second.wire_bytes) {
+                    inflight_bytes_ -= it->second.wire_bytes;
+                } else {
+                    inflight_bytes_ = 0;
+                }
+                flights_.erase(it);
+            }
         }
         return false;
     }
@@ -2005,9 +2045,26 @@ bool MieruSession::write_app(const uint8_t* data, size_t len) {
                                 return true;
                             }
                             if (peer_window_ == 0) return false;
-                            return flights_.size() < static_cast<size_t>(peer_window_);
+                            size_t effective_win =
+                                std::min<size_t>(peer_window_, bbr_.cwnd_segments());
+                            if (effective_win == 0) effective_win = 1;
+                            return flights_.size() < effective_win;
                         });
                     if (!ok) return false;
+                    if (closed_.load(std::memory_order_acquire) || aborted_ || write_closed_) {
+                        return false;
+                    }
+                    // Smooth user-space BBR packet pacing (non-blocking wake on close).
+                    const auto now = std::chrono::steady_clock::now();
+                    const size_t approx_wire =
+                        m::NONCE_LEN + m::METADATA_LEN + m::TAG_LEN + chunk_len + m::TAG_LEN;
+                    const auto send_at = bbr_.reserve_pacing_slot(now, approx_wire);
+                    if (send_at > now + std::chrono::microseconds(50)) {
+                        send_cv_.wait_until(lock, send_at, [&] {
+                            return closed_.load(std::memory_order_acquire) || aborted_ ||
+                                   write_closed_;
+                        });
+                    }
                 }
                 if (closed_.load(std::memory_order_acquire) || aborted_ || write_closed_) {
                     return false;
@@ -2050,6 +2107,7 @@ void MieruSession::finalize_close_session() {
         write_closed_ = true;
         closing_ = false;
         flights_.clear();
+        inflight_bytes_ = 0;
     }
     cv_.notify_all();
     send_cv_.notify_all();
@@ -2139,6 +2197,7 @@ void MieruSession::mark_link_dead() {
         write_closed_ = true;
         closing_ = false;
         flights_.clear();
+        inflight_bytes_ = 0;
     }
     cv_.notify_all();
     send_cv_.notify_all();
@@ -2399,6 +2458,7 @@ void MieruSession::tick_udp() {
                     fl.tx_count += 1;
                     fl.sent_at = now;
                     fl.rto = packet_tx_timeout(base_rto, fl.tx_count);
+                    bbr_.on_timeout();
                     due.push_back(RetxItem{seq, fl.protocol, fl.fragment, fl.payload});
                 }
             }
