@@ -26,6 +26,7 @@
 #include <mutex>
 #include <netinet/in.h>
 #include <poll.h>
+#include <set>
 #include <sys/random.h>
 #include <sys/socket.h>
 #include <thread>
@@ -1239,6 +1240,347 @@ int main() {
             stop_sink.store(true, std::memory_order_release);
             ::close(cfd);
             sink_thread.join();
+        }
+
+        // 7e. Upstream enfein/mieru#332 (bc0d46c5 + 44524e35):
+        //     256 KiB upload over UDP with ~1 in 12 data datagrams dropped, closed
+        //     immediately after the final write. All 262,144 bytes MUST arrive intact
+        //     (no short EOF / data loss), and CloseSessionRequest MUST wait until
+        //     all prior data segments have been acknowledged.
+        {
+            // Target TCP collector that reads until EOF and records exact bytes received.
+            int col_lfd = ::socket(AF_INET, SOCK_STREAM, 0);
+            assert(col_lfd >= 0);
+            int yes = 1;
+            ::setsockopt(col_lfd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+            sockaddr_in col_addr{};
+            col_addr.sin_family = AF_INET;
+            col_addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            assert(::bind(col_lfd, reinterpret_cast<sockaddr*>(&col_addr), sizeof(col_addr)) == 0);
+            assert(::listen(col_lfd, 4) == 0);
+            socklen_t col_len = sizeof(col_addr);
+            assert(::getsockname(col_lfd, reinterpret_cast<sockaddr*>(&col_addr), &col_len) == 0);
+            uint16_t col_port = ntohs(col_addr.sin_port);
+
+            std::vector<uint8_t> collected;
+            std::atomic<bool> col_done{false};
+            std::thread col_thread([col_lfd, &collected, &col_done]() {
+                int cfd = ::accept(col_lfd, nullptr, nullptr);
+                if (cfd >= 0) {
+                    uint8_t b[8192];
+                    for (;;) {
+                        ssize_t n = ::recv(cfd, b, sizeof(b), 0);
+                        if (n <= 0) break;
+                        collected.insert(collected.end(), b, b + n);
+                    }
+                    ::close(cfd);
+                }
+                ::close(col_lfd);
+                col_done.store(true, std::memory_order_release);
+            });
+
+            // Lossy UDP relay dropping 1 in 12 client->server data packets (first time each
+            // seq is seen, plus never dropping ACKs or CloseSessionRequest).
+            int pfd = ::socket(AF_INET, SOCK_DGRAM, 0);
+            assert(pfd >= 0);
+            sockaddr_in paddr{};
+            paddr.sin_family = AF_INET;
+            paddr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            assert(::bind(pfd, reinterpret_cast<sockaddr*>(&paddr), sizeof(paddr)) == 0);
+            socklen_t plen = sizeof(paddr);
+            assert(::getsockname(pfd, reinterpret_cast<sockaddr*>(&paddr), &plen) == 0);
+            uint16_t lossy_port = ntohs(paddr.sin_port);
+
+            int sfd = ::socket(AF_INET, SOCK_DGRAM, 0);
+            assert(sfd >= 0);
+            sockaddr_in srv{};
+            srv.sin_family = AF_INET;
+            srv.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            srv.sin_port = htons(mieru_udp_port);
+            assert(::connect(sfd, reinterpret_cast<sockaddr*>(&srv), sizeof(srv)) == 0);
+
+            std::atomic<bool> stop_proxy{false};
+            std::atomic<size_t> dropped_cnt{0};
+            std::atomic<bool> close_sent_before_ack{false};
+            std::thread proxy([pfd, sfd, &stop_proxy, &dropped_cnt, &close_sent_before_ack,
+                               &alice_aead]() {
+                sockaddr_in client_sa{};
+                socklen_t client_len = 0;
+                std::set<uint32_t> dropped_once;
+                uint32_t max_server_unack = 0;
+                uint8_t buf[65536];
+                while (!stop_proxy.load(std::memory_order_acquire)) {
+                    struct pollfd pfds[2] = {{pfd, POLLIN, 0}, {sfd, POLLIN, 0}};
+                    int pr = ::poll(pfds, 2, 20);
+                    if (pr <= 0) continue;
+                    if (pfds[0].revents & POLLIN) {
+                        sockaddr_in from{};
+                        socklen_t flen = sizeof(from);
+                        ssize_t n = ::recvfrom(pfd, buf, sizeof(buf), 0,
+                                               reinterpret_cast<sockaddr*>(&from), &flen);
+                        if (n > 0) {
+                            client_sa = from;
+                            client_len = flen;
+                            bool drop = false;
+                            uint8_t meta[m::METADATA_LEN];
+                            if (n >= 72 && alice_aead.open_to(buf, buf + 24, 48, meta)) {
+                                if (m::is_data_protocol(meta[0])) {
+                                    auto dm = m::decode_data_metadata(meta, m::METADATA_LEN);
+                                    if (dm.has_value() && dm->sequence > 0 &&
+                                        (dm->sequence % 12 == 5) &&
+                                        dropped_once.insert(dm->sequence).second) {
+                                        drop = true;
+                                        dropped_cnt.fetch_add(1, std::memory_order_relaxed);
+                                    }
+                                } else if (meta[0] == m::CloseSessionRequest) {
+                                    auto sm = m::decode_session_metadata(meta, m::METADATA_LEN);
+                                    if (sm.has_value() && max_server_unack < sm->sequence) {
+                                        close_sent_before_ack.store(true,
+                                                                    std::memory_order_relaxed);
+                                    }
+                                }
+                            }
+                            if (!drop) {
+                                (void)::send(sfd, buf, static_cast<size_t>(n), 0);
+                            }
+                        }
+                    }
+                    if (pfds[1].revents & POLLIN) {
+                        ssize_t n = ::recv(sfd, buf, sizeof(buf), 0);
+                        if (n > 0 && client_len > 0) {
+                            uint8_t meta[m::METADATA_LEN];
+                            if (n >= 72 && alice_aead.open_to(buf, buf + 24, 48, meta)) {
+                                if (m::is_ack_protocol(meta[0]) || m::is_data_protocol(meta[0])) {
+                                    auto dm = m::decode_data_metadata(meta, m::METADATA_LEN);
+                                    if (dm.has_value() && dm->unack_sequence > max_server_unack) {
+                                        max_server_unack = dm->unack_sequence;
+                                    }
+                                }
+                            }
+                            (void)::sendto(pfd, buf, static_cast<size_t>(n), 0,
+                                           reinterpret_cast<sockaddr*>(&client_sa), client_len);
+                        }
+                    }
+                }
+            });
+
+            std::vector<uint8_t> upload(256 * 1024);
+            for (size_t i = 0; i < upload.size(); ++i) {
+                upload[i] = static_cast<uint8_t>((i * 29 + 11) & 0xFF);
+            }
+            {
+                // Keep `land` (MieruClientPool) alive while the closed session finishes
+                // draining its final retransmissions asynchronously.
+                auto land = make_mieru_landing(MieruLandingConfig{
+                    "127.0.0.1", lossy_port, Transport::Udp, "alice", "secret-pass", nullptr});
+                {
+                    auto s = land(Destination{"127.0.0.1", col_port, Transport::Tcp});
+                    assert(s != nullptr);
+                    write_stream_all(*s, upload.data(), upload.size());
+                    // Immediately destroy `s` -> triggers non-blocking close_session(true)!
+                }
+                auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(8);
+                while (!col_done.load(std::memory_order_acquire) &&
+                       std::chrono::steady_clock::now() < deadline) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                }
+            }
+            stop_proxy.store(true, std::memory_order_release);
+            proxy.join();
+            col_thread.join();
+            ::close(sfd);
+            ::close(pfd);
+
+            assert(col_done.load());
+            assert(dropped_cnt.load() >= 10);
+            assert(!close_sent_before_ack.load());
+            assert(collected == upload);
+        }
+
+        // 7f. Upstream enfein/mieru 44524e35: quota-exhausted CloseSessionRequest (status=1)
+        //     with a sequence gap finishes immediately with clean EOF (all prior data intact,
+        //     no truncation wait).
+        {
+            int col_lfd = ::socket(AF_INET, SOCK_STREAM, 0);
+            assert(col_lfd >= 0);
+            int yes = 1;
+            ::setsockopt(col_lfd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+            sockaddr_in col_addr{};
+            col_addr.sin_family = AF_INET;
+            col_addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            assert(::bind(col_lfd, reinterpret_cast<sockaddr*>(&col_addr), sizeof(col_addr)) == 0);
+            assert(::listen(col_lfd, 4) == 0);
+            socklen_t col_len = sizeof(col_addr);
+            assert(::getsockname(col_lfd, reinterpret_cast<sockaddr*>(&col_addr), &col_len) == 0);
+            uint16_t col_port = ntohs(col_addr.sin_port);
+
+            std::string received;
+            std::thread col_thread([col_lfd, &received]() {
+                int cfd = ::accept(col_lfd, nullptr, nullptr);
+                if (cfd >= 0) {
+                    char b[256];
+                    for (;;) {
+                        ssize_t n = ::recv(cfd, b, sizeof(b), 0);
+                        if (n <= 0) break;
+                        received.append(b, static_cast<size_t>(n));
+                    }
+                    ::close(cfd);
+                }
+                ::close(col_lfd);
+            });
+
+            int cfd = ::socket(AF_INET, SOCK_DGRAM, 0);
+            assert(cfd >= 0);
+            sockaddr_in srv{};
+            srv.sin_family = AF_INET;
+            srv.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            srv.sin_port = htons(mieru_udp_port);
+            assert(::connect(cfd, reinterpret_cast<sockaddr*>(&srv), sizeof(srv)) == 0);
+
+            std::vector<uint8_t> socks_req = {0x05, 0x01, 0x00, 0x01, 127, 0, 0, 1,
+                                              uint8_t(col_port >> 8), uint8_t(col_port)};
+            m::SessionMetadata om;
+            om.protocol = m::OpenSessionRequest;
+            om.timestamp_minutes = minutes_now();
+            om.session_id = 8899;
+            om.sequence = 0;
+            om.payload_length = static_cast<uint16_t>(socks_req.size());
+            uint8_t ometa[m::METADATA_LEN];
+            m::encode_session_metadata_to(om, ometa);
+            uint8_t nonce[m::NONCE_LEN];
+            auto open_pkt = build_udp_pkt(ometa, socks_req.data(), socks_req.size(), nonce);
+            assert(::send(cfd, open_pkt.data(), open_pkt.size(), 0) ==
+                   static_cast<ssize_t>(open_pkt.size()));
+
+            // Send seq=1 ("quota-ok"), then skip seq=2 and send CloseSessionRequest(seq=3, status=1).
+            const std::string msg = "quota-ok";
+            m::DataMetadata dm;
+            dm.protocol = m::DataClientToServer;
+            dm.timestamp_minutes = minutes_now();
+            dm.session_id = 8899;
+            dm.sequence = 1;
+            dm.unack_sequence = 1;
+            dm.window_size = 4096;
+            dm.payload_length = static_cast<uint16_t>(msg.size());
+            uint8_t dmeta[m::METADATA_LEN];
+            m::encode_data_metadata_to(dm, dmeta);
+            auto dpkt = build_udp_pkt(dmeta, reinterpret_cast<const uint8_t*>(msg.data()),
+                                      msg.size(), nonce);
+            assert(::send(cfd, dpkt.data(), dpkt.size(), 0) == static_cast<ssize_t>(dpkt.size()));
+
+            m::SessionMetadata cm;
+            cm.protocol = m::CloseSessionRequest;
+            cm.timestamp_minutes = minutes_now();
+            cm.session_id = 8899;
+            cm.sequence = 3;
+            cm.status = 1;  // statusQuotaExhausted
+            uint8_t cmeta[m::METADATA_LEN];
+            m::encode_session_metadata_to(cm, cmeta);
+            auto cpkt = build_udp_pkt(cmeta, nullptr, 0, nonce);
+            auto t0 = std::chrono::steady_clock::now();
+            assert(::send(cfd, cpkt.data(), cpkt.size(), 0) == static_cast<ssize_t>(cpkt.size()));
+
+            // Server MUST send CloseSessionResponse immediately without 500ms grace wait.
+            bool got_close_resp = false;
+            struct pollfd pfd{cfd, POLLIN, 0};
+            uint8_t rbuf[2048];
+            while (!got_close_resp && ::poll(&pfd, 1, 300) > 0) {
+                ssize_t n = ::recv(cfd, rbuf, sizeof(rbuf), 0);
+                uint8_t pm[m::METADATA_LEN];
+                if (n >= 72 && alice_aead.open_to(rbuf, rbuf + 24, 48, pm) &&
+                    pm[0] == m::CloseSessionResponse) {
+                    got_close_resp = true;
+                }
+            }
+            auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                  std::chrono::steady_clock::now() - t0)
+                                  .count();
+            ::close(cfd);
+            col_thread.join();
+            assert(got_close_resp);
+            assert(elapsed_ms < 250);
+            assert(received == msg);
+        }
+
+        // 7g. Upstream enfein/mieru b99dde99: AckServerToClient alone MUST NOT open a
+        //     client packet session (only OpenSessionResponse or server data opens it).
+        {
+            int fake_sfd = ::socket(AF_INET, SOCK_DGRAM, 0);
+            assert(fake_sfd >= 0);
+            sockaddr_in faddr{};
+            faddr.sin_family = AF_INET;
+            faddr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            assert(::bind(fake_sfd, reinterpret_cast<sockaddr*>(&faddr), sizeof(faddr)) == 0);
+            socklen_t flen = sizeof(faddr);
+            assert(::getsockname(fake_sfd, reinterpret_cast<sockaddr*>(&faddr), &flen) == 0);
+            uint16_t fake_port = ntohs(faddr.sin_port);
+
+            std::atomic<bool> ack_sent{false};
+            std::atomic<bool> stop_fake{false};
+            std::thread fake_srv([fake_sfd, &alice_aead, &build_udp_pkt, &ack_sent, &stop_fake]() {
+                uint8_t buf[2048];
+                while (!stop_fake.load(std::memory_order_acquire)) {
+                    struct pollfd pfd{fake_sfd, POLLIN, 0};
+                    if (::poll(&pfd, 1, 50) <= 0) continue;
+                    sockaddr_in cli{};
+                    socklen_t clen = sizeof(cli);
+                    ssize_t n = ::recvfrom(fake_sfd, buf, sizeof(buf), 0,
+                                           reinterpret_cast<sockaddr*>(&cli), &clen);
+                    if (n < 72) continue;
+                    uint8_t pm[m::METADATA_LEN];
+                    if (!alice_aead.open_to(buf, buf + 24, 48, pm)) continue;
+                    if (pm[0] == m::OpenSessionRequest) {
+                        auto sm = m::decode_session_metadata(pm, m::METADATA_LEN);
+                        if (!sm.has_value()) continue;
+                        // Reply ONLY with AckServerToClient (no OpenSessionResponse, no Data),
+                        // then after 150ms send CloseSessionRequest(status=0) so dial fails cleanly.
+                        m::DataMetadata ack;
+                        ack.protocol = m::AckServerToClient;
+                        ack.timestamp_minutes = minutes_now();
+                        ack.session_id = sm->session_id;
+                        ack.sequence = 0;
+                        ack.unack_sequence = 1;
+                        ack.window_size = 4096;
+                        uint8_t ameta[m::METADATA_LEN];
+                        m::encode_data_metadata_to(ack, ameta);
+                        uint8_t nonce[m::NONCE_LEN];
+                        auto apkt = build_udp_pkt(ameta, nullptr, 0, nonce);
+                        (void)::sendto(fake_sfd, apkt.data(), apkt.size(), 0,
+                                       reinterpret_cast<sockaddr*>(&cli), clen);
+                        ack_sent.store(true, std::memory_order_release);
+
+                        // Wait 120ms: client must NOT have sent any DataClientToServer!
+                        std::this_thread::sleep_for(std::chrono::milliseconds(120));
+                        // Now send OpenSessionResponse with non-zero status to end dial promptly.
+                        m::SessionMetadata rej;
+                        rej.protocol = m::OpenSessionResponse;
+                        rej.timestamp_minutes = minutes_now();
+                        rej.session_id = sm->session_id;
+                        rej.sequence = 0;
+                        rej.status = 1;
+                        uint8_t rmeta[m::METADATA_LEN];
+                        m::encode_session_metadata_to(rej, rmeta);
+                        auto rpkt = build_udp_pkt(rmeta, nullptr, 0, nonce);
+                        (void)::sendto(fake_sfd, rpkt.data(), rpkt.size(), 0,
+                                       reinterpret_cast<sockaddr*>(&cli), clen);
+                        break;
+                    }
+                }
+            });
+
+            auto land = make_mieru_landing(MieruLandingConfig{
+                "127.0.0.1", fake_port, Transport::Udp, "alice", "secret-pass", nullptr});
+            bool dial_failed = false;
+            try {
+                (void)land(Destination{"127.0.0.1", echo_port, Transport::Tcp});
+            } catch (const OpenError&) {
+                dial_failed = true;
+            }
+            stop_fake.store(true, std::memory_order_release);
+            fake_srv.join();
+            ::close(fake_sfd);
+            assert(ack_sent.load());
+            assert(dial_failed);
         }
     }
 

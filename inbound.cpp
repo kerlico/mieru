@@ -36,8 +36,43 @@ constexpr size_t kReplayGenCapacity = 65536;
 constexpr auto kHandshakeTimeout = std::chrono::seconds(8);
 constexpr auto kUdpLandingIdleTimeout = std::chrono::seconds(5);
 constexpr auto kUdpTargetIdleTimeout = std::chrono::seconds(30);
-constexpr auto kUdpClosingTimeout = std::chrono::seconds(5);
 constexpr auto kUdpSessionIdleTimeout = std::chrono::seconds(300);
+
+// Upstream enfein/mieru UDP closing & retransmission constants (bc0d46c5, 44524e35).
+constexpr uint8_t kStatusQuotaExhausted = 1;
+constexpr uint8_t kCloseRequestTxLimit = 5;
+constexpr uint8_t kCloseDataTxLimit = 5;
+constexpr auto kCloseDrainStallTimeout = std::chrono::seconds(5);
+constexpr auto kMinRemoteCloseGrace = std::chrono::milliseconds(200);
+constexpr auto kDefaultRemoteCloseGrace = std::chrono::milliseconds(500);
+constexpr auto kMaxRemoteCloseGrace = std::chrono::milliseconds(2000);
+constexpr uint8_t kEarlyRetransmission = 2;
+constexpr uint8_t kEarlyRetransmissionLimit = 4;
+constexpr uint8_t kTxCountLimit = 12;
+constexpr int64_t kMaxBackoffMs = 10'000;
+
+inline bool seq_le(uint32_t a, uint32_t b) noexcept {
+    return static_cast<uint32_t>(b - a) <= 0x80000000u;
+}
+
+inline bool seq_lt(uint32_t a, uint32_t b) noexcept {
+    return a != b && seq_le(a, b);
+}
+
+inline uint32_t seq_max(uint32_t a, uint32_t b) noexcept {
+    return seq_le(a, b) ? b : a;
+}
+
+inline std::chrono::milliseconds packet_tx_timeout(std::chrono::milliseconds base_rto,
+                                                   uint8_t tx_count) noexcept {
+    double ms = static_cast<double>(std::max<int64_t>(1, base_rto.count()));
+    const int exp = (tx_count > 1) ? static_cast<int>(tx_count - 1) : 0;
+    for (int i = 0; i < exp && ms < static_cast<double>(kMaxBackoffMs); ++i) {
+        ms *= 1.5;
+    }
+    if (ms > static_cast<double>(kMaxBackoffMs)) ms = static_cast<double>(kMaxBackoffMs);
+    return std::chrono::milliseconds(static_cast<int64_t>(ms));
+}
 
 uint64_t unix_now() {
     return static_cast<uint64_t>(
@@ -912,8 +947,16 @@ private:
         uint8_t fragment{};
         std::vector<uint8_t> payload;
         std::chrono::steady_clock::time_point sent_at{};
-        std::chrono::milliseconds rto{250};
+        std::chrono::milliseconds rto{200};
         uint8_t tx_count{1};
+        uint8_t ack_count{0};
+    };
+
+    struct RetxItem {
+        uint32_t seq{};
+        uint8_t proto{};
+        uint8_t frag{};
+        std::vector<uint8_t> payload;
     };
 
     bool emit_segment(uint8_t proto, uint32_t seq, uint8_t fragment,
@@ -927,23 +970,96 @@ private:
         return static_cast<uint16_t>(std::min<size_t>(w, kDefaultWindow));
     }
 
-    void acknowledge_locked(uint32_t unack) {
+    void update_rtt_locked(int64_t sample_us) noexcept {
+        sample_us = std::clamp<int64_t>(sample_us, 1'000, 10'000'000);
+        if (!has_rtt_) {
+            srtt_us_ = sample_us;
+            rttvar_us_ = sample_us / 2;
+            has_rtt_ = true;
+        } else {
+            int64_t diff = (srtt_us_ >= sample_us) ? (srtt_us_ - sample_us)
+                                                   : (sample_us - srtt_us_);
+            rttvar_us_ = (3 * rttvar_us_ + diff) / 4;
+            srtt_us_ = (7 * srtt_us_ + sample_us) / 8;
+        }
+    }
+
+    std::chrono::milliseconds base_rto_locked() const noexcept {
+        if (!has_rtt_) return std::chrono::milliseconds(200);
+        int64_t rto_ms = (srtt_us_ + 4 * rttvar_us_) / 1000 + 20;
+        return std::chrono::milliseconds(std::clamp<int64_t>(rto_ms, 100, 2000));
+    }
+
+    std::chrono::milliseconds remote_close_grace_period_locked() const noexcept {
+        if (!has_rtt_) return kDefaultRemoteCloseGrace;
+        auto grace = base_rto_locked() * 2;
+        return std::clamp(grace, kMinRemoteCloseGrace, kMaxRemoteCloseGrace);
+    }
+
+    uint32_t remote_close_target_seq_locked(uint32_t candidate_seq) const noexcept {
+        uint32_t target = candidate_seq;
+        if (pending_remote_close_seq_.has_value()) {
+            target = seq_max(target, *pending_remote_close_seq_);
+        }
+        if (!held_.empty()) {
+            uint32_t max_held = held_.begin()->first;
+            for (const auto& [hseq, _] : held_) {
+                max_held = seq_max(max_held, hseq);
+            }
+            target = seq_max(target, max_held + 1);
+        }
+        return target;
+    }
+
+    void acknowledge_locked(uint32_t unack, std::vector<RetxItem>& early_due,
+                            std::optional<uint32_t>& ready_close_seq) {
         if (!is_tcp_ && role_ == Role::Client && !open_resp_received_) {
             return;
         }
+        const auto now = std::chrono::steady_clock::now();
+        bool acked_any = false;
         for (auto it = flights_.begin(); it != flights_.end();) {
             uint32_t seq = it->first;
-            // Sequence `seq` is before `unack` in modular u32 space iff
-            // 1 <= (unack - seq) <= 2^31.
-            uint32_t dist = unack - seq;
-            if (seq != unack && dist <= 0x80000000u &&
-                it->second.protocol != m::CloseSessionRequest) {
+            if (seq_lt(seq, unack) && it->second.protocol != m::CloseSessionRequest) {
+                if (it->second.tx_count == 1) {
+                    int64_t elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                                             now - it->second.sent_at)
+                                             .count();
+                    update_rtt_locked(elapsed_us);
+                }
+                acked_any = true;
                 it = flights_.erase(it);
             } else {
                 ++it;
             }
         }
-        send_cv_.notify_all();
+        if (acked_any) {
+            last_close_progress_ = now;
+            send_cv_.notify_all();
+        }
+
+        // Early retransmission on repeated duplicate ACKs (enfein/mieru 44524e35).
+        if (auto it = flights_.find(unack);
+            it != flights_.end() && it->second.protocol != m::CloseSessionRequest) {
+            it->second.ack_count += 1;
+            if (it->second.ack_count >= kEarlyRetransmission &&
+                it->second.tx_count <= kEarlyRetransmissionLimit) {
+                it->second.ack_count = 0;
+                it->second.tx_count += 1;
+                it->second.sent_at = now;
+                it->second.rto = packet_tx_timeout(base_rto_locked(), it->second.tx_count);
+                early_due.push_back(RetxItem{it->first, it->second.protocol, it->second.fragment,
+                                             it->second.payload});
+            }
+        }
+
+        // Once all prior data flights are acknowledged during UDP graceful close,
+        // transmit CloseSessionRequest now (enfein/mieru#332 / bc0d46c5).
+        if (!is_tcp_ && closing_ && !close_req_sent_ && pending_close_req_seq_.has_value() &&
+            flights_.empty() && pending_tx_ == 0) {
+            close_req_sent_ = true;
+            ready_close_seq = *pending_close_req_seq_;
+        }
     }
 
     void push_ordered_locked(uint32_t seq, const uint8_t* data, size_t len,
@@ -1002,6 +1118,10 @@ private:
 
     uint32_t next_send_{0};
     std::map<uint32_t, Flight> flights_;
+    size_t pending_tx_{0};
+    bool has_rtt_{false};
+    int64_t srtt_us_{0};
+    int64_t rttvar_us_{0};
     uint16_t peer_window_{kDefaultWindow};
     uint32_t tx_waiters_{0};
     bool zero_window_advertised_{false};
@@ -1014,8 +1134,10 @@ private:
     bool write_closed_{false};
     bool aborted_{false};
     bool close_sent_{false};
+    bool close_req_sent_{false};
+    std::optional<uint32_t> pending_close_req_seq_;
     bool closing_{false};
-    std::chrono::steady_clock::time_point closing_deadline_{};
+    std::chrono::steady_clock::time_point last_close_progress_{std::chrono::steady_clock::now()};
     std::optional<uint32_t> pending_remote_close_seq_;
     std::chrono::steady_clock::time_point remote_close_deadline_{};
     std::atomic<bool> closed_{false};
@@ -1696,7 +1818,7 @@ private:
 
     void udp_timer_loop() {
         while (is_alive()) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
             if (!is_alive()) break;
             std::vector<std::shared_ptr<MieruSession>> live;
             {
@@ -1802,8 +1924,9 @@ bool MieruSession::emit_segment(uint8_t proto, uint32_t seq, uint8_t fragment,
             f.fragment = fragment;
             if (payload_len > 0) f.payload.assign(payload, payload + payload_len);
             f.sent_at = std::chrono::steady_clock::now();
-            f.rto = std::chrono::milliseconds(200);
+            f.rto = packet_tx_timeout(base_rto_locked(), 1);
             f.tx_count = 1;
+            f.ack_count = 0;
             flights_[seq] = std::move(f);
         }
     }
@@ -1890,9 +2013,15 @@ bool MieruSession::write_app(const uint8_t* data, size_t len) {
                     return false;
                 }
                 seq = next_send_++;
+                if (!is_tcp_) ++pending_tx_;
             }
 
-            if (!emit_segment(proto, seq, frag_num, data + chunk_off, chunk_len, true)) {
+            bool sent_ok = emit_segment(proto, seq, frag_num, data + chunk_off, chunk_len, true);
+            if (!is_tcp_) {
+                std::lock_guard<std::mutex> lock(mutex_);
+                if (pending_tx_ > 0) --pending_tx_;
+            }
+            if (!sent_ok) {
                 return false;
             }
         }
@@ -1934,11 +2063,13 @@ void MieruSession::finalize_close_session() {
 
 void MieruSession::close_session(bool send_request) {
     if (!is_tcp_ && send_request) {
-        // UDP graceful close: keep the session in CLOSING state so unacked
-        // in-flight `flights_` data segments and `CloseSessionRequest` itself
-        // keep retransmitting until `CloseSessionResponse` arrives or the
-        // 5s closing deadline elapses (enfein/mieru#332).
-        bool do_send = false;
+        // UDP graceful close (enfein/mieru#332 / bc0d46c5):
+        // Keep the session in CLOSING state so all unacknowledged in-flight data
+        // segments finish retransmitting and get ACKed BEFORE transmitting
+        // `CloseSessionRequest`. Once `flights_` drains to empty, send
+        // `CloseSessionRequest` and retransmit it up to `kCloseRequestTxLimit`
+        // times until `CloseSessionResponse` arrives.
+        bool send_close_now = false;
         uint32_t seq = 0;
         {
             std::lock_guard<std::mutex> lock(mutex_);
@@ -1951,11 +2082,15 @@ void MieruSession::close_session(bool send_request) {
                 return;
             }
             closing_ = true;
-            closing_deadline_ = std::chrono::steady_clock::now() + kUdpClosingTimeout;
+            last_close_progress_ = std::chrono::steady_clock::now();
             if (!close_sent_) {
                 close_sent_ = true;
                 seq = next_send_++;
-                do_send = true;
+                pending_close_req_seq_ = seq;
+                if (flights_.empty() && pending_tx_ == 0) {
+                    close_req_sent_ = true;
+                    send_close_now = true;
+                }
             }
         }
         cv_.notify_all();
@@ -1968,7 +2103,7 @@ void MieruSession::close_session(bool send_request) {
             return;
         }
         link->mark_session_closing(peer_, session_id_, shared_from_this());
-        if (do_send) {
+        if (send_close_now) {
             emit_segment(m::CloseSessionRequest, seq, 0, nullptr, 0, /*track_flight=*/true);
         }
         return;
@@ -2013,21 +2148,23 @@ void MieruSession::mark_link_dead() {
 void MieruSession::on_segment(const UnifiedMeta& meta, const uint8_t* payload,
                               size_t payload_len) {
     if (m::is_ack_protocol(meta.protocol)) {
-        bool opened_early = false;
+        // Per enfein/mieru b99dde99, an ACK alone MUST NOT open a client packet
+        // session (only OpenSessionResponse or server data opens it).
+        std::vector<RetxItem> early_due;
+        std::optional<uint32_t> ready_close_seq;
         {
             std::lock_guard<std::mutex> lock(mutex_);
             last_activity_ = std::chrono::steady_clock::now();
-            if (role_ == Role::Client && !open_resp_received_ &&
-                meta.protocol == m::AckServerToClient) {
-                open_resp_received_ = true;
-                open_status_ = 0;
-                flights_.erase(0);
-                opened_early = true;
-            }
             peer_window_ = meta.window_size;
-            acknowledge_locked(meta.unack_sequence);
+            acknowledge_locked(meta.unack_sequence, early_due, ready_close_seq);
         }
-        if (opened_early) cv_.notify_all();
+        for (const auto& r : early_due) {
+            emit_segment(r.proto, r.seq, r.frag, r.payload.data(), r.payload.size(), false);
+        }
+        if (ready_close_seq.has_value()) {
+            emit_segment(m::CloseSessionRequest, *ready_close_seq, 0, nullptr, 0,
+                         /*track_flight=*/true);
+        }
         return;
     }
 
@@ -2038,16 +2175,24 @@ void MieruSession::on_segment(const UnifiedMeta& meta, const uint8_t* payload,
         uint32_t close_resp_seq = 0;
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            last_activity_ = std::chrono::steady_clock::now();
-            if (is_tcp_ || (meta.sequence == next_recv_ && held_.empty())) {
+            const auto now = std::chrono::steady_clock::now();
+            last_activity_ = now;
+            const uint32_t target_seq = remote_close_target_seq_locked(meta.sequence);
+            const bool quota_close = (meta.status == kStatusQuotaExhausted);
+            if (is_tcp_ || quota_close ||
+                (seq_le(target_seq, next_recv_) && held_.empty())) {
+                pending_remote_close_seq_.reset();
                 remote_eof_ = true;
                 both_closed = write_closed_;
                 close_resp_seq = next_send_++;
                 reply_close = true;
             } else {
-                pending_remote_close_seq_ = meta.sequence;
-                remote_close_deadline_ =
-                    std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+                // Anchor remote_close_deadline_ ONCE on the first CloseSessionRequest
+                // so duplicate close requests cannot extend the grace timer forever.
+                if (!pending_remote_close_seq_.has_value()) {
+                    remote_close_deadline_ = now + remote_close_grace_period_locked();
+                }
+                pending_remote_close_seq_ = target_seq;
                 need_gap_ack = true;
             }
         }
@@ -2066,7 +2211,14 @@ void MieruSession::on_segment(const UnifiedMeta& meta, const uint8_t* payload,
     }
 
     if (meta.protocol == m::CloseSessionResponse) {
-        finalize_close_session();
+        bool should_finalize = true;
+        if (!is_tcp_) {
+            std::lock_guard<std::mutex> lock(mutex_);
+            should_finalize = close_req_sent_;
+        }
+        if (should_finalize) {
+            finalize_close_session();
+        }
         return;
     }
 
@@ -2106,6 +2258,8 @@ void MieruSession::on_segment(const UnifiedMeta& meta, const uint8_t* payload,
         bool both_closed = false;
         bool opened_early = false;
         uint32_t close_resp_seq = 0;
+        std::vector<RetxItem> early_due;
+        std::optional<uint32_t> ready_close_seq;
         {
             std::unique_lock<std::mutex> lock(mutex_);
             last_activity_ = std::chrono::steady_clock::now();
@@ -2135,21 +2289,31 @@ void MieruSession::on_segment(const UnifiedMeta& meta, const uint8_t* payload,
                     opened_early = true;
                 }
                 peer_window_ = meta.window_size;
-                acknowledge_locked(meta.unack_sequence);
+                acknowledge_locked(meta.unack_sequence, early_due, ready_close_seq);
             }
             push_ordered_locked(meta.sequence, payload, payload_len, trigger_ack);
-            if (pending_remote_close_seq_.has_value() &&
-                next_recv_ == *pending_remote_close_seq_ && held_.empty()) {
-                pending_remote_close_seq_.reset();
-                remote_eof_ = true;
-                both_closed = write_closed_;
-                close_resp_seq = next_send_++;
-                close_completed = true;
+            if (pending_remote_close_seq_.has_value()) {
+                uint32_t target = remote_close_target_seq_locked(*pending_remote_close_seq_);
+                pending_remote_close_seq_ = target;
+                if (seq_le(target, next_recv_) && held_.empty()) {
+                    pending_remote_close_seq_.reset();
+                    remote_eof_ = true;
+                    both_closed = write_closed_;
+                    close_resp_seq = next_send_++;
+                    close_completed = true;
+                }
             }
         }
         if (opened_early) {
             cv_.notify_all();
             send_cv_.notify_all();
+        }
+        for (const auto& r : early_due) {
+            emit_segment(r.proto, r.seq, r.frag, r.payload.data(), r.payload.size(), false);
+        }
+        if (ready_close_seq.has_value()) {
+            emit_segment(m::CloseSessionRequest, *ready_close_seq, 0, nullptr, 0,
+                         /*track_flight=*/true);
         }
         if (close_completed) {
             emit_segment(m::CloseSessionResponse, close_resp_seq, 0, nullptr, 0, false);
@@ -2166,17 +2330,13 @@ void MieruSession::on_segment(const UnifiedMeta& meta, const uint8_t* payload,
 
 void MieruSession::tick_udp() {
     if (is_tcp_ || is_closed()) return;
-    auto now = std::chrono::steady_clock::now();
+    const auto now = std::chrono::steady_clock::now();
 
-    struct Retx {
-        uint32_t seq;
-        uint8_t proto;
-        uint8_t frag;
-        std::vector<uint8_t> payload;
-    };
-    std::vector<Retx> due;
+    std::vector<RetxItem> due;
+    std::optional<uint32_t> ready_close_seq;
     bool expired_remote_close = false;
-    bool expired_closing = false;
+    bool both_closed_on_expire = false;
+    bool finalize_close = false;
     bool expired_idle = false;
     bool send_zw_probe = false;
     uint32_t close_resp_seq = 0;
@@ -2184,42 +2344,68 @@ void MieruSession::tick_udp() {
 
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (closing_ && now >= closing_deadline_) {
-            expired_closing = true;
-        } else if (!closing_ && now - last_activity_ >= kUdpSessionIdleTimeout) {
+        if (!closing_ && now - last_activity_ >= kUdpSessionIdleTimeout) {
             aborted_ = true;
             expired_idle = true;
         } else {
             if (pending_remote_close_seq_.has_value() && now >= remote_close_deadline_) {
-                if (next_recv_ != *pending_remote_close_seq_) {
+                uint32_t target = remote_close_target_seq_locked(*pending_remote_close_seq_);
+                if (!seq_le(target, next_recv_)) {
                     aborted_ = true;
                 }
                 pending_remote_close_seq_.reset();
                 remote_eof_ = true;
+                both_closed_on_expire = write_closed_;
                 close_resp_seq = next_send_++;
                 expired_remote_close = true;
+            }
+            if (closing_ && !close_req_sent_ && pending_close_req_seq_.has_value() &&
+                flights_.empty() && pending_tx_ == 0) {
+                close_req_sent_ = true;
+                ready_close_seq = *pending_close_req_seq_;
+            } else if (closing_ && close_req_sent_ && flights_.empty()) {
+                finalize_close = true;
             }
             if (peer_window_ == 0 && tx_waiters_ > 0 && !closing_ &&
                 now - last_zw_probe_ >= std::chrono::milliseconds(300)) {
                 last_zw_probe_ = now;
                 send_zw_probe = true;
             }
+            const auto base_rto = base_rto_locked();
             for (auto& [seq, fl] : flights_) {
                 if (now - fl.sent_at >= fl.rto) {
-                    if (fl.tx_count >= 12) {
+                    if (fl.protocol == m::CloseSessionRequest) {
+                        if (fl.tx_count >= kCloseRequestTxLimit) {
+                            finalize_close = true;
+                            break;
+                        }
+                        fl.ack_count = 0;
+                        fl.tx_count += 1;
+                        fl.sent_at = now;
+                        fl.rto = packet_tx_timeout(base_rto, fl.tx_count);
+                        due.push_back(RetxItem{seq, fl.protocol, fl.fragment, fl.payload});
+                        continue;
+                    }
+                    if (fl.tx_count >= kTxCountLimit) {
                         give_up = true;
                         break;
                     }
+                    if (closing_ && fl.tx_count >= kCloseDataTxLimit &&
+                        now - last_close_progress_ >= kCloseDrainStallTimeout) {
+                        finalize_close = true;
+                        break;
+                    }
+                    fl.ack_count = 0;
                     fl.tx_count += 1;
                     fl.sent_at = now;
-                    fl.rto = std::min(fl.rto * 2, std::chrono::milliseconds(2000));
-                    due.push_back(Retx{seq, fl.protocol, fl.fragment, fl.payload});
+                    fl.rto = packet_tx_timeout(base_rto, fl.tx_count);
+                    due.push_back(RetxItem{seq, fl.protocol, fl.fragment, fl.payload});
                 }
             }
         }
     }
 
-    if (expired_closing || expired_idle) {
+    if (finalize_close || expired_idle) {
         finalize_close_session();
         return;
     }
@@ -2227,6 +2413,9 @@ void MieruSession::tick_udp() {
         emit_segment(m::CloseSessionResponse, close_resp_seq, 0, nullptr, 0, false);
         cv_.notify_all();
         pipe_space_cv_.notify_all();
+        if (both_closed_on_expire) {
+            close_session(true);
+        }
         return;
     }
     if (give_up) {
@@ -2239,6 +2428,10 @@ void MieruSession::tick_udp() {
     }
     if (send_zw_probe) {
         send_ack();
+    }
+    if (ready_close_seq.has_value()) {
+        emit_segment(m::CloseSessionRequest, *ready_close_seq, 0, nullptr, 0,
+                     /*track_flight=*/true);
     }
     for (const auto& r : due) {
         emit_segment(r.proto, r.seq, r.frag, r.payload.data(), r.payload.size(), false);
