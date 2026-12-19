@@ -898,10 +898,19 @@ int main() {
             assert(alice_aead.seal_to(valid_nonce, socks_req.data(), socks_req.size(),
                                       replay_pkt.data() + m::NONCE_LEN + m::METADATA_LEN +
                                           m::TAG_LEN));
-            assert(::send(cfd, replay_pkt.data(), replay_pkt.size(), 0) ==
-                   static_cast<ssize_t>(replay_pkt.size()));
-            assert(::poll(&pfd, 1, 200) == 0);
             ::close(cfd);
+
+            // Send the replay from a fresh UDP socket so stale retransmits of session 4242
+            // cannot confound poll(), and verify port-independent replay rejection.
+            int cfd2 = ::socket(AF_INET, SOCK_DGRAM, 0);
+            assert(cfd2 >= 0);
+            assert(::connect(cfd2, reinterpret_cast<const sockaddr*>(&srv),
+                             sizeof(srv)) == 0);
+            assert(::send(cfd2, replay_pkt.data(), replay_pkt.size(), 0) ==
+                   static_cast<ssize_t>(replay_pkt.size()));
+            pollfd pfd2{cfd2, POLLIN, 0};
+            assert(::poll(&pfd2, 1, 200) == 0);
+            ::close(cfd2);
 
             // Legitimate new session still works cleanly after the flood.
             auto post_flood = make_mieru_landing(MieruLandingConfig{
