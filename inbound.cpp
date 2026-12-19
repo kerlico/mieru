@@ -1,16 +1,28 @@
 #include "inbound.hpp"
 
-#include <openssl/sha.h>
+#include <openssl/rand.h>
 
+#include <algorithm>
 #include <arpa/inet.h>
+#include <array>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstring>
 #include <deque>
+#include <fcntl.h>
+#include <functional>
+#include <map>
+#include <mutex>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <poll.h>
+#include <set>
 #include <sys/socket.h>
-#include <sys/random.h>
+#include <thread>
 #include <unistd.h>
+#include <unordered_map>
+#include <vector>
 
 namespace kerlico {
 
@@ -18,29 +30,11 @@ namespace m = ::kerlico::mieru;
 
 namespace {
 
-using m::Aead;
-using m::DataMetadata;
-using m::SessionMetadata;
-
-bool read_exact(int fd, uint8_t* buffer, size_t length) {
-    size_t done = 0;
-    while (done < length) {
-        ssize_t n = ::recv(fd, buffer + done, length - done, 0);
-        if (n <= 0) return false;
-        done += size_t(n);
-    }
-    return true;
-}
-
-bool write_all(int fd, const uint8_t* data, size_t length) {
-    size_t done = 0;
-    while (done < length) {
-        ssize_t n = ::send(fd, data + done, length - done, 0);
-        if (n <= 0) return false;
-        done += size_t(n);
-    }
-    return true;
-}
+constexpr uint16_t kDefaultWindow = 4096;
+constexpr size_t kMaxPipeBytes = 2 * 1024 * 1024;
+constexpr auto kHandshakeTimeout = std::chrono::seconds(8);
+constexpr auto kUdpLandingIdleTimeout = std::chrono::seconds(5);
+constexpr auto kUdpTargetIdleTimeout = std::chrono::seconds(30);
 
 uint64_t unix_now() {
     return static_cast<uint64_t>(
@@ -53,374 +47,2341 @@ uint32_t minutes_now() {
     return static_cast<uint32_t>(unix_now() / 60);
 }
 
-// Implicit nonce increments little-endian (official increaseNonce).
-void increment_nonce(std::vector<uint8_t>& nonce) {
-    for (size_t i = 0; i < nonce.size(); ++i) {
-        size_t j = nonce.size() - 1 - i;
-        nonce[j] += 1;
-        if (nonce[j] != 0) break;
+bool valid_timestamp_minutes(uint32_t stamp, uint32_t now_min) {
+    uint32_t diff = (stamp >= now_min) ? (stamp - now_min) : (now_min - stamp);
+    return diff <= 1;
+}
+
+int send_flags() {
+#ifdef MSG_NOSIGNAL
+    return MSG_NOSIGNAL;
+#else
+    return 0;
+#endif
+}
+
+void set_socket_common(int fd, bool is_tcp) {
+#ifdef SO_NOSIGPIPE
+    int one = 1;
+    ::setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#endif
+    if (is_tcp) {
+        int nodelay = 1;
+        ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
     }
 }
 
-// One decrypted mieru segment, either session or data metadata.
-struct Segment {
-    uint8_t protocol{};
-    uint32_t session_id{};
-    uint32_t sequence{};
-    uint16_t payload_length{};
-    uint8_t suffix_length{};
-    uint8_t prefix_length{};  // data segments only
-    std::vector<uint8_t> payload;
-    bool is_data{false};
-    DataMetadata data{};
+std::string strip_brackets(const std::string& host) {
+    if (host.size() >= 2 && host.front() == '[' && host.back() == ']') {
+        return host.substr(1, host.size() - 2);
+    }
+    return host;
+}
+
+bool parse_sockaddr(const std::string& address, uint16_t port, sockaddr_storage& out,
+                    socklen_t& out_len, int& out_family) {
+    std::memset(&out, 0, sizeof(out));
+    std::string clean = strip_brackets(address);
+    in_addr v4{};
+    if (::inet_pton(AF_INET, clean.c_str(), &v4) == 1) {
+        auto* sin = reinterpret_cast<sockaddr_in*>(&out);
+        sin->sin_family = AF_INET;
+        sin->sin_port = htons(port);
+        sin->sin_addr = v4;
+        out_len = sizeof(sockaddr_in);
+        out_family = AF_INET;
+        return true;
+    }
+    in6_addr v6{};
+    if (::inet_pton(AF_INET6, clean.c_str(), &v6) == 1) {
+        auto* sin6 = reinterpret_cast<sockaddr_in6*>(&out);
+        sin6->sin6_family = AF_INET6;
+        sin6->sin6_port = htons(port);
+        sin6->sin6_addr = v6;
+        out_len = sizeof(sockaddr_in6);
+        out_family = AF_INET6;
+        return true;
+    }
+    return false;
+}
+
+bool write_all_fd(int fd, const uint8_t* data, size_t length) {
+    size_t done = 0;
+    while (done < length) {
+        ssize_t n = ::send(fd, data + done, length - done, send_flags());
+        if (n > 0) {
+            done += static_cast<size_t>(n);
+            continue;
+        }
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            struct pollfd pfd{fd, POLLOUT, 0};
+            if (::poll(&pfd, 1, 5000) <= 0) return false;
+            continue;
+        }
+        return false;
+    }
+    return true;
+}
+
+std::vector<uint8_t> random_padding(size_t max_len) {
+    if (max_len == 0) return {};
+    uint8_t b = 0;
+    RAND_bytes(&b, 1);
+    size_t len = 1 + (static_cast<size_t>(b) % max_len);
+    std::vector<uint8_t> pad(len);
+    RAND_bytes(pad.data(), pad.size());
+    return pad;
+}
+
+void choose_padding(bool is_tcp, uint16_t mtu, size_t payload_wire_len, bool is_session,
+                    std::vector<uint8_t>& prefix, std::vector<uint8_t>& suffix) {
+    prefix.clear();
+    suffix.clear();
+    size_t room = 16;
+    if (!is_tcp) {
+        size_t base = m::NONCE_LEN + m::METADATA_LEN + m::TAG_LEN +
+                      (payload_wire_len == 0 ? 0 : (payload_wire_len + m::TAG_LEN));
+        size_t overhead = 48 + base;
+        room = (mtu > overhead) ? (static_cast<size_t>(mtu) - overhead) : 0;
+    }
+    if (is_session) {
+        suffix = random_padding(std::min<size_t>(room, 16));
+        return;
+    }
+    prefix = random_padding(std::min<size_t>(room, 8));
+    size_t rem = (room > prefix.size()) ? (room - prefix.size()) : 0;
+    suffix = random_padding(std::min<size_t>(rem, 8));
+}
+
+size_t max_fragment_payload(bool is_tcp, uint16_t mtu) {
+    if (is_tcp) return m::DATA_FRAGMENT_MAX;
+    constexpr size_t kUdpReserve = 48 + m::NONCE_LEN + m::METADATA_LEN + m::TAG_LEN +
+                                   m::TAG_LEN + 32;
+    return (mtu > kUdpReserve + 64) ? (static_cast<size_t>(mtu) - kUdpReserve) : 1024;
+}
+
+// Two-generation 16-byte nonce prefix replay filter.
+class NonceReplayFilter {
+public:
+    bool reject_and_record(const uint8_t* nonce16) {
+        std::array<uint8_t, 16> key{};
+        std::memcpy(key.data(), nonce16, 16);
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto now = std::chrono::steady_clock::now();
+        if (now - last_rotate_ > std::chrono::minutes(4) || current_.size() >= 16384) {
+            previous_ = std::move(current_);
+            current_.clear();
+            last_rotate_ = now;
+        }
+        if (current_.count(key) > 0 || previous_.count(key) > 0) {
+            return true;
+        }
+        current_.insert(key);
+        return false;
+    }
+
+private:
+    std::mutex mutex_;
+    std::set<std::array<uint8_t, 16>> current_;
+    std::set<std::array<uint8_t, 16>> previous_;
+    std::chrono::steady_clock::time_point last_rotate_{std::chrono::steady_clock::now()};
 };
 
-// Parses the inner SOCKS5 request from the open-session payload:
-// VER(5) CMD(1) RSV(0) ATYP address PORT.
-std::optional<Destination> parse_inner_socks(const std::vector<uint8_t>& payload,
-                                              size_t& consumed, uint8_t& command) {
-    if (payload.size() < 4 + 1 + 2) return std::nullopt;
-    if (payload[0] != 5) return std::nullopt;
-    command = payload[1];
-    if (payload[2] != 0) return std::nullopt;
-    size_t at = 3;
-    std::string host;
-    switch (payload[at]) {
+// Peer address key for UDP session multiplexing.
+struct PeerKey {
+    int family{0};
+    std::array<uint8_t, 16> addr{};
+    uint16_t port{0};
+    uint32_t scope_id{0};
+
+    bool operator==(const PeerKey& o) const {
+        return family == o.family && port == o.port && scope_id == o.scope_id &&
+               addr == o.addr;
+    }
+    bool operator<(const PeerKey& o) const {
+        if (family != o.family) return family < o.family;
+        if (port != o.port) return port < o.port;
+        if (scope_id != o.scope_id) return scope_id < o.scope_id;
+        return addr < o.addr;
+    }
+
+    static PeerKey from_sockaddr(const sockaddr* sa) {
+        PeerKey k;
+        if (sa->sa_family == AF_INET) {
+            const auto* sin = reinterpret_cast<const sockaddr_in*>(sa);
+            k.family = AF_INET;
+            std::memcpy(k.addr.data(), &sin->sin_addr, 4);
+            k.port = ntohs(sin->sin_port);
+        } else if (sa->sa_family == AF_INET6) {
+            const auto* sin6 = reinterpret_cast<const sockaddr_in6*>(sa);
+            k.family = AF_INET6;
+            std::memcpy(k.addr.data(), &sin6->sin6_addr, 16);
+            k.port = ntohs(sin6->sin6_port);
+            k.scope_id = sin6->sin6_scope_id;
+        }
+        return k;
+    }
+
+    void to_sockaddr(sockaddr_storage& ss, socklen_t& len) const {
+        std::memset(&ss, 0, sizeof(ss));
+        if (family == AF_INET) {
+            auto* sin = reinterpret_cast<sockaddr_in*>(&ss);
+            sin->sin_family = AF_INET;
+            std::memcpy(&sin->sin_addr, addr.data(), 4);
+            sin->sin_port = htons(port);
+            len = sizeof(sockaddr_in);
+        } else {
+            auto* sin6 = reinterpret_cast<sockaddr_in6*>(&ss);
+            sin6->sin6_family = AF_INET6;
+            std::memcpy(&sin6->sin6_addr, addr.data(), 16);
+            sin6->sin6_port = htons(port);
+            sin6->sin6_scope_id = scope_id;
+            len = sizeof(sockaddr_in6);
+        }
+    }
+};
+
+// Unified parsed metadata across session / data / ack segments.
+struct UnifiedMeta {
+    uint8_t protocol{};
+    uint32_t timestamp_minutes{};
+    uint32_t session_id{};
+    uint32_t sequence{};
+    uint32_t unack_sequence{};
+    uint16_t window_size{};
+    uint8_t status{};
+    uint8_t fragment_number{};
+    uint8_t prefix_length{};
+    uint16_t payload_length{};
+    uint8_t suffix_length{};
+    uint8_t low_mode{};
+    uint32_t low_mask{};
+    uint16_t extracted_length{};
+    uint8_t rotation{};
+};
+
+std::optional<UnifiedMeta> parse_unified_meta(const uint8_t* plain, size_t len) {
+    if (len != m::METADATA_LEN) return std::nullopt;
+    uint8_t proto = plain[0];
+    uint32_t now_min = minutes_now();
+    if (m::is_session_protocol(proto)) {
+        auto sm = m::decode_session_metadata(plain, len);
+        if (!sm.has_value() || !valid_timestamp_minutes(sm->timestamp_minutes, now_min)) {
+            return std::nullopt;
+        }
+        UnifiedMeta u;
+        u.protocol = sm->protocol;
+        u.timestamp_minutes = sm->timestamp_minutes;
+        u.session_id = sm->session_id;
+        u.sequence = sm->sequence;
+        u.status = sm->status;
+        u.payload_length = sm->payload_length;
+        u.suffix_length = sm->suffix_length;
+        return u;
+    }
+    auto dm = m::decode_data_metadata(plain, len);
+    if (!dm.has_value() || !valid_timestamp_minutes(dm->timestamp_minutes, now_min)) {
+        return std::nullopt;
+    }
+    UnifiedMeta u;
+    u.protocol = dm->protocol;
+    u.timestamp_minutes = dm->timestamp_minutes;
+    u.session_id = dm->session_id;
+    u.sequence = dm->sequence;
+    u.unack_sequence = dm->unack_sequence;
+    u.window_size = dm->window_size;
+    u.fragment_number = dm->fragment_number;
+    u.prefix_length = dm->prefix_length;
+    u.payload_length = dm->payload_length;
+    u.suffix_length = dm->suffix_length;
+    u.low_mode = dm->low_entropy_mode;
+    u.low_mask = dm->low_entropy_mask;
+    u.extracted_length = dm->extracted_length;
+    u.rotation = dm->mask_rotation;
+    return u;
+}
+
+// Stateful implicit-nonce cipher for one direction of a TCP carrier.
+class TcpDirection {
+public:
+    explicit TcpDirection(const std::vector<uint8_t>& key)
+        : key_(key), aead_(key) {}
+
+    TcpDirection(const std::vector<uint8_t>& key, const uint8_t first_nonce[m::NONCE_LEN])
+        : key_(key), aead_(key), has_nonce_(true) {
+        std::memcpy(nonce_, first_nonce, m::NONCE_LEN);
+    }
+
+    const std::vector<uint8_t>& key() const { return key_; }
+
+    bool seal_append(const std::string& username, const uint8_t* plain, size_t len,
+                     std::vector<uint8_t>& wire) {
+        bool first = !has_nonce_;
+        if (first) {
+            RAND_bytes(nonce_, m::NONCE_LEN);
+            m::apply_user_hint(nonce_, username);
+            has_nonce_ = true;
+            wire.insert(wire.end(), nonce_, nonce_ + m::NONCE_LEN);
+        } else {
+            m::increment_nonce(nonce_);
+        }
+        std::vector<uint8_t> sealed;
+        if (!aead_.seal(nonce_, plain, len, sealed)) return false;
+        wire.insert(wire.end(), sealed.begin(), sealed.end());
+        return true;
+    }
+
+    bool open_next(const uint8_t* sealed, size_t len, std::vector<uint8_t>& plain) {
+        if (!has_nonce_) return false;
+        m::increment_nonce(nonce_);
+        return aead_.open(nonce_, sealed, len, plain);
+    }
+
+private:
+    std::vector<uint8_t> key_;
+    m::Aead aead_;
+    uint8_t nonce_[m::NONCE_LEN]{};
+    bool has_nonce_{false};
+};
+
+// Inner SOCKS5 address encoding & decoding (preserves domains as ATYP 0x03).
+std::optional<std::vector<uint8_t>> build_socks_address(const std::string& host,
+                                                        uint16_t port) {
+    std::vector<uint8_t> out;
+    std::string clean = strip_brackets(host);
+    in_addr v4{};
+    in6_addr v6{};
+    if (::inet_pton(AF_INET, clean.c_str(), &v4) == 1) {
+        out.push_back(0x01);
+        const auto* p = reinterpret_cast<const uint8_t*>(&v4);
+        out.insert(out.end(), p, p + 4);
+    } else if (::inet_pton(AF_INET6, clean.c_str(), &v6) == 1) {
+        out.push_back(0x04);
+        const auto* p = reinterpret_cast<const uint8_t*>(&v6);
+        out.insert(out.end(), p, p + 16);
+    } else {
+        if (clean.empty() || clean.size() > 255) return std::nullopt;
+        out.push_back(0x03);
+        out.push_back(static_cast<uint8_t>(clean.size()));
+        out.insert(out.end(), clean.begin(), clean.end());
+    }
+    out.push_back(static_cast<uint8_t>(port >> 8));
+    out.push_back(static_cast<uint8_t>(port & 0xFF));
+    return out;
+}
+
+std::optional<std::vector<uint8_t>> build_inner_socks_request(uint8_t cmd,
+                                                              const std::string& host,
+                                                              uint16_t port) {
+    if (cmd == 0x01 && (host.empty() || port == 0)) return std::nullopt;
+    auto addr = build_socks_address(host, port);
+    if (!addr.has_value()) return std::nullopt;
+    std::vector<uint8_t> req = {0x05, cmd, 0x00};
+    req.insert(req.end(), addr->begin(), addr->end());
+    return req;
+}
+
+std::vector<uint8_t> build_inner_socks_reply(uint8_t rep = 0x00) {
+    return {0x05, rep, 0x00, 0x01, 0, 0, 0, 0, 0, 0};
+}
+
+// Returns <0 on malformed header, 0 if more bytes needed, or total header length.
+int socks_header_length(const std::deque<uint8_t>& buf) {
+    if (buf.size() < 4) return 0;
+    switch (buf[3]) {
+        case 0x01:
+            return (buf.size() < 10) ? 0 : 10;
+        case 0x04:
+            return (buf.size() < 22) ? 0 : 22;
+        case 0x03: {
+            if (buf.size() < 5) return 0;
+            size_t need = 7 + static_cast<size_t>(buf[4]);
+            return (buf.size() < need) ? 0 : static_cast<int>(need);
+        }
+        default:
+            return -1;
+    }
+}
+
+bool parse_socks_address_at(const uint8_t* data, size_t len, size_t at, std::string& host,
+                            uint16_t& port, size_t& next_at) {
+    if (at >= len) return false;
+    switch (data[at]) {
         case 0x01: {
-            if (payload.size() < at + 1 + 4 + 2) return std::nullopt;
-            char text[16];
-            std::snprintf(text, sizeof text, "%u.%u.%u.%u", payload[at + 1],
-                          payload[at + 2], payload[at + 3], payload[at + 4]);
+            if (len < at + 1 + 4 + 2) return false;
+            char text[INET_ADDRSTRLEN]{};
+            if (!::inet_ntop(AF_INET, data + at + 1, text, sizeof(text))) return false;
             host = text;
             at += 5;
             break;
         }
         case 0x03: {
-            uint8_t length = payload[at + 1];
-            if (payload.size() < at + 2 + length + 2) return std::nullopt;
-            host.assign(reinterpret_cast<const char*>(payload.data()) + at + 2, length);
-            at += 2 + length;
+            if (len < at + 2) return false;
+            size_t n = data[at + 1];
+            if (n == 0 || len < at + 2 + n + 2) return false;
+            host.assign(reinterpret_cast<const char*>(data + at + 2), n);
+            at += 2 + n;
             break;
         }
         case 0x04: {
-            if (payload.size() < at + 1 + 16 + 2) return std::nullopt;
-            char text[46];
-            std::snprintf(text, sizeof text,
-                          "%02x%02x:%02x%02x:%02x%02x:%02x%02x:%02x%02x:%02x%02x:%02x%02x:%02x%02x",
-                          payload[at + 1], payload[at + 2], payload[at + 3],
-                          payload[at + 4], payload[at + 5], payload[at + 6],
-                          payload[at + 7], payload[at + 8], payload[at + 9],
-                          payload[at + 10], payload[at + 11], payload[at + 12],
-                          payload[at + 13], payload[at + 14], payload[at + 15],
-                          payload[at + 16]);
+            if (len < at + 1 + 16 + 2) return false;
+            char text[INET6_ADDRSTRLEN]{};
+            if (!::inet_ntop(AF_INET6, data + at + 1, text, sizeof(text))) return false;
             host = text;
             at += 17;
             break;
         }
         default:
-            return std::nullopt;
+            return false;
     }
-    if (payload.size() < at + 2) return std::nullopt;
-    uint16_t port = (uint16_t(payload[at]) << 8) | payload[at + 1];
-    at += 2;
-    if (port == 0) return std::nullopt;
-    consumed = at;
-    return Destination{std::move(host), port, Transport::Tcp};
+    port = static_cast<uint16_t>((uint16_t(data[at]) << 8) | data[at + 1]);
+    next_at = at + 2;
+    return true;
 }
 
-/// The decrypted mieru session handed to the outbound module.
-class MieruStream : public InboundStream {
+// Wraps one UDP datagram in official mieru PacketOverStreamTunnel framing:
+//   0x00 | BE16(socks_pkt_len) | [0x00, 0x00, 0x00, ATYP, ADDR, PORT, payload] | 0xff
+std::optional<std::vector<uint8_t>> wrap_mieru_udp_frame(const std::string& host,
+                                                         uint16_t port,
+                                                         const uint8_t* payload,
+                                                         size_t payload_len) {
+    if (host.empty() || port == 0) return std::nullopt;
+    auto addr = build_socks_address(host, port);
+    if (!addr.has_value()) return std::nullopt;
+    size_t socks_len = 3 + addr->size() + payload_len;
+    if (socks_len > UINT16_MAX) return std::nullopt;
+
+    std::vector<uint8_t> frame;
+    frame.reserve(4 + socks_len);
+    frame.push_back(0x00);
+    frame.push_back(static_cast<uint8_t>(socks_len >> 8));
+    frame.push_back(static_cast<uint8_t>(socks_len & 0xFF));
+    frame.push_back(0x00);
+    frame.push_back(0x00);
+    frame.push_back(0x00);
+    frame.insert(frame.end(), addr->begin(), addr->end());
+    if (payload_len > 0) {
+        frame.insert(frame.end(), payload, payload + payload_len);
+    }
+    frame.push_back(0xFF);
+    return frame;
+}
+
+struct ParsedUdpDatagram {
+    std::string host;
+    uint16_t port{};
+    std::vector<uint8_t> payload;
+};
+
+std::optional<ParsedUdpDatagram> parse_socks_udp_packet(const uint8_t* pkt, size_t len) {
+    if (len < 6 || pkt[0] != 0 || pkt[1] != 0 || pkt[2] != 0) return std::nullopt;
+    ParsedUdpDatagram out;
+    size_t body_off = 0;
+    if (!parse_socks_address_at(pkt, len, 3, out.host, out.port, body_off)) {
+        return std::nullopt;
+    }
+    if (out.port == 0) return std::nullopt;
+    out.payload.assign(pkt + body_off, pkt + len);
+    return out;
+}
+
+enum class Role { Client, Server };
+
+class MieruLink;
+
+// One multiplexed mieru session over either a TCP or UDP MieruLink.
+class MieruSession : public std::enable_shared_from_this<MieruSession> {
 public:
-    MieruStream(int fd, std::vector<uint8_t> up_nonce, std::vector<uint8_t> down_nonce,
-                std::vector<uint8_t> key, uint32_t session_id,
-                std::vector<uint8_t> initial)
-        : fd_(fd), up_nonce_(std::move(up_nonce)), down_nonce_(std::move(down_nonce)),
-          down_nonce_prefix_(down_nonce_), session_id_(session_id) {
-        up_ = std::make_unique<Aead>(key);
-        down_ = std::make_unique<Aead>(key);
-        if (!initial.empty()) pending_.push_back(std::move(initial));
+    MieruSession(std::weak_ptr<MieruLink> link, Role role, bool is_tcp, uint16_t mtu,
+                 uint32_t session_id, PeerKey peer, std::string username,
+                 std::string user_email, std::weak_ptr<void> user_gen,
+                 std::vector<uint8_t> key)
+        : link_(std::move(link)),
+          role_(role),
+          is_tcp_(is_tcp),
+          mtu_(mtu),
+          session_id_(session_id),
+          peer_(peer),
+          username_(std::move(username)),
+          user_email_(std::move(user_email)),
+          user_gen_(std::move(user_gen)),
+          key_(std::move(key)),
+          aead_(key_) {}
+
+    uint32_t id() const { return session_id_; }
+    const PeerKey& peer() const { return peer_; }
+    const std::string& username() const { return username_; }
+    const std::string& user_email() const { return user_email_; }
+    const std::vector<uint8_t>& key() const { return key_; }
+    const m::Aead& aead() const { return aead_; }
+    bool is_user_current() const {
+        return role_ == Role::Client || !user_gen_.expired();
+    }
+    bool is_closed() const { return closed_.load(std::memory_order_acquire); }
+
+    bool send_open(uint8_t proto, const std::vector<uint8_t>& payload);
+    bool send_ack();
+    bool write_app(const uint8_t* data, size_t len);
+    void close_session(bool send_request);
+    void mark_link_dead();
+
+    void on_segment(const UnifiedMeta& meta, const uint8_t* payload, size_t payload_len);
+    void tick_udp();
+
+    bool wait_open_response(std::chrono::milliseconds timeout) {
+        std::unique_lock<std::mutex> lock(mutex_);
+        bool ok = cv_.wait_for(lock, timeout, [&] {
+            return open_resp_received_ || remote_eof_ || aborted_;
+        });
+        return ok && open_resp_received_ && open_status_ == 0 && !aborted_;
     }
 
-    size_t read(uint8_t* buffer, size_t capacity) override {
-        if (!pending_.empty()) {
-            size_t n = std::min(capacity, pending_.front().size());
-            std::memcpy(buffer, pending_.front().data(), n);
-            pending_.pop_front();
+    // Reads up to `cap` application bytes. Returns 0 on clean EOF; throws on abort.
+    size_t read_app(uint8_t* buf, size_t cap,
+                    std::optional<std::chrono::milliseconds> idle_timeout = std::nullopt) {
+        std::unique_lock<std::mutex> lock(mutex_);
+        if (idle_timeout.has_value()) {
+            bool ready = cv_.wait_for(lock, *idle_timeout, [&] {
+                return !pipe_.empty() || remote_eof_ || aborted_;
+            });
+            if (!ready) return 0;
+        } else {
+            cv_.wait(lock, [&] { return !pipe_.empty() || remote_eof_ || aborted_; });
+        }
+        if (!pipe_.empty()) {
+            size_t n = std::min(cap, pipe_.size());
+            for (size_t i = 0; i < n; ++i) {
+                buf[i] = pipe_.front();
+                pipe_.pop_front();
+            }
+            cv_.notify_all();
             return n;
         }
-        // Read one data segment: sealed metadata (32+16), optional payload.
-        uint8_t meta_sealed[m::METADATA_LEN + m::TAG_LEN];
-        if (!read_exact(fd_, meta_sealed, sizeof meta_sealed)) return 0;
-        std::vector<uint8_t> meta_plain;
-        if (!up_->open(up_nonce_.data(),
-                       std::vector<uint8_t>(meta_sealed, meta_sealed + sizeof meta_sealed),
-                       meta_plain)) {
-            return 0;
-        }
-        increment_nonce(up_nonce_);
-        auto metadata = m::decode_data_metadata(meta_plain.data(), meta_plain.size());
-        if (!metadata.has_value()) return 0;
-        if (metadata->session_id != session_id_) return 0;
+        if (aborted_) throw OpenError(OpenError::Kind::Transport);
+        return 0;
+    }
 
-        // Data metadata order: prefix padding, sealed payload, suffix padding.
-        if (metadata->prefix_length > 0) {
-            std::vector<uint8_t> discard(metadata->prefix_length);
-            if (!read_exact(fd_, discard.data(), discard.size())) return 0;
+    // Reads an inner SOCKS5 request (VER CMD RSV ATYP ADDR PORT).
+    std::optional<std::pair<uint8_t, Destination>> read_inner_socks_request(
+        std::chrono::milliseconds timeout) {
+        auto deadline = std::chrono::steady_clock::now() + timeout;
+        std::unique_lock<std::mutex> lock(mutex_);
+        for (;;) {
+            int hlen = socks_header_length(pipe_);
+            if (hlen < 0) return std::nullopt;
+            if (hlen > 0) {
+                std::vector<uint8_t> hdr(static_cast<size_t>(hlen));
+                for (int i = 0; i < hlen; ++i) {
+                    hdr[static_cast<size_t>(i)] = pipe_.front();
+                    pipe_.pop_front();
+                }
+                cv_.notify_all();
+                if (hdr[0] != 0x05 || (hdr[1] != 0x01 && hdr[1] != 0x03) || hdr[2] != 0x00) {
+                    return std::nullopt;
+                }
+                std::string host;
+                uint16_t port = 0;
+                size_t next_off = 0;
+                if (!parse_socks_address_at(hdr.data(), hdr.size(), 3, host, port, next_off)) {
+                    return std::nullopt;
+                }
+                if (hdr[1] == 0x01 && (host.empty() || port == 0)) return std::nullopt;
+                Transport tr = (hdr[1] == 0x03) ? Transport::Udp : Transport::Tcp;
+                return std::make_pair(hdr[1], Destination{std::move(host), port, tr});
+            }
+            if (remote_eof_ || aborted_) return std::nullopt;
+            auto now = std::chrono::steady_clock::now();
+            if (now >= deadline) return std::nullopt;
+            cv_.wait_until(lock, deadline);
         }
-        std::vector<uint8_t> payload_plain;
-        if (metadata->payload_length > 0) {
-            std::vector<uint8_t> payload_sealed(size_t(metadata->payload_length) +
-                                                m::TAG_LEN);
-            if (!read_exact(fd_, payload_sealed.data(), payload_sealed.size())) return 0;
-            if (!up_->open(up_nonce_.data(), payload_sealed, payload_plain)) return 0;
-            increment_nonce(up_nonce_);
+    }
+
+    // Reads and validates an inner SOCKS5 reply (VER==5, REP==0, RSV==0).
+    bool read_inner_socks_reply(std::chrono::milliseconds timeout) {
+        auto deadline = std::chrono::steady_clock::now() + timeout;
+        std::unique_lock<std::mutex> lock(mutex_);
+        for (;;) {
+            int hlen = socks_header_length(pipe_);
+            if (hlen < 0) return false;
+            if (hlen > 0) {
+                std::vector<uint8_t> hdr(static_cast<size_t>(hlen));
+                for (int i = 0; i < hlen; ++i) {
+                    hdr[static_cast<size_t>(i)] = pipe_.front();
+                    pipe_.pop_front();
+                }
+                cv_.notify_all();
+                return hdr[0] == 0x05 && hdr[1] == 0x00 && hdr[2] == 0x00;
+            }
+            if (remote_eof_ || aborted_) return false;
+            auto now = std::chrono::steady_clock::now();
+            if (now >= deadline) return false;
+            cv_.wait_until(lock, deadline);
         }
-        if (metadata->suffix_length > 0) {
-            std::vector<uint8_t> discard(metadata->suffix_length);
-            if (!read_exact(fd_, discard.data(), discard.size())) return 0;
+    }
+
+    // Reads one PacketOverStreamTunnel UDP frame: 0x00 | BE16(len) | socks_pkt | 0xff.
+    std::optional<ParsedUdpDatagram> read_udp_frame(
+        std::optional<std::chrono::milliseconds> idle_timeout = std::nullopt) {
+        auto deadline = idle_timeout.has_value()
+                            ? std::optional{std::chrono::steady_clock::now() + *idle_timeout}
+                            : std::nullopt;
+        std::unique_lock<std::mutex> lock(mutex_);
+        for (;;) {
+            if (!pipe_.empty()) {
+                if (pipe_[0] != 0x00) {
+                    aborted_ = true;
+                    return std::nullopt;
+                }
+                if (pipe_.size() >= 3) {
+                    size_t pkt_len = (static_cast<size_t>(pipe_[1]) << 8) | pipe_[2];
+                    size_t total = 4 + pkt_len;
+                    if (pipe_.size() >= total) {
+                        if (pipe_[total - 1] != 0xFF) {
+                            aborted_ = true;
+                            return std::nullopt;
+                        }
+                        std::vector<uint8_t> pkt(pkt_len);
+                        pipe_.pop_front();
+                        pipe_.pop_front();
+                        pipe_.pop_front();
+                        for (size_t i = 0; i < pkt_len; ++i) {
+                            pkt[i] = pipe_.front();
+                            pipe_.pop_front();
+                        }
+                        pipe_.pop_front();  // 0xFF
+                        cv_.notify_all();
+                        return parse_socks_udp_packet(pkt.data(), pkt.size());
+                    }
+                }
+            }
+            if (remote_eof_ || aborted_) return std::nullopt;
+            if (deadline.has_value()) {
+                auto now = std::chrono::steady_clock::now();
+                if (now >= *deadline) return std::nullopt;
+                cv_.wait_until(lock, *deadline);
+            } else {
+                cv_.wait(lock);
+            }
         }
-        size_t n = std::min(capacity, payload_plain.size());
-        std::memcpy(buffer, payload_plain.data(), n);
+    }
+
+private:
+    struct Flight {
+        uint8_t protocol{};
+        uint8_t fragment{};
+        std::vector<uint8_t> payload;
+        std::chrono::steady_clock::time_point sent_at{};
+        std::chrono::milliseconds rto{250};
+        uint8_t tx_count{1};
+    };
+
+    bool emit_segment(uint8_t proto, uint32_t seq, uint8_t fragment,
+                      const uint8_t* payload, size_t payload_len, bool track_flight);
+
+    uint16_t current_window_locked() const {
+        size_t used = pipe_.size() + held_bytes_;
+        size_t room = (kMaxPipeBytes > used) ? (kMaxPipeBytes - used) : 0;
+        size_t frag = max_fragment_payload(is_tcp_, mtu_);
+        size_t w = room / std::max<size_t>(1, frag);
+        return static_cast<uint16_t>(std::min<size_t>(w, kDefaultWindow));
+    }
+
+    void acknowledge_locked(uint32_t unack) {
+        if (!is_tcp_ && role_ == Role::Client && !open_resp_received_) {
+            return;
+        }
+        for (auto it = flights_.begin(); it != flights_.end();) {
+            uint32_t seq = it->first;
+            // Sequence `seq` is before `unack` in modular u32 space iff
+            // 1 <= (unack - seq) <= 2^31.
+            uint32_t dist = unack - seq;
+            if (seq != unack && dist <= 0x80000000u &&
+                it->second.protocol != m::CloseSessionRequest) {
+                it = flights_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        send_cv_.notify_all();
+    }
+
+    void push_ordered_locked(uint32_t seq, const uint8_t* data, size_t len,
+                             bool& trigger_ack) {
+        uint32_t offset = seq - next_recv_;
+        if (offset == 0) {
+            if (len > 0) {
+                pipe_.insert(pipe_.end(), data, data + len);
+            }
+            next_recv_ = next_recv_ + 1;
+            for (;;) {
+                auto it = held_.find(next_recv_);
+                if (it == held_.end()) break;
+                held_bytes_ -= it->second.size();
+                if (!it->second.empty()) {
+                    pipe_.insert(pipe_.end(), it->second.begin(), it->second.end());
+                }
+                held_.erase(it);
+                next_recv_ = next_recv_ + 1;
+            }
+            cv_.notify_all();
+        } else if (offset < kDefaultWindow) {
+            if (held_.find(seq) == held_.end() &&
+                held_bytes_ + len <= kMaxPipeBytes) {
+                held_.emplace(seq, std::vector<uint8_t>(data, data + len));
+                held_bytes_ += len;
+            }
+            if (!is_tcp_) trigger_ack = true;
+        } else if (!is_tcp_) {
+            // Duplicate old segment: re-ACK so peer advances.
+            trigger_ack = true;
+        }
+    }
+
+    std::weak_ptr<MieruLink> link_;
+    Role role_;
+    bool is_tcp_;
+    uint16_t mtu_;
+    uint32_t session_id_;
+    PeerKey peer_;
+    std::string username_;
+    std::string user_email_;
+    std::weak_ptr<void> user_gen_;
+    std::vector<uint8_t> key_;
+    m::Aead aead_;
+
+    std::mutex write_serialize_mutex_;
+    std::mutex mutex_;
+    std::condition_variable cv_;
+    std::condition_variable send_cv_;
+    std::deque<uint8_t> pipe_;
+    uint32_t next_recv_{0};
+    std::map<uint32_t, std::vector<uint8_t>> held_;
+    size_t held_bytes_{0};
+
+    uint32_t next_send_{0};
+    std::map<uint32_t, Flight> flights_;
+    uint16_t peer_window_{kDefaultWindow};
+
+    bool open_resp_received_{false};
+    uint8_t open_status_{0};
+    bool remote_eof_{false};
+    bool aborted_{false};
+    bool close_sent_{false};
+    std::optional<uint32_t> pending_remote_close_seq_;
+    std::chrono::steady_clock::time_point remote_close_deadline_{};
+    std::atomic<bool> closed_{false};
+};
+
+struct StoredUser {
+    std::string email;
+    std::string username;
+    std::vector<uint8_t> hashed_password;
+    std::shared_ptr<void> generation;
+};
+
+using UserSnapshot = std::vector<StoredUser>;
+using SessionHandlerFn =
+    std::function<void(std::shared_ptr<MieruLink>, std::shared_ptr<MieruSession>)>;
+
+// Underlying TCP or UDP mieru carrier multiplexing sessions.
+class MieruLink : public std::enable_shared_from_this<MieruLink> {
+public:
+    MieruLink(Role role, bool is_tcp, int fd, uint16_t mtu, PeerKey default_peer,
+              std::shared_ptr<NonceReplayFilter> replay,
+              std::function<UserSnapshot()> get_users, SessionHandlerFn on_new_session)
+        : role_(role),
+          is_tcp_(is_tcp),
+          fd_(fd),
+          mtu_(mtu),
+          default_peer_(default_peer),
+          replay_(std::move(replay)),
+          get_users_(std::move(get_users)),
+          on_new_session_(std::move(on_new_session)) {}
+
+    ~MieruLink() {
+        close_link();
+        if (reader_thread_.joinable()) {
+            if (reader_thread_.get_id() == std::this_thread::get_id()) {
+                reader_thread_.detach();
+            } else {
+                reader_thread_.join();
+            }
+        }
+        if (timer_thread_.joinable()) {
+            if (timer_thread_.get_id() == std::this_thread::get_id()) {
+                timer_thread_.detach();
+            } else {
+                timer_thread_.join();
+            }
+        }
+    }
+
+    void init_client(const std::string& username, const std::vector<uint8_t>& key) {
+        std::lock_guard<std::mutex> lock(send_mutex_);
+        bound_username_ = username;
+        client_key_ = key;
+        if (is_tcp_) {
+            tcp_send_ = std::make_unique<TcpDirection>(key);
+        }
+    }
+
+    void start() {
+        auto self = shared_from_this();
+        if (is_tcp_) {
+            reader_thread_ = std::thread([self]() { self->tcp_reader_loop(); });
+        } else {
+            reader_thread_ = std::thread([self]() { self->udp_reader_loop(); });
+            timer_thread_ = std::thread([self]() { self->udp_timer_loop(); });
+        }
+    }
+
+    bool is_alive() const { return alive_.load(std::memory_order_acquire); }
+    bool is_tcp() const { return is_tcp_; }
+    uint16_t mtu() const { return mtu_; }
+    Role role() const { return role_; }
+    const PeerKey& default_peer() const { return default_peer_; }
+
+    size_t active_session_count() {
+        std::lock_guard<std::mutex> lock(sessions_mutex_);
+        size_t count = 0;
+        for (auto it = sessions_.begin(); it != sessions_.end();) {
+            auto s = it->second.lock();
+            if (!s || s->is_closed()) {
+                it = sessions_.erase(it);
+            } else {
+                ++count;
+                ++it;
+            }
+        }
+        return count;
+    }
+
+    std::shared_ptr<MieruSession> create_client_session() {
+        if (!is_alive()) return nullptr;
+        uint32_t sid = 0;
+        {
+            std::lock_guard<std::mutex> lock(sessions_mutex_);
+            for (int tries = 0; tries < 64; ++tries) {
+                uint32_t cand = 0;
+                RAND_bytes(reinterpret_cast<uint8_t*>(&cand), sizeof(cand));
+                if (cand == 0) cand = 1;
+                auto key = std::make_pair(default_peer_, cand);
+                if (sessions_.find(key) == sessions_.end()) {
+                    sid = cand;
+                    break;
+                }
+            }
+            if (sid == 0) return nullptr;
+            auto sess = std::make_shared<MieruSession>(
+                weak_from_this(), Role::Client, is_tcp_, mtu_, sid, default_peer_,
+                bound_username_, "", std::weak_ptr<void>{}, client_key_);
+            sessions_[{default_peer_, sid}] = sess;
+            return sess;
+        }
+    }
+
+    void remove_session(const PeerKey& peer, uint32_t sid) {
+        std::lock_guard<std::mutex> lock(sessions_mutex_);
+        sessions_.erase({peer, sid});
+        retired_[{peer, sid}] = std::chrono::steady_clock::now();
+    }
+
+    bool send_wire_segment(const MieruSession& sess, const std::vector<uint8_t>& meta32,
+                           const std::vector<uint8_t>& prefix, const uint8_t* payload,
+                           size_t payload_len, const std::vector<uint8_t>& suffix) {
+        if (!is_alive()) return false;
+        if (is_tcp_) {
+            std::lock_guard<std::mutex> lock(send_mutex_);
+            if (!is_alive() || !tcp_send_) return false;
+            std::vector<uint8_t> wire;
+            wire.reserve(m::NONCE_LEN + m::METADATA_LEN + m::TAG_LEN + prefix.size() +
+                         payload_len + m::TAG_LEN + suffix.size());
+            if (!tcp_send_->seal_append(sess.username(), meta32.data(), meta32.size(),
+                                        wire)) {
+                return false;
+            }
+            wire.insert(wire.end(), prefix.begin(), prefix.end());
+            if (payload_len > 0) {
+                if (!tcp_send_->seal_append(sess.username(), payload, payload_len, wire)) {
+                    return false;
+                }
+            }
+            wire.insert(wire.end(), suffix.begin(), suffix.end());
+            int fd = fd_.load(std::memory_order_acquire);
+            if (fd < 0 || !write_all_fd(fd, wire.data(), wire.size())) {
+                close_link_locked_fd();
+                return false;
+            }
+            return true;
+        } else {
+            uint8_t nonce[m::NONCE_LEN];
+            RAND_bytes(nonce, sizeof(nonce));
+            m::apply_user_hint(nonce, sess.username());
+            std::vector<uint8_t> wire;
+            wire.reserve(m::NONCE_LEN + m::METADATA_LEN + m::TAG_LEN + prefix.size() +
+                         payload_len + m::TAG_LEN + suffix.size());
+            wire.insert(wire.end(), nonce, nonce + m::NONCE_LEN);
+            std::vector<uint8_t> sealed_meta;
+            if (!sess.aead().seal(nonce, meta32.data(), meta32.size(), sealed_meta)) {
+                return false;
+            }
+            wire.insert(wire.end(), sealed_meta.begin(), sealed_meta.end());
+            wire.insert(wire.end(), prefix.begin(), prefix.end());
+            if (payload_len > 0) {
+                std::vector<uint8_t> sealed_payload;
+                if (!sess.aead().seal(nonce, payload, payload_len, sealed_payload)) {
+                    return false;
+                }
+                wire.insert(wire.end(), sealed_payload.begin(), sealed_payload.end());
+            }
+            wire.insert(wire.end(), suffix.begin(), suffix.end());
+
+            int fd = fd_.load(std::memory_order_acquire);
+            if (fd < 0) return false;
+            if (role_ == Role::Client) {
+                ssize_t n = ::send(fd, wire.data(), wire.size(), send_flags());
+                return n == static_cast<ssize_t>(wire.size());
+            } else {
+                sockaddr_storage ss{};
+                socklen_t ss_len = 0;
+                sess.peer().to_sockaddr(ss, ss_len);
+                ssize_t n = ::sendto(fd, wire.data(), wire.size(), send_flags(),
+                                     reinterpret_cast<const sockaddr*>(&ss), ss_len);
+                return n == static_cast<ssize_t>(wire.size());
+            }
+        }
+    }
+
+    void close_link() {
+        if (!alive_.exchange(false, std::memory_order_acq_rel)) return;
+        close_link_locked_fd();
+        std::vector<std::shared_ptr<MieruSession>> live;
+        {
+            std::lock_guard<std::mutex> lock(sessions_mutex_);
+            for (auto& [k, w] : sessions_) {
+                if (auto s = w.lock()) live.push_back(std::move(s));
+            }
+            sessions_.clear();
+        }
+        for (auto& s : live) {
+            s->mark_link_dead();
+        }
+    }
+
+private:
+    void close_link_locked_fd() {
+        int fd = fd_.exchange(-1, std::memory_order_acq_rel);
+        if (fd >= 0) {
+            ::shutdown(fd, SHUT_RDWR);
+            ::close(fd);
+        }
+    }
+
+    struct BufferedTcpInput {
+        int fd{-1};
+        std::vector<uint8_t> buf{std::vector<uint8_t>(128 * 1024)};
+        size_t head{0};
+        size_t tail{0};
+
+        bool fill(size_t need) {
+            if (tail - head >= need) return true;
+            if (head == tail) {
+                head = 0;
+                tail = 0;
+            } else if (buf.size() - head < need) {
+                std::memmove(buf.data(), buf.data() + head, tail - head);
+                tail -= head;
+                head = 0;
+            }
+            if (need > buf.size()) buf.resize(need);
+            while (tail - head < need) {
+                ssize_t n = ::recv(fd, buf.data() + tail, buf.size() - tail, 0);
+                if (n > 0) {
+                    tail += static_cast<size_t>(n);
+                    continue;
+                }
+                if (n < 0 && errno == EINTR) continue;
+                return false;
+            }
+            return true;
+        }
+
+        const uint8_t* take(size_t n) {
+            const uint8_t* p = buf.data() + head;
+            head += n;
+            return p;
+        }
+    };
+
+    struct DiscoveredAccount {
+        std::string email;
+        std::string username;
+        std::shared_ptr<void> generation;
+        std::vector<uint8_t> key;
+        UnifiedMeta meta;
+    };
+
+    std::optional<DiscoveredAccount> discover_first(const uint8_t nonce[m::NONCE_LEN],
+                                                    const uint8_t sealed_meta[48]) {
+        if (role_ == Role::Client) {
+            m::Aead aead(client_key_);
+            std::vector<uint8_t> plain;
+            if (!aead.open(nonce, sealed_meta, 48, plain)) return std::nullopt;
+            auto meta = parse_unified_meta(plain.data(), plain.size());
+            if (!meta.has_value()) return std::nullopt;
+            return DiscoveredAccount{"", bound_username_, nullptr, client_key_, *meta};
+        }
+
+        auto users = get_users_ ? get_users_() : UserSnapshot{};
+        auto salts = m::time_salts(unix_now());
+        for (const auto& user : users) {
+            if (!m::check_user_hint(nonce, user.username)) continue;
+            for (const auto& salt : salts) {
+                auto key = m::derive_key(user.hashed_password, salt);
+                m::Aead attempt(key);
+                std::vector<uint8_t> plain;
+                if (attempt.open(nonce, sealed_meta, 48, plain)) {
+                    auto meta = parse_unified_meta(plain.data(), plain.size());
+                    if (!meta.has_value()) return std::nullopt;
+                    return DiscoveredAccount{user.email, user.username, user.generation,
+                                             std::move(key), *meta};
+                }
+            }
+        }
+        return std::nullopt;
+    }
+
+    bool valid_incoming_proto(uint8_t proto) const {
+        if (role_ == Role::Server) {
+            return proto == m::OpenSessionRequest || proto == m::CloseSessionRequest ||
+                   proto == m::CloseSessionResponse || proto == m::DataClientToServer ||
+                   proto == m::DataClientToServerLowEntropy ||
+                   proto == m::AckClientToServer;
+        }
+        return proto == m::OpenSessionResponse || proto == m::CloseSessionRequest ||
+               proto == m::CloseSessionResponse || proto == m::DataServerToClient ||
+               proto == m::DataServerToClientLowEntropy || proto == m::AckServerToClient;
+    }
+
+    void dispatch_segment(const PeerKey& peer, const UnifiedMeta& meta,
+                          const uint8_t* payload, size_t payload_len,
+                          const std::string& username, const std::string& email,
+                          const std::weak_ptr<void>& gen,
+                          const std::vector<uint8_t>& key) {
+        if (!valid_incoming_proto(meta.protocol)) return;
+
+        std::shared_ptr<MieruSession> existing;
+        bool is_retired = false;
+        {
+            std::lock_guard<std::mutex> lock(sessions_mutex_);
+            auto it = sessions_.find({peer, meta.session_id});
+            if (it != sessions_.end()) existing = it->second.lock();
+            if (!existing && retired_.find({peer, meta.session_id}) != retired_.end()) {
+                is_retired = true;
+            }
+        }
+
+        if (meta.protocol == m::OpenSessionRequest && role_ == Role::Server) {
+            if (meta.session_id == 0 || is_retired) return;
+            if (existing) {
+                if (!is_tcp_) existing->send_ack();
+                return;
+            }
+            if (gen.expired()) return;
+
+            auto sess = std::make_shared<MieruSession>(
+                weak_from_this(), Role::Server, is_tcp_, mtu_, meta.session_id, peer,
+                username, email, gen, key);
+            {
+                std::lock_guard<std::mutex> lock(sessions_mutex_);
+                if (!is_alive()) return;
+                sessions_[{peer, meta.session_id}] = sess;
+            }
+            sess->on_segment(meta, payload, payload_len);
+            if (!is_tcp_) sess->send_ack();
+            if (!sess->send_open(m::OpenSessionResponse, {})) {
+                sess->close_session(false);
+                return;
+            }
+            if (on_new_session_) {
+                on_new_session_(shared_from_this(), std::move(sess));
+            }
+            return;
+        }
+
+        if (existing) {
+            if (existing->key() != key) return;
+            existing->on_segment(meta, payload, payload_len);
+        }
+    }
+
+    void tcp_reader_loop() {
+        BufferedTcpInput in;
+        in.fd = fd_.load(std::memory_order_acquire);
+        if (in.fd < 0) return;
+
+        std::unique_ptr<TcpDirection> recv_dir;
+        std::string bound_email;
+        std::weak_ptr<void> bound_gen;
+
+        while (is_alive()) {
+            bool first = (recv_dir == nullptr);
+            size_t hdr_len = first ? (m::NONCE_LEN + m::METADATA_LEN + m::TAG_LEN)
+                                   : (m::METADATA_LEN + m::TAG_LEN);
+            if (!in.fill(hdr_len)) break;
+            const uint8_t* hdr = in.take(hdr_len);
+
+            UnifiedMeta meta{};
+            if (first) {
+                if (replay_ && replay_->reject_and_record(hdr)) break;
+                auto disc = discover_first(hdr, hdr + m::NONCE_LEN);
+                if (!disc.has_value()) break;
+                recv_dir = std::make_unique<TcpDirection>(disc->key, hdr);
+                bound_email = disc->email;
+                bound_gen = disc->generation;
+                if (role_ == Role::Server) {
+                    std::lock_guard<std::mutex> lock(send_mutex_);
+                    bound_username_ = disc->username;
+                    tcp_send_ = std::make_unique<TcpDirection>(disc->key);
+                }
+                meta = disc->meta;
+            } else {
+                std::vector<uint8_t> plain_meta;
+                if (!recv_dir->open_next(hdr, hdr_len, plain_meta)) break;
+                auto parsed = parse_unified_meta(plain_meta.data(), plain_meta.size());
+                if (!parsed.has_value()) break;
+                meta = *parsed;
+            }
+
+            if (meta.prefix_length > 0) {
+                if (!in.fill(meta.prefix_length)) break;
+                in.take(meta.prefix_length);
+            }
+
+            std::vector<uint8_t> payload_plain;
+            if (meta.payload_length > 0) {
+                size_t wire_len = static_cast<size_t>(meta.payload_length) + m::TAG_LEN;
+                if (!in.fill(wire_len)) break;
+                const uint8_t* wire_payload = in.take(wire_len);
+                if (m::is_low_entropy_protocol(meta.protocol)) {
+                    auto decoded = m::low_entropy_decode(
+                        wire_payload, meta.payload_length, meta.extracted_length,
+                        meta.low_mode, meta.low_mask, meta.rotation);
+                    if (!decoded.has_value()) break;
+                    decoded->insert(decoded->end(), wire_payload + meta.payload_length,
+                                    wire_payload + wire_len);
+                    if (!recv_dir->open_next(decoded->data(), decoded->size(),
+                                             payload_plain)) {
+                        break;
+                    }
+                } else {
+                    if (!recv_dir->open_next(wire_payload, wire_len, payload_plain)) {
+                        break;
+                    }
+                }
+            }
+
+            if (meta.suffix_length > 0) {
+                if (!in.fill(meta.suffix_length)) break;
+                in.take(meta.suffix_length);
+            }
+
+            dispatch_segment(default_peer_, meta, payload_plain.data(),
+                             payload_plain.size(), bound_username_, bound_email, bound_gen,
+                             recv_dir->key());
+        }
+
+        close_link();
+    }
+
+    void udp_reader_loop() {
+        std::vector<uint8_t> pkt(65536);
+        while (is_alive()) {
+            int fd = fd_.load(std::memory_order_acquire);
+            if (fd < 0) break;
+            struct pollfd pfd{fd, POLLIN, 0};
+            int pr = ::poll(&pfd, 1, 100);
+            if (pr < 0) {
+                if (errno == EINTR) continue;
+                break;
+            }
+            if (pr == 0) continue;
+
+            sockaddr_storage from{};
+            socklen_t from_len = sizeof(from);
+            ssize_t n = ::recvfrom(fd, pkt.data(), pkt.size(), 0,
+                                   reinterpret_cast<sockaddr*>(&from), &from_len);
+            if (n < 0) {
+                if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
+                if (role_ == Role::Client) break;
+                continue;
+            }
+            if (n < static_cast<ssize_t>(m::NONCE_LEN + m::METADATA_LEN + m::TAG_LEN)) {
+                continue;
+            }
+
+            PeerKey peer = (role_ == Role::Client)
+                               ? default_peer_
+                               : PeerKey::from_sockaddr(
+                                     reinterpret_cast<const sockaddr*>(&from));
+            if (role_ == Role::Client) {
+                PeerKey actual = PeerKey::from_sockaddr(
+                    reinterpret_cast<const sockaddr*>(&from));
+                if (actual.port != default_peer_.port ||
+                    actual.addr != default_peer_.addr) {
+                    continue;
+                }
+            }
+
+            if (replay_ && replay_->reject_and_record(pkt.data())) continue;
+
+            const uint8_t* nonce = pkt.data();
+            const uint8_t* sealed_meta = pkt.data() + m::NONCE_LEN;
+            const uint8_t* rest = pkt.data() + 72;
+            size_t rest_len = static_cast<size_t>(n) - 72;
+
+            // 1. Check already-known sessions for this peer first.
+            std::shared_ptr<MieruSession> matched_sess;
+            UnifiedMeta meta{};
+            {
+                std::vector<std::shared_ptr<MieruSession>> peer_sessions;
+                {
+                    std::lock_guard<std::mutex> lock(sessions_mutex_);
+                    auto it = sessions_.lower_bound({peer, 0});
+                    while (it != sessions_.end() && it->first.first == peer) {
+                        if (auto s = it->second.lock()) peer_sessions.push_back(std::move(s));
+                        ++it;
+                    }
+                }
+                std::set<std::vector<uint8_t>> tried_keys;
+                for (const auto& s : peer_sessions) {
+                    if (!tried_keys.insert(s->key()).second) continue;
+                    std::vector<uint8_t> plain_meta;
+                    if (!s->aead().open(nonce, sealed_meta, 48, plain_meta)) continue;
+                    auto parsed = parse_unified_meta(plain_meta.data(), plain_meta.size());
+                    if (!parsed.has_value()) break;
+                    meta = *parsed;
+                    for (const auto& cand : peer_sessions) {
+                        if (cand->id() == meta.session_id && cand->key() == s->key()) {
+                            matched_sess = cand;
+                            break;
+                        }
+                    }
+                    break;
+                }
+            }
+
+            std::string uname;
+            std::string uemail;
+            std::weak_ptr<void> ugen;
+            std::vector<uint8_t> ukey;
+            if (matched_sess) {
+                uname = matched_sess->username();
+                uemail = matched_sess->user_email();
+                ukey = matched_sess->key();
+            } else {
+                auto disc = discover_first(nonce, sealed_meta);
+                if (!disc.has_value()) continue;
+                meta = disc->meta;
+                if (role_ == Role::Server &&
+                    (meta.protocol != m::OpenSessionRequest || meta.session_id == 0)) {
+                    continue;
+                }
+                uname = std::move(disc->username);
+                uemail = std::move(disc->email);
+                ugen = disc->generation;
+                ukey = std::move(disc->key);
+            }
+
+            if (rest_len < meta.prefix_length) continue;
+            const uint8_t* body = rest + meta.prefix_length;
+            size_t body_len = rest_len - meta.prefix_length;
+
+            std::vector<uint8_t> payload_plain;
+            if (meta.payload_length == 0) {
+                if (body_len != meta.suffix_length) continue;
+            } else {
+                size_t wire_len = static_cast<size_t>(meta.payload_length) + m::TAG_LEN;
+                if (body_len != wire_len + meta.suffix_length) continue;
+                m::Aead pkt_aead(ukey);
+                if (m::is_low_entropy_protocol(meta.protocol)) {
+                    auto decoded = m::low_entropy_decode(
+                        body, meta.payload_length, meta.extracted_length, meta.low_mode,
+                        meta.low_mask, meta.rotation);
+                    if (!decoded.has_value()) continue;
+                    decoded->insert(decoded->end(), body + meta.payload_length,
+                                    body + wire_len);
+                    if (!pkt_aead.open(nonce, decoded->data(), decoded->size(),
+                                       payload_plain)) {
+                        continue;
+                    }
+                } else {
+                    if (!pkt_aead.open(nonce, body, wire_len, payload_plain)) continue;
+                }
+            }
+
+            dispatch_segment(peer, meta, payload_plain.data(), payload_plain.size(),
+                             uname, uemail, ugen, ukey);
+        }
+        close_link();
+    }
+
+    void udp_timer_loop() {
+        while (is_alive()) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            if (!is_alive()) break;
+            std::vector<std::shared_ptr<MieruSession>> live;
+            {
+                std::lock_guard<std::mutex> lock(sessions_mutex_);
+                auto now = std::chrono::steady_clock::now();
+                for (auto it = retired_.begin(); it != retired_.end();) {
+                    if (now - it->second > std::chrono::seconds(60)) {
+                        it = retired_.erase(it);
+                    } else {
+                        ++it;
+                    }
+                }
+                for (auto it = sessions_.begin(); it != sessions_.end();) {
+                    if (auto s = it->second.lock()) {
+                        live.push_back(std::move(s));
+                        ++it;
+                    } else {
+                        it = sessions_.erase(it);
+                    }
+                }
+            }
+            for (auto& s : live) {
+                s->tick_udp();
+            }
+        }
+    }
+
+    Role role_;
+    bool is_tcp_;
+    std::atomic<int> fd_;
+    uint16_t mtu_;
+    PeerKey default_peer_;
+    std::shared_ptr<NonceReplayFilter> replay_;
+    std::function<UserSnapshot()> get_users_;
+    SessionHandlerFn on_new_session_;
+
+    std::atomic<bool> alive_{true};
+    std::mutex send_mutex_;
+    std::string bound_username_;
+    std::vector<uint8_t> client_key_;
+    std::unique_ptr<TcpDirection> tcp_send_;
+
+    std::mutex sessions_mutex_;
+    std::map<std::pair<PeerKey, uint32_t>, std::weak_ptr<MieruSession>> sessions_;
+    std::map<std::pair<PeerKey, uint32_t>, std::chrono::steady_clock::time_point> retired_;
+
+    std::thread reader_thread_;
+    std::thread timer_thread_;
+};
+
+bool MieruSession::emit_segment(uint8_t proto, uint32_t seq, uint8_t fragment,
+                                const uint8_t* payload, size_t payload_len,
+                                bool track_flight) {
+    auto link = link_.lock();
+    if (!link || !link->is_alive()) return false;
+
+    std::vector<uint8_t> prefix, suffix;
+    choose_padding(is_tcp_, mtu_, payload_len, m::is_session_protocol(proto), prefix,
+                   suffix);
+
+    std::vector<uint8_t> meta32;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (m::is_session_protocol(proto)) {
+            m::SessionMetadata sm;
+            sm.protocol = proto;
+            sm.timestamp_minutes = minutes_now();
+            sm.session_id = session_id_;
+            sm.sequence = seq;
+            sm.status = 0;
+            sm.payload_length = static_cast<uint16_t>(payload_len);
+            sm.suffix_length = static_cast<uint8_t>(suffix.size());
+            meta32 = m::encode_session_metadata(sm);
+        } else {
+            m::DataMetadata dm;
+            dm.protocol = proto;
+            dm.timestamp_minutes = minutes_now();
+            dm.session_id = session_id_;
+            dm.sequence = seq;
+            dm.unack_sequence = next_recv_;
+            dm.window_size = current_window_locked();
+            dm.fragment_number = fragment;
+            dm.prefix_length = static_cast<uint8_t>(prefix.size());
+            dm.payload_length = static_cast<uint16_t>(payload_len);
+            dm.suffix_length = static_cast<uint8_t>(suffix.size());
+            meta32 = m::encode_data_metadata(dm);
+        }
+
+        if (track_flight && !is_tcp_) {
+            Flight f;
+            f.protocol = proto;
+            f.fragment = fragment;
+            if (payload_len > 0) f.payload.assign(payload, payload + payload_len);
+            f.sent_at = std::chrono::steady_clock::now();
+            f.rto = std::chrono::milliseconds(200);
+            f.tx_count = 1;
+            flights_[seq] = std::move(f);
+        }
+    }
+
+    if (!link->send_wire_segment(*this, meta32, prefix, payload, payload_len, suffix)) {
+        if (track_flight && !is_tcp_) {
+            std::lock_guard<std::mutex> lock(mutex_);
+            flights_.erase(seq);
+        }
+        return false;
+    }
+    return true;
+}
+
+bool MieruSession::send_open(uint8_t proto, const std::vector<uint8_t>& payload) {
+    if (payload.size() > m::SESSION_PAYLOAD_MAX) return false;
+    std::lock_guard<std::mutex> wlock(write_serialize_mutex_);
+    uint32_t seq = 0;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        seq = next_send_++;
+    }
+    return emit_segment(proto, seq, 0, payload.data(), payload.size(), true);
+}
+
+bool MieruSession::send_ack() {
+    if (is_tcp_ || is_closed()) return true;
+    uint32_t seq = 0;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (role_ == Role::Client && !open_resp_received_) return true;
+        seq = (next_send_ > 0) ? (next_send_ - 1) : 0;
+    }
+    uint8_t proto = (role_ == Role::Client) ? m::AckClientToServer : m::AckServerToClient;
+    return emit_segment(proto, seq, 0, nullptr, 0, false);
+}
+
+bool MieruSession::write_app(const uint8_t* data, size_t len) {
+    if (len == 0) return true;
+    if (!is_tcp_ && role_ == Role::Client) {
+        if (!wait_open_response(kHandshakeTimeout)) return false;
+    }
+    std::lock_guard<std::mutex> wlock(write_serialize_mutex_);
+    uint8_t proto =
+        (role_ == Role::Client) ? m::DataClientToServer : m::DataServerToClient;
+    size_t max_frag = max_fragment_payload(is_tcp_, mtu_);
+
+    size_t pos = 0;
+    while (pos < len) {
+        size_t pdu_len = std::min(m::DATA_FRAGMENT_MAX, len - pos);
+        size_t frag_count = (pdu_len + max_frag - 1) / max_frag;
+        for (size_t i = 0; i < frag_count; ++i) {
+            size_t chunk_off = pos + i * max_frag;
+            size_t chunk_len = std::min(max_frag, pos + pdu_len - chunk_off);
+            uint8_t frag_num = static_cast<uint8_t>(frag_count - 1 - i);
+
+            uint32_t seq = 0;
+            {
+                std::unique_lock<std::mutex> lock(mutex_);
+                if (!is_tcp_) {
+                    bool ok = send_cv_.wait_for(
+                        lock, std::chrono::seconds(15), [&] {
+                            if (closed_.load(std::memory_order_acquire) || aborted_) {
+                                return true;
+                            }
+                            size_t cap = std::max<size_t>(16, peer_window_);
+                            return flights_.size() < cap;
+                        });
+                    if (!ok) return false;
+                }
+                if (closed_.load(std::memory_order_acquire) || aborted_) return false;
+                seq = next_send_++;
+            }
+
+            if (!emit_segment(proto, seq, frag_num, data + chunk_off, chunk_len, true)) {
+                return false;
+            }
+        }
+        pos += pdu_len;
+    }
+    return true;
+}
+
+void MieruSession::close_session(bool send_request) {
+    bool do_send = false;
+    uint32_t seq = 0;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        remote_eof_ = true;
+        if (send_request && !close_sent_ && !closed_.load(std::memory_order_acquire)) {
+            close_sent_ = true;
+            seq = next_send_++;
+            do_send = true;
+        }
+    }
+    cv_.notify_all();
+    send_cv_.notify_all();
+
+    if (do_send) {
+        emit_segment(m::CloseSessionRequest, seq, 0, nullptr, 0, false);
+    }
+    if (!closed_.exchange(true, std::memory_order_acq_rel)) {
+        if (auto link = link_.lock()) {
+            link->remove_session(peer_, session_id_);
+        }
+    }
+}
+
+void MieruSession::mark_link_dead() {
+    closed_.store(true, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        remote_eof_ = true;
+        flights_.clear();
+    }
+    cv_.notify_all();
+    send_cv_.notify_all();
+}
+
+void MieruSession::on_segment(const UnifiedMeta& meta, const uint8_t* payload,
+                              size_t payload_len) {
+    if (m::is_ack_protocol(meta.protocol)) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        peer_window_ = meta.window_size;
+        acknowledge_locked(meta.unack_sequence);
+        return;
+    }
+
+    if (meta.protocol == m::CloseSessionRequest) {
+        bool reply_close = false;
+        bool need_gap_ack = false;
+        uint32_t close_resp_seq = 0;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (is_tcp_ || (meta.sequence == next_recv_ && held_.empty())) {
+                remote_eof_ = true;
+                close_resp_seq = next_send_++;
+                reply_close = true;
+            } else {
+                pending_remote_close_seq_ = meta.sequence;
+                remote_close_deadline_ =
+                    std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+                need_gap_ack = true;
+            }
+        }
+        if (reply_close) {
+            emit_segment(m::CloseSessionResponse, close_resp_seq, 0, nullptr, 0, false);
+            cv_.notify_all();
+            send_cv_.notify_all();
+        } else if (need_gap_ack) {
+            send_ack();
+        }
+        return;
+    }
+
+    if (meta.protocol == m::CloseSessionResponse) {
+        close_session(false);
+        return;
+    }
+
+    if (meta.protocol == m::OpenSessionResponse && role_ == Role::Client) {
+        bool trigger_ack = false;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            open_status_ = meta.status;
+            if (meta.status != 0) {
+                aborted_ = true;
+            } else {
+                push_ordered_locked(meta.sequence, payload, payload_len, trigger_ack);
+                if (!open_resp_received_) {
+                    open_resp_received_ = true;
+                    flights_.erase(0);
+                }
+            }
+        }
+        cv_.notify_all();
+        send_cv_.notify_all();
+        if (!is_tcp_) send_ack();
+        return;
+    }
+
+    if (meta.protocol == m::OpenSessionRequest && role_ == Role::Server) {
+        bool trigger_ack = false;
+        std::lock_guard<std::mutex> lock(mutex_);
+        push_ordered_locked(meta.sequence, payload, payload_len, trigger_ack);
+        return;
+    }
+
+    if (m::is_data_protocol(meta.protocol)) {
+        bool trigger_ack = !is_tcp_;
+        bool close_completed = false;
+        uint32_t close_resp_seq = 0;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (!is_tcp_) {
+                peer_window_ = meta.window_size;
+                acknowledge_locked(meta.unack_sequence);
+            }
+            push_ordered_locked(meta.sequence, payload, payload_len, trigger_ack);
+            if (pending_remote_close_seq_.has_value() &&
+                next_recv_ == *pending_remote_close_seq_ && held_.empty()) {
+                pending_remote_close_seq_.reset();
+                remote_eof_ = true;
+                close_resp_seq = next_send_++;
+                close_completed = true;
+            }
+        }
+        if (close_completed) {
+            emit_segment(m::CloseSessionResponse, close_resp_seq, 0, nullptr, 0, false);
+            cv_.notify_all();
+        } else if (trigger_ack) {
+            send_ack();
+        }
+    }
+}
+
+void MieruSession::tick_udp() {
+    if (is_tcp_ || is_closed()) return;
+    auto now = std::chrono::steady_clock::now();
+
+    struct Retx {
+        uint32_t seq;
+        uint8_t proto;
+        uint8_t frag;
+        std::vector<uint8_t> payload;
+    };
+    std::vector<Retx> due;
+    bool expired_remote_close = false;
+    uint32_t close_resp_seq = 0;
+    bool give_up = false;
+
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (pending_remote_close_seq_.has_value() && now >= remote_close_deadline_) {
+            if (next_recv_ != *pending_remote_close_seq_) {
+                aborted_ = true;
+            }
+            pending_remote_close_seq_.reset();
+            remote_eof_ = true;
+            close_resp_seq = next_send_++;
+            expired_remote_close = true;
+        }
+        for (auto& [seq, fl] : flights_) {
+            if (now - fl.sent_at >= fl.rto) {
+                if (fl.tx_count >= 12) {
+                    give_up = true;
+                    break;
+                }
+                fl.tx_count += 1;
+                fl.sent_at = now;
+                fl.rto = std::min(fl.rto * 2, std::chrono::milliseconds(2000));
+                due.push_back(Retx{seq, fl.protocol, fl.fragment, fl.payload});
+            }
+        }
+    }
+
+    if (expired_remote_close) {
+        emit_segment(m::CloseSessionResponse, close_resp_seq, 0, nullptr, 0, false);
+        cv_.notify_all();
+        return;
+    }
+    if (give_up) {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            aborted_ = true;
+        }
+        close_session(false);
+        return;
+    }
+    for (const auto& r : due) {
+        emit_segment(r.proto, r.seq, r.frag, r.payload.data(), r.payload.size(), false);
+    }
+}
+
+// InboundStream wrappers for MieruInbound.
+class MieruInboundTcpStream : public InboundStream {
+public:
+    MieruInboundTcpStream(std::shared_ptr<MieruLink> link,
+                          std::shared_ptr<MieruSession> sess)
+        : link_(std::move(link)), sess_(std::move(sess)) {}
+
+    ~MieruInboundTcpStream() override { sess_->close_session(true); }
+
+    size_t read(uint8_t* buffer, size_t capacity) override {
+        return sess_->read_app(buffer, capacity);
+    }
+
+    size_t write(const uint8_t* data, size_t length) override {
+        if (!sess_->write_app(data, length)) {
+            throw OpenError(OpenError::Kind::Transport);
+        }
+        return length;
+    }
+
+    void report_connect(bool ok) override {
+        if (replied_.exchange(true, std::memory_order_acq_rel)) return;
+        auto reply = build_inner_socks_reply(ok ? 0x00 : 0x01);
+        (void)sess_->write_app(reply.data(), reply.size());
+        if (!ok) sess_->close_session(true);
+    }
+
+private:
+    std::shared_ptr<MieruLink> link_;
+    std::shared_ptr<MieruSession> sess_;
+    std::atomic<bool> replied_{false};
+};
+
+class MieruInboundUdpTargetStream : public InboundStream {
+public:
+    explicit MieruInboundUdpTargetStream(
+        std::function<bool(const uint8_t*, size_t)> on_reply)
+        : on_reply_(std::move(on_reply)) {}
+
+    size_t read(uint8_t* buffer, size_t capacity) override {
+        std::unique_lock<std::mutex> lock(mutex_);
+        bool ok = ready_.wait_for(lock, kUdpTargetIdleTimeout,
+                                  [&] { return !pending_.empty() || closed_; });
+        if (!ok || pending_.empty()) return 0;
+        if (pending_.front().size() > capacity) {
+            throw OpenError(OpenError::Kind::Transport);
+        }
+        size_t n = pending_.front().size();
+        if (n > 0) std::memcpy(buffer, pending_.front().data(), n);
+        pending_.pop_front();
         return n;
     }
 
     size_t write(const uint8_t* data, size_t length) override {
-        // Every write seals one data segment: sealed metadata, then sealed
-        // payload. The down direction started at open-session response
-        // (which used nonce 0), so the first data write uses nonce 1.
-        DataMetadata metadata;
-        metadata.protocol = m::DataServerToClient;
-        metadata.timestamp_minutes = minutes_now();
-        metadata.session_id = session_id_;
-        metadata.sequence = down_sequence_++;
-        metadata.unack_sequence = 0;
-        metadata.window_size = 1024;
-        metadata.payload_length = uint16_t(length);
-
-        auto encoded = m::encode_data_metadata(metadata);
-        std::vector<uint8_t> sealed_meta;
-        if (!down_->seal(down_nonce_.data(), encoded, sealed_meta)) return 0;
-        increment_nonce(down_nonce_);
-
-        std::vector<uint8_t> sealed_payload;
-        if (!down_->seal(down_nonce_.data(),
-                         std::vector<uint8_t>(data, data + length), sealed_payload)) {
-            return 0;
+        if (!on_reply_(data, length)) {
+            throw OpenError(OpenError::Kind::Transport);
         }
-        increment_nonce(down_nonce_);
-
-        std::vector<uint8_t> out = sealed_meta;
-        out.insert(out.end(), sealed_payload.begin(), sealed_payload.end());
-        if (!write_all(fd_, out.data(), out.size())) return 0;
         return length;
     }
 
-    // Sends the open-session response before the first data segment
-    // (nonce 0 on the down direction).
-    bool send_open_response() {
-        SessionMetadata metadata;
-        metadata.protocol = m::OpenSessionResponse;
-        metadata.timestamp_minutes = minutes_now();
-        metadata.session_id = session_id_;
-        metadata.sequence = 0;
-        auto encoded = m::encode_session_metadata(metadata);
-        std::vector<uint8_t> sealed;
-        if (!down_->seal(down_nonce_.data(), encoded, sealed)) return false;
-        increment_nonce(down_nonce_);
-        // The first down write carries the server's nonce, like the client's.
-        std::vector<uint8_t> out = down_nonce_prefix_;
-        out.insert(out.end(), sealed.begin(), sealed.end());
-        return write_all(fd_, out.data(), out.size());
+    void push(std::vector<uint8_t> datagram) {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (closed_ || pending_.size() >= 64) return;
+            pending_.push_back(std::move(datagram));
+        }
+        ready_.notify_all();
     }
 
-    void report_connect(bool) override {}
+    void close_input() {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            closed_ = true;
+            pending_.clear();
+        }
+        ready_.notify_all();
+    }
 
-    uint32_t session_id() const { return session_id_; }
+    bool is_closed() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return closed_;
+    }
 
 private:
-    int fd_;
-    std::vector<uint8_t> up_nonce_, down_nonce_, down_nonce_prefix_;
-    std::unique_ptr<Aead> up_, down_;
-    uint32_t session_id_;
-    uint32_t down_sequence_{1};
+    std::mutex mutex_;
+    std::condition_variable ready_;
     std::deque<std::vector<uint8_t>> pending_;
+    bool closed_{false};
+    std::function<bool(const uint8_t*, size_t)> on_reply_;
 };
+
+// Shared state kept alive across detached session handler threads so
+// ~MieruInbound() never races with in-flight handlers.
+struct InboundSharedState {
+    std::string tag;
+    Outbound& outbound;
+    Stats& stats;
+    std::atomic<bool> stopping{false};
+    std::shared_ptr<NonceReplayFilter> replay{std::make_shared<NonceReplayFilter>()};
+
+    std::mutex users_mutex;
+    std::map<std::string, StoredUser> users;  // email -> StoredUser
+
+    std::mutex links_mutex;
+    std::vector<std::weak_ptr<MieruLink>> links;
+
+    std::mutex workers_mutex;
+    std::condition_variable workers_cv;
+    size_t active_tcp_workers{0};
+
+    InboundSharedState(std::string t, Outbound& ob, Stats& st)
+        : tag(std::move(t)), outbound(ob), stats(st) {}
+
+    void enter_tcp() {
+        std::lock_guard<std::mutex> lock(workers_mutex);
+        ++active_tcp_workers;
+    }
+
+    void leave_tcp() {
+        {
+            std::lock_guard<std::mutex> lock(workers_mutex);
+            if (active_tcp_workers > 0) --active_tcp_workers;
+        }
+        workers_cv.notify_all();
+    }
+
+    void wait_tcp_drained() {
+        std::unique_lock<std::mutex> lock(workers_mutex);
+        workers_cv.wait_for(lock, std::chrono::seconds(2),
+                            [&] { return active_tcp_workers == 0; });
+    }
+
+    UserSnapshot snapshot_users() {
+        std::lock_guard<std::mutex> lock(users_mutex);
+        UserSnapshot out;
+        out.reserve(users.size());
+        for (const auto& [_, u] : users) out.push_back(u);
+        return out;
+    }
+
+    void register_link(const std::shared_ptr<MieruLink>& link) {
+        std::lock_guard<std::mutex> lock(links_mutex);
+        for (auto it = links.begin(); it != links.end();) {
+            if (it->expired()) it = links.erase(it);
+            else ++it;
+        }
+        links.push_back(link);
+    }
+
+    void close_all_links() {
+        std::vector<std::shared_ptr<MieruLink>> active;
+        {
+            std::lock_guard<std::mutex> lock(links_mutex);
+            for (auto& w : links) {
+                if (auto l = w.lock()) active.push_back(std::move(l));
+            }
+            links.clear();
+        }
+        for (auto& l : active) l->close_link();
+    }
+};
+
+void run_server_udp_fanout(const std::shared_ptr<InboundSharedState>& state,
+                           const std::shared_ptr<MieruLink>& link,
+                           const std::shared_ptr<MieruSession>& sess) {
+    (void)link;
+    auto targets_mutex = std::make_shared<std::mutex>();
+    auto targets = std::make_shared<
+        std::map<std::string, std::shared_ptr<MieruInboundUdpTargetStream>>>();
+
+    while (!state->stopping.load(std::memory_order_acquire) && !sess->is_closed()) {
+        auto frame = sess->read_udp_frame();
+        if (!frame.has_value()) break;
+
+        std::string key = dns_wire::normalize_host(frame->host) + ":" +
+                          std::to_string(frame->port);
+        std::shared_ptr<MieruInboundUdpTargetStream> target_stream;
+        bool spawn = false;
+        {
+            std::lock_guard<std::mutex> lock(*targets_mutex);
+            auto it = targets->find(key);
+            if (it != targets->end() && !it->second->is_closed()) {
+                target_stream = it->second;
+            } else {
+                if (!sess->is_user_current()) continue;
+                std::string host_copy = frame->host;
+                uint16_t port_copy = frame->port;
+                std::weak_ptr<MieruSession> weak_sess = sess;
+                target_stream = std::make_shared<MieruInboundUdpTargetStream>(
+                    [weak_sess, host_copy, port_copy](const uint8_t* data,
+                                                      size_t len) -> bool {
+                        auto s = weak_sess.lock();
+                        if (!s || s->is_closed()) return false;
+                        auto wrapped =
+                            wrap_mieru_udp_frame(host_copy, port_copy, data, len);
+                        if (!wrapped.has_value()) return false;
+                        return s->write_app(wrapped->data(), wrapped->size());
+                    });
+                (*targets)[key] = target_stream;
+                spawn = true;
+            }
+        }
+
+        target_stream->push(std::move(frame->payload));
+        if (spawn) {
+            Handoff flow{state->tag, sess->user_email(),
+                         Destination{frame->host, frame->port, Transport::Udp},
+                         target_stream};
+            std::thread([state, flow = std::move(flow), targets_mutex, targets, key,
+                         target_stream]() mutable {
+                state->outbound.dispatch_node(std::move(flow), state->stats);
+                target_stream->close_input();
+                std::lock_guard<std::mutex> lock(*targets_mutex);
+                auto it = targets->find(key);
+                if (it != targets->end() && it->second == target_stream) {
+                    targets->erase(it);
+                }
+            }).detach();
+        }
+    }
+
+    std::vector<std::shared_ptr<MieruInboundUdpTargetStream>> to_close;
+    {
+        std::lock_guard<std::mutex> lock(*targets_mutex);
+        for (auto& [_, ts] : *targets) to_close.push_back(ts);
+        targets->clear();
+    }
+    for (auto& ts : to_close) ts->close_input();
+    sess->close_session(true);
+}
+
+void handle_server_session(const std::shared_ptr<InboundSharedState>& state,
+                           const std::shared_ptr<MieruLink>& link,
+                           const std::shared_ptr<MieruSession>& sess) {
+    auto req = sess->read_inner_socks_request(kHandshakeTimeout);
+    if (!req.has_value() || !sess->is_user_current()) {
+        sess->close_session(true);
+        return;
+    }
+
+    uint8_t cmd = req->first;
+    Destination dest = std::move(req->second);
+    if (cmd == 0x01) {
+        auto stream = std::make_shared<MieruInboundTcpStream>(link, sess);
+        Handoff flow{state->tag, sess->user_email(), std::move(dest), stream};
+        state->enter_tcp();
+        state->outbound.dispatch_node(std::move(flow), state->stats);
+        sess->close_session(true);
+        state->leave_tcp();
+    } else if (cmd == 0x03) {
+        auto reply = build_inner_socks_reply(0x00);
+        if (!sess->write_app(reply.data(), reply.size())) {
+            sess->close_session(false);
+            return;
+        }
+        run_server_udp_fanout(state, link, sess);
+    } else {
+        auto reply = build_inner_socks_reply(0x07);
+        (void)sess->write_app(reply.data(), reply.size());
+        sess->close_session(true);
+    }
+}
 
 }  // namespace
 
+// ------------------------------------------------------------ MieruInbound --
+
+struct MieruInbound::Impl {
+    std::shared_ptr<InboundSharedState> state;
+    std::mutex listeners_mutex;
+    std::vector<int> listen_fds;
+    std::vector<std::thread> accept_threads;
+    std::vector<std::shared_ptr<MieruLink>> udp_links;
+
+    Impl(std::string tag, Outbound& outbound, Stats& stats)
+        : state(std::make_shared<InboundSharedState>(std::move(tag), outbound, stats)) {}
+};
+
 MieruInbound::MieruInbound(std::string tag, Outbound& outbound, Stats& stats)
-    : tag_(std::move(tag)), outbound_(outbound), stats_(stats) {}
+    : impl_(std::make_unique<Impl>(std::move(tag), outbound, stats)) {}
 
 MieruInbound::~MieruInbound() {
-    stopping_ = true;
-    if (listen_fd_ >= 0) {
-        ::shutdown(listen_fd_, SHUT_RDWR);
-        ::close(listen_fd_);
+    impl_->state->stopping.store(true, std::memory_order_release);
+    std::vector<int> fds;
+    std::vector<std::thread> threads;
+    std::vector<std::shared_ptr<MieruLink>> ulinks;
+    {
+        std::lock_guard<std::mutex> lock(impl_->listeners_mutex);
+        fds.swap(impl_->listen_fds);
+        threads.swap(impl_->accept_threads);
+        ulinks.swap(impl_->udp_links);
     }
-    if (accept_thread_.joinable()) accept_thread_.join();
+    for (int lfd : fds) {
+        if (lfd >= 0) {
+            ::shutdown(lfd, SHUT_RDWR);
+            ::close(lfd);
+        }
+    }
+    for (auto& ulink : ulinks) {
+        if (ulink) ulink->close_link();
+    }
+    ulinks.clear();
+    impl_->state->close_all_links();
+    for (auto& t : threads) {
+        if (t.joinable()) t.join();
+    }
+    impl_->state->wait_tcp_drained();
 }
 
 bool MieruInbound::add_user(const MieruAccount& account) {
     if (account.username.empty() || account.password.empty()) return false;
     std::string key = account.email.empty() ? account.username : account.email;
     auto hashed = m::hash_password(account.password, account.username);
-    std::lock_guard<std::mutex> lock(users_mutex_);
-    users_[key] = StoredUser{key, account.username, std::move(hashed)};
+    std::lock_guard<std::mutex> lock(impl_->state->users_mutex);
+    for (const auto& [email_k, existing] : impl_->state->users) {
+        if (existing.username == account.username && email_k != key) {
+            return false;
+        }
+    }
+    std::shared_ptr<void> gen = std::make_shared<int>(1);
+    auto it = impl_->state->users.find(key);
+    if (it != impl_->state->users.end() && it->second.username == account.username &&
+        it->second.hashed_password == hashed) {
+        gen = it->second.generation;
+    }
+    impl_->state->users[key] =
+        StoredUser{key, account.username, std::move(hashed), std::move(gen)};
     return true;
 }
 
 bool MieruInbound::remove_user(const std::string& email) {
-    std::lock_guard<std::mutex> lock(users_mutex_);
-    return users_.erase(email) > 0;
+    std::lock_guard<std::mutex> lock(impl_->state->users_mutex);
+    return impl_->state->users.erase(email) > 0;
 }
 
 bool MieruInbound::listen(const std::string& address, uint16_t port) {
-    listen_fd_ = ::socket(AF_INET, SOCK_STREAM, 0);
-    if (listen_fd_ < 0) return false;
+    return listen(address, port, Transport::Tcp, 1400);
+}
+
+bool MieruInbound::listen_udp(const std::string& address, uint16_t port, uint16_t mtu) {
+    return listen(address, port, Transport::Udp, mtu);
+}
+
+bool MieruInbound::listen(const std::string& address, uint16_t port, Transport transport,
+                          uint16_t mtu) {
+    if (mtu < 1280 || mtu > 1400) return false;
+
+    sockaddr_storage bind_ss{};
+    socklen_t bind_len = 0;
+    int family = 0;
+    if (!parse_sockaddr(address, port, bind_ss, bind_len, family)) return false;
+
+    int socktype = (transport == Transport::Tcp) ? SOCK_STREAM : SOCK_DGRAM;
+    int fd = ::socket(family, socktype, 0);
+    if (fd < 0) return false;
+
     int yes = 1;
-    ::setsockopt(listen_fd_, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof yes);
-    sockaddr_in addr{};
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(port);
-    if (::inet_pton(AF_INET, address.c_str(), &addr.sin_addr) != 1 ||
-        ::bind(listen_fd_, reinterpret_cast<sockaddr*>(&addr), sizeof addr) < 0 ||
-        ::listen(listen_fd_, 64) < 0) {
+    ::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+    if (family == AF_INET6) {
+        int v6only = 1;
+        if (::setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &v6only, sizeof(v6only)) < 0) {
+            ::close(fd);
+            return false;
+        }
+    }
+    set_socket_common(fd, transport == Transport::Tcp);
+
+    if (transport == Transport::Udp) {
+        int rcv = 4 * 1024 * 1024;
+        ::setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcv, sizeof(rcv));
+        int snd = 4 * 1024 * 1024;
+        ::setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &snd, sizeof(snd));
+    }
+
+    if (::bind(fd, reinterpret_cast<const sockaddr*>(&bind_ss), bind_len) < 0) {
+        ::close(fd);
         return false;
     }
-    accept_thread_ = std::thread([this]() { serve(); });
-    return true;
-}
 
-void MieruInbound::serve() {
-    while (!stopping_) {
-        int fd = ::accept(listen_fd_, nullptr, nullptr);
-        if (fd < 0) {
-            if (stopping_) break;
-            continue;
+    auto state = impl_->state;
+    if (transport == Transport::Tcp) {
+        if (::listen(fd, 128) < 0) {
+            ::close(fd);
+            return false;
         }
-        std::thread([this, fd]() { handle_connection(fd); }).detach();
-    }
-}
-
-void MieruInbound::handle_connection(int fd) {
-    // First segment: nonce(24) | sealed metadata(32+16) | payload | suffix.
-    std::vector<uint8_t> nonce(m::NONCE_LEN);
-    if (!read_exact(fd, nonce.data(), nonce.size())) {
-        ::close(fd);
-        return;
-    }
-
-    uint8_t meta_sealed[m::METADATA_LEN + m::TAG_LEN];
-    if (!read_exact(fd, meta_sealed, sizeof meta_sealed)) {
-        ::close(fd);
-        return;
-    }
-
-    // Stateless discovery: verify 4-byte nonce user hint first, then try three timeSalt keys.
-    std::vector<uint8_t> meta_plain;
-    std::string username;
-    std::string user_email;
-    std::vector<uint8_t> session_key;
-    {
-        std::lock_guard<std::mutex> lock(users_mutex_);
-        auto salts = m::time_salts(unix_now());
-        for (const auto& [email_key, user] : users_) {
-            std::vector<uint8_t> probe_nonce = nonce;
-            m::apply_user_hint(probe_nonce, user.username);
-            if (std::memcmp(probe_nonce.data() + 20, nonce.data() + 20, 4) != 0) {
-                continue;
-            }
-            for (const auto& salt : salts) {
-                auto key = m::derive_key(user.hashed_password, salt);
-                Aead attempt(key);
-                if (attempt.open(nonce.data(),
-                                 std::vector<uint8_t>(meta_sealed,
-                                                      meta_sealed + sizeof meta_sealed),
-                                 meta_plain)) {
-                    username = user.username;
-                    user_email = user.email;
-                    session_key = key;
+        std::thread acceptor([state, fd, mtu]() {
+            while (!state->stopping.load(std::memory_order_acquire)) {
+                sockaddr_storage peer_ss{};
+                socklen_t peer_len = sizeof(peer_ss);
+                int cfd = ::accept(fd, reinterpret_cast<sockaddr*>(&peer_ss), &peer_len);
+                if (cfd < 0) {
+                    if (state->stopping.load(std::memory_order_acquire)) break;
+                    if (errno == EINTR) continue;
                     break;
                 }
+                set_socket_common(cfd, true);
+                PeerKey peer = PeerKey::from_sockaddr(
+                    reinterpret_cast<const sockaddr*>(&peer_ss));
+                auto full_link = std::make_shared<MieruLink>(
+                    Role::Server, /*is_tcp=*/true, cfd, mtu, peer, state->replay,
+                    [state]() { return state->snapshot_users(); },
+                    [state](std::shared_ptr<MieruLink> owner,
+                            std::shared_ptr<MieruSession> sess) {
+                        std::thread([state, owner = std::move(owner),
+                                     sess = std::move(sess)]() {
+                            handle_server_session(state, owner, sess);
+                        }).detach();
+                    });
+                state->register_link(full_link);
+                full_link->start();
             }
-            if (!username.empty()) break;
+        });
+        {
+            std::lock_guard<std::mutex> lock(impl_->listeners_mutex);
+            impl_->listen_fds.push_back(fd);
+            impl_->accept_threads.push_back(std::move(acceptor));
         }
+        return true;
+    } else {
+        PeerKey empty_peer{};
+        auto ulink = std::make_shared<MieruLink>(
+            Role::Server, /*is_tcp=*/false, fd, mtu, empty_peer, state->replay,
+            [state]() { return state->snapshot_users(); },
+            [state](std::shared_ptr<MieruLink> owner,
+                    std::shared_ptr<MieruSession> sess) {
+                std::thread([state, owner = std::move(owner),
+                             sess = std::move(sess)]() {
+                    handle_server_session(state, owner, sess);
+                }).detach();
+            });
+        {
+            std::lock_guard<std::mutex> lock(impl_->listeners_mutex);
+            impl_->udp_links.push_back(ulink);
+        }
+        state->register_link(ulink);
+        ulink->start();
+        return true;
     }
-    if (username.empty()) {
-        ::close(fd);
-        return;
-    }
+}
 
-    auto session = m::decode_session_metadata(meta_plain.data(), meta_plain.size());
-    if (!session.has_value() || session->protocol != m::OpenSessionRequest) {
-        ::close(fd);
-        return;
-    }
-    // The payload was sealed with the next counter value (the official
-    // cipher bumps the nonce after every encryption).
-    increment_nonce(nonce);
+// ------------------------------------------------------ make_mieru_landing --
 
-    // Session segment payload (up to 1024 bytes), then suffix padding.
-    std::vector<uint8_t> initial;
-    if (session->payload_length > 0) {
-        std::vector<uint8_t> payload_sealed(size_t(session->payload_length) +
-                                            m::TAG_LEN);
-        if (!read_exact(fd, payload_sealed.data(), payload_sealed.size())) {
+namespace {
+
+int dial_carrier_socket(const std::string& ip, uint16_t port, Transport transport,
+                        PeerKey& out_peer) {
+    sockaddr_storage ss{};
+    socklen_t ss_len = 0;
+    int family = 0;
+    if (!parse_sockaddr(ip, port, ss, ss_len, family)) return -1;
+
+    int socktype = (transport == Transport::Tcp) ? SOCK_STREAM : SOCK_DGRAM;
+    int fd = ::socket(family, socktype, 0);
+    if (fd < 0) return -1;
+    set_socket_common(fd, transport == Transport::Tcp);
+
+    if (transport == Transport::Tcp) {
+        int flags = ::fcntl(fd, F_GETFL, 0);
+        if (flags >= 0) ::fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+        int rc = ::connect(fd, reinterpret_cast<const sockaddr*>(&ss), ss_len);
+        if (rc < 0) {
+            if (errno != EINPROGRESS) {
+                ::close(fd);
+                return -1;
+            }
+            struct pollfd pfd{fd, POLLOUT, 0};
+            if (::poll(&pfd, 1, 5000) <= 0) {
+                ::close(fd);
+                return -1;
+            }
+            int so_err = 0;
+            socklen_t err_len = sizeof(so_err);
+            if (::getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &err_len) < 0 ||
+                so_err != 0) {
+                ::close(fd);
+                return -1;
+            }
+        }
+        if (flags >= 0) ::fcntl(fd, F_SETFL, flags & ~O_NONBLOCK);
+    } else {
+        int rcv = 2 * 1024 * 1024;
+        ::setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcv, sizeof(rcv));
+        if (::connect(fd, reinterpret_cast<const sockaddr*>(&ss), ss_len) < 0) {
             ::close(fd);
-            return;
-        }
-        std::vector<uint8_t> payload_plain;
-        Aead session_aead(session_key);
-        if (!session_aead.open(nonce.data(), payload_sealed, payload_plain)) {
-            ::close(fd);
-            return;
-        }
-        initial = std::move(payload_plain);
-    }
-    if (session->suffix_length > 0) {
-        std::vector<uint8_t> discard(session->suffix_length);
-        if (!read_exact(fd, discard.data(), discard.size())) {
-            ::close(fd);
-            return;
+            return -1;
         }
     }
+    out_peer = PeerKey::from_sockaddr(reinterpret_cast<const sockaddr*>(&ss));
+    return fd;
+}
 
-    // The open-session payload is the inner SOCKS5 request.
-    size_t consumed = 0;
-    uint8_t command = 0;
-    auto destination = parse_inner_socks(initial, consumed, command);
-    if (!destination.has_value() || command != 1) {
-        ::close(fd);
-        return;
-    }
-    std::vector<uint8_t> after_request(initial.begin() + static_cast<long>(consumed),
-                                       initial.end());
+class MieruLandingTcpStream : public InboundStream {
+public:
+    MieruLandingTcpStream(std::shared_ptr<MieruLink> link,
+                          std::shared_ptr<MieruSession> sess)
+        : link_(std::move(link)), sess_(std::move(sess)) {}
 
-    // The down direction uses a fresh random nonce with our user hint.
-    std::vector<uint8_t> down_nonce(m::NONCE_LEN);
-    if (::getentropy(down_nonce.data(), down_nonce.size()) != 0) {
-        ::close(fd);
-        return;
-    }
-    m::apply_user_hint(down_nonce, username);
+    ~MieruLandingTcpStream() override { sess_->close_session(true); }
 
-    // The up nonce for subsequent segments increments from the client's.
-    std::vector<uint8_t> up_nonce = nonce;
-    increment_nonce(up_nonce);
-
-    auto stream = std::make_shared<MieruStream>(fd, up_nonce, down_nonce, session_key,
-                                                session->session_id,
-                                                std::move(after_request));
-    if (!stream->send_open_response()) {
-        ::close(fd);
-        return;
+    size_t read(uint8_t* buffer, size_t capacity) override {
+        return sess_->read_app(buffer, capacity);
     }
 
-    Handoff flow{tag_, user_email, *destination, stream};
-    std::vector<Rule> no_rules;
-    outbound_.dispatch(std::move(flow), no_rules, OutboundChoice::Default, stats_,
-                       std::nullopt);
-    ::close(fd);
+    size_t write(const uint8_t* data, size_t length) override {
+        if (!sess_->write_app(data, length)) {
+            throw OpenError(OpenError::Kind::Transport);
+        }
+        return length;
+    }
+
+private:
+    std::shared_ptr<MieruLink> link_;
+    std::shared_ptr<MieruSession> sess_;
+};
+
+class MieruLandingUdpStream : public InboundStream {
+public:
+    MieruLandingUdpStream(std::shared_ptr<MieruLink> link,
+                          std::shared_ptr<MieruSession> sess, Destination dest)
+        : link_(std::move(link)), sess_(std::move(sess)), dest_(std::move(dest)) {}
+
+    ~MieruLandingUdpStream() override { sess_->close_session(true); }
+
+    size_t read(uint8_t* buffer, size_t capacity) override {
+        auto pkt = sess_->read_udp_frame(kUdpLandingIdleTimeout);
+        if (!pkt.has_value()) return 0;
+        if (pkt->payload.size() > capacity) {
+            throw OpenError(OpenError::Kind::Transport);
+        }
+        if (!pkt->payload.empty()) {
+            std::memcpy(buffer, pkt->payload.data(), pkt->payload.size());
+        }
+        return pkt->payload.size();
+    }
+
+    size_t write(const uint8_t* data, size_t length) override {
+        auto frame = wrap_mieru_udp_frame(dest_.host, dest_.port, data, length);
+        if (!frame.has_value() || !sess_->write_app(frame->data(), frame->size())) {
+            throw OpenError(OpenError::Kind::Transport);
+        }
+        return length;
+    }
+
+private:
+    std::shared_ptr<MieruLink> link_;
+    std::shared_ptr<MieruSession> sess_;
+    Destination dest_;
+};
+
+class MieruClientPool {
+public:
+    explicit MieruClientPool(MieruLandingConfig cfg)
+        : cfg_(std::move(cfg)),
+          hashed_pw_(m::hash_password(cfg_.password, cfg_.username)),
+          replay_(std::make_shared<NonceReplayFilter>()) {
+        if (!cfg_.dns) cfg_.dns = std::make_shared<DnsResolver>();
+    }
+
+    ~MieruClientPool() {
+        std::vector<std::shared_ptr<MieruLink>> to_close;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            to_close.swap(links_);
+        }
+        for (auto& l : to_close) {
+            if (l) l->close_link();
+        }
+    }
+
+    std::shared_ptr<InboundStream> dial(const Destination& destination) {
+        if (cfg_.address.empty() || cfg_.port == 0 || cfg_.username.empty() ||
+            cfg_.password.empty()) {
+            throw OpenError(OpenError::Kind::Settings);
+        }
+        if (destination.host.empty() || destination.port == 0) {
+            throw OpenError(OpenError::Kind::Settings);
+        }
+
+        uint8_t cmd = (destination.transport == Transport::Udp) ? 0x03 : 0x01;
+        auto socks_req =
+            (cmd == 0x01)
+                ? build_inner_socks_request(0x01, destination.host, destination.port)
+                : build_inner_socks_request(0x03, "0.0.0.0", 0);
+        if (!socks_req.has_value()) {
+            throw OpenError(OpenError::Kind::Settings);
+        }
+
+        auto link = acquire_link();
+        if (!link) {
+            throw OpenError(OpenError::Kind::Transport);
+        }
+
+        auto sess = link->create_client_session();
+        if (!sess) {
+            throw OpenError(OpenError::Kind::Transport);
+        }
+
+        if (!sess->send_open(m::OpenSessionRequest, *socks_req) ||
+            !sess->wait_open_response(kHandshakeTimeout)) {
+            sess->close_session(true);
+            link->close_link();
+            throw OpenError(OpenError::Kind::Transport);
+        }
+        if (!sess->read_inner_socks_reply(kHandshakeTimeout)) {
+            sess->close_session(true);
+            throw OpenError(OpenError::Kind::Transport);
+        }
+
+        if (destination.transport == Transport::Udp) {
+            return std::make_shared<MieruLandingUdpStream>(link, sess, destination);
+        }
+        return std::make_shared<MieruLandingTcpStream>(link, sess);
+    }
+
+private:
+    std::shared_ptr<MieruLink> acquire_link() {
+        auto current_salt = m::time_salts(unix_now())[1];
+        auto current_key = m::derive_key(hashed_pw_, current_salt);
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            links_.erase(std::remove_if(links_.begin(), links_.end(),
+                                        [](const std::shared_ptr<MieruLink>& l) {
+                                            return !l || !l->is_alive();
+                                        }),
+                         links_.end());
+            // Only reuse an active link when its derived timeSalt key still
+            // matches the current 2-minute window and has room.
+            if (last_key_ == current_key) {
+                for (auto& l : links_) {
+                    if (l->active_session_count() < 8) {
+                        return l;
+                    }
+                }
+            }
+        }
+
+        std::string host = strip_brackets(cfg_.address);
+        std::vector<std::string> candidates;
+        if (dns_wire::ip_literal_family(host) != 0) {
+            candidates.push_back(host);
+        } else {
+            candidates = cfg_.dns->lookup(host);
+        }
+        if (candidates.empty()) return nullptr;
+
+        int fd = -1;
+        PeerKey peer{};
+        for (const auto& ip : candidates) {
+            fd = dial_carrier_socket(ip, cfg_.port, cfg_.transport, peer);
+            if (fd >= 0) break;
+        }
+        if (fd < 0) return nullptr;
+
+        auto link = std::make_shared<MieruLink>(
+            Role::Client, cfg_.transport == Transport::Tcp, fd, /*mtu=*/1400, peer,
+            replay_, nullptr, nullptr);
+        link->init_client(cfg_.username, current_key);
+        link->start();
+
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            last_key_ = current_key;
+            links_.push_back(link);
+        }
+        return link;
+    }
+
+    MieruLandingConfig cfg_;
+    std::vector<uint8_t> hashed_pw_;
+    std::shared_ptr<NonceReplayFilter> replay_;
+    std::mutex mutex_;
+    std::vector<uint8_t> last_key_;
+    std::vector<std::shared_ptr<MieruLink>> links_;
+};
+
+}  // namespace
+
+LandFn make_mieru_landing(MieruLandingConfig config) {
+    auto pool = std::make_shared<MieruClientPool>(std::move(config));
+    return [pool](const Destination& destination) -> std::shared_ptr<InboundStream> {
+        return pool->dial(destination);
+    };
 }
 
 }  // namespace kerlico
