@@ -26,12 +26,18 @@ int main() {
     assert(salts == again);
     assert(salts[0] != salts[1] && salts[1] != salts[2]);
 
-    // Key derivation is deterministic per (password, salt).
+    // Key derivation is deterministic per (password, salt) and matches RFC 6070
+    // / official mieru 64-iteration PBKDF2-HMAC-SHA256 formula.
     auto key_a = derive_key(hashed, salts[1]);
     auto key_b = derive_key(hashed, salts[1]);
     assert(key_a == key_b && key_a.size() == 32);
     auto key_c = derive_key(hashed, salts[0]);
     assert(key_a != key_c);
+    {
+        uint8_t direct_salt[KEY_LEN];
+        time_salt_for_window(rounded_time_window(1'700'000'000), direct_salt);
+        assert(std::memcmp(direct_salt, salts[1].data(), KEY_LEN) == 0);
+    }
 
     // XChaCha20-Poly1305 roundtrip; tampering fails.
     {

@@ -4,6 +4,10 @@
 #include <openssl/hmac.h>
 #include <openssl/sha.h>
 
+#if defined(__BMI2__) && (defined(__x86_64__) || defined(_M_X64))
+#include <immintrin.h>
+#endif
+
 #include <algorithm>
 
 namespace kerlico::mieru {
@@ -12,28 +16,62 @@ namespace {
 
 // Standard PBKDF2-HMAC-SHA256: U1 = HMAC(P, salt || BE32(block)),
 // Ui = HMAC(P, U(i-1)); T = U1 ^ U2 ^ ... ^ U(iterations).
+// Reuses a single keyed HMAC_CTX across all 64 iterations so ipad/opad SHA-256
+// states are computed once instead of 64 times.
 void pbkdf2_hmac_sha256(const uint8_t* password, size_t password_len,
                         const uint8_t* salt, size_t salt_len, uint64_t iterations,
                         size_t out_len, uint8_t* out) {
+    if (out_len == 0) return;
+    static constexpr uint8_t kEmptyKey = 0;
+    const uint8_t* key_ptr = (password != nullptr) ? password : &kEmptyKey;
+
+    HMAC_CTX ctx;
+    HMAC_CTX_init(&ctx);
+    struct CtxGuard {
+        HMAC_CTX* c;
+        ~CtxGuard() { HMAC_CTX_cleanup(c); }
+    } guard{&ctx};
+
+    if (!HMAC_Init_ex(&ctx, key_ptr, password_len, EVP_sha256(), nullptr)) {
+        std::memset(out, 0, out_len);
+        return;
+    }
+
     size_t done = 0;
     uint32_t block_index = 1;
     while (done < out_len) {
-        std::vector<uint8_t> first(salt, salt + salt_len);
-        first.push_back(uint8_t(block_index >> 24));
-        first.push_back(uint8_t(block_index >> 16));
-        first.push_back(uint8_t(block_index >> 8));
-        first.push_back(uint8_t(block_index));
-        uint8_t u[SHA256_DIGEST_LENGTH];
+        if (block_index > 1) {
+            HMAC_Init_ex(&ctx, nullptr, 0, nullptr, nullptr);
+        }
+        const uint8_t be_block[4] = {
+            static_cast<uint8_t>(block_index >> 24),
+            static_cast<uint8_t>(block_index >> 16),
+            static_cast<uint8_t>(block_index >> 8),
+            static_cast<uint8_t>(block_index),
+        };
+        if (salt_len > 0 && salt != nullptr) {
+            HMAC_Update(&ctx, salt, salt_len);
+        }
+        HMAC_Update(&ctx, be_block, sizeof(be_block));
+
+        alignas(8) uint8_t u[SHA256_DIGEST_LENGTH];
         unsigned u_len = 0;
-        HMAC(EVP_sha256(), password, int(password_len), first.data(), first.size(), u,
-             &u_len);
-        uint8_t t[SHA256_DIGEST_LENGTH];
-        std::memcpy(t, u, sizeof t);
+        HMAC_Final(&ctx, u, &u_len);
+
+        alignas(8) uint8_t t[SHA256_DIGEST_LENGTH];
+        std::memcpy(t, u, sizeof(t));
 
         for (uint64_t i = 1; i < iterations; ++i) {
-            unsigned len = 0;
-            HMAC(EVP_sha256(), password, int(password_len), u, sizeof u, u, &len);
-            for (size_t j = 0; j < sizeof t; ++j) t[j] ^= u[j];
+            HMAC_Init_ex(&ctx, nullptr, 0, nullptr, nullptr);
+            HMAC_Update(&ctx, u, SHA256_DIGEST_LENGTH);
+            HMAC_Final(&ctx, u, &u_len);
+            for (size_t j = 0; j < SHA256_DIGEST_LENGTH; j += 8) {
+                uint64_t tv, uv;
+                std::memcpy(&tv, t + j, 8);
+                std::memcpy(&uv, u + j, 8);
+                tv ^= uv;
+                std::memcpy(t + j, &tv, 8);
+            }
         }
         size_t take = std::min(out_len - done, size_t(SHA256_DIGEST_LENGTH));
         std::memcpy(out + done, t, take);
@@ -69,13 +107,8 @@ bool low_valid_rotation(uint8_t rotation) {
            (rotation >= 16 && rotation <= 240 && (rotation % 16) == 0);
 }
 
-uint32_t popcount32(uint32_t x) {
-    uint32_t c = 0;
-    while (x != 0) {
-        x &= (x - 1);
-        ++c;
-    }
-    return c;
+uint32_t popcount32(uint32_t x) noexcept {
+    return static_cast<uint32_t>(__builtin_popcount(x));
 }
 
 uint64_t rotr64(uint64_t v, uint32_t s) {
@@ -107,28 +140,35 @@ uint64_t low_bits(size_t n) {
     return (uint64_t(1) << n) - 1;
 }
 
-uint64_t pdep64(uint64_t source, uint64_t mask) {
+uint64_t pdep64(uint64_t source, uint64_t mask) noexcept {
+#if defined(__BMI2__) && (defined(__x86_64__) || defined(_M_X64))
+    return _pdep_u64(source, mask);
+#else
     uint64_t result = 0;
-    uint64_t src_bit = 1ULL;
-    while (mask != 0) {
-        uint64_t mask_bit = mask & (~mask + 1ULL);
-        if ((source & src_bit) != 0) result |= mask_bit;
+    while (mask != 0 && source != 0) {
+        unsigned bit = static_cast<unsigned>(__builtin_ctzll(mask));
+        result |= (source & 1ULL) << bit;
+        source >>= 1;
         mask &= (mask - 1ULL);
-        src_bit <<= 1;
     }
     return result;
+#endif
 }
 
-uint64_t pext64(uint64_t value, uint64_t mask) {
+uint64_t pext64(uint64_t value, uint64_t mask) noexcept {
+#if defined(__BMI2__) && (defined(__x86_64__) || defined(_M_X64))
+    return _pext_u64(value, mask);
+#else
     uint64_t result = 0;
-    uint64_t out_bit = 1ULL;
+    unsigned out_pos = 0;
     while (mask != 0) {
-        uint64_t mask_bit = mask & (~mask + 1ULL);
-        if ((value & mask_bit) != 0) result |= out_bit;
+        unsigned bit = static_cast<unsigned>(__builtin_ctzll(mask));
+        result |= ((value >> bit) & 1ULL) << out_pos;
+        ++out_pos;
         mask &= (mask - 1ULL);
-        out_bit <<= 1;
     }
     return result;
+#endif
 }
 
 uint64_t load_be64(const uint8_t* p) {
@@ -145,26 +185,38 @@ void store_be64(uint8_t* p, uint64_t v) {
 
 std::vector<uint8_t> hash_password(const std::string& password,
                                    const std::string& username) {
-    std::vector<uint8_t> input(password.begin(), password.end());
-    input.push_back(0x00);
-    input.insert(input.end(), username.begin(), username.end());
+    SHA256_CTX ctx;
+    SHA256_Init(&ctx);
+    SHA256_Update(&ctx, password.data(), password.size());
+    const uint8_t zero = 0x00;
+    SHA256_Update(&ctx, &zero, 1);
+    SHA256_Update(&ctx, username.data(), username.size());
     std::vector<uint8_t> digest(SHA256_DIGEST_LENGTH);
-    SHA256(input.data(), input.size(), digest.data());
+    SHA256_Final(digest.data(), &ctx);
     return digest;
 }
 
-std::vector<std::vector<uint8_t>> time_salts(uint64_t unix_now) {
+uint64_t rounded_time_window(uint64_t unix_now) noexcept {
     // Round to the nearest 2 minutes like Go's time.Round on an even
     // interval: half-up rounding of seconds since the epoch.
-    constexpr uint64_t INTERVAL = 120;
-    uint64_t rounded = ((unix_now + INTERVAL / 2) / INTERVAL) * INTERVAL;
+    constexpr uint64_t kInterval = 120;
+    return ((unix_now + kInterval / 2) / kInterval) * kInterval;
+}
+
+void time_salt_for_window(uint64_t window_sec, uint8_t out_salt[KEY_LEN]) noexcept {
+    uint8_t b[8];
+    store_be64(b, window_sec);
+    SHA256(b, sizeof(b), out_salt);
+}
+
+std::vector<std::vector<uint8_t>> time_salts(uint64_t unix_now) {
+    constexpr uint64_t kInterval = 120;
+    uint64_t rounded = rounded_time_window(unix_now);
     std::vector<std::vector<uint8_t>> salts;
     salts.reserve(3);
-    for (uint64_t t : {rounded - INTERVAL, rounded, rounded + INTERVAL}) {
-        uint8_t b[8];
-        store_be64(b, t);
+    for (uint64_t t : {rounded - kInterval, rounded, rounded + kInterval}) {
         std::vector<uint8_t> digest(SHA256_DIGEST_LENGTH);
-        SHA256(b, sizeof b, digest.data());
+        time_salt_for_window(t, digest.data());
         salts.push_back(std::move(digest));
     }
     return salts;
@@ -195,17 +247,37 @@ Aead::Aead(const std::vector<uint8_t>& key) : impl_(std::make_unique<Impl>()) {
 
 Aead::~Aead() = default;
 
+bool Aead::seal_to(const uint8_t nonce[NONCE_LEN], const uint8_t* plaintext,
+                   size_t length, uint8_t* out) const {
+    if (!impl_->ok || out == nullptr) return false;
+    static constexpr uint8_t kEmpty = 0;
+    const uint8_t* in_ptr = (length > 0) ? plaintext : &kEmpty;
+    size_t out_len = 0;
+    return EVP_AEAD_CTX_seal(&impl_->ctx, out, &out_len, length + TAG_LEN, nonce,
+                             NONCE_LEN, in_ptr, length, nullptr, 0) == 1 &&
+           out_len == length + TAG_LEN;
+}
+
+bool Aead::open_to(const uint8_t nonce[NONCE_LEN], const uint8_t* ciphertext,
+                   size_t length, uint8_t* out) const {
+    if (!impl_->ok || length < TAG_LEN || ciphertext == nullptr) return false;
+    uint8_t dummy = 0;
+    uint8_t* out_ptr = (length > TAG_LEN) ? out : &dummy;
+    if (length > TAG_LEN && out_ptr == nullptr) return false;
+    size_t out_len = 0;
+    return EVP_AEAD_CTX_open(&impl_->ctx, out_ptr, &out_len, length - TAG_LEN, nonce,
+                             NONCE_LEN, ciphertext, length, nullptr, 0) == 1 &&
+           out_len == length - TAG_LEN;
+}
+
 bool Aead::seal(const uint8_t nonce[NONCE_LEN], const uint8_t* plaintext, size_t length,
                 std::vector<uint8_t>& out) const {
     if (!impl_->ok) return false;
     out.resize(length + TAG_LEN);
-    size_t out_len = 0;
-    if (!EVP_AEAD_CTX_seal(&impl_->ctx, out.data(), &out_len, out.size(), nonce, NONCE_LEN,
-                           plaintext, length, nullptr, 0)) {
+    if (!seal_to(nonce, plaintext, length, out.data())) {
         out.clear();
         return false;
     }
-    out.resize(out_len);
     return true;
 }
 
@@ -218,13 +290,10 @@ bool Aead::open(const uint8_t nonce[NONCE_LEN], const uint8_t* ciphertext, size_
                 std::vector<uint8_t>& out) const {
     if (!impl_->ok || length < TAG_LEN) return false;
     out.resize(length - TAG_LEN);
-    size_t out_len = 0;
-    if (!EVP_AEAD_CTX_open(&impl_->ctx, out.data(), &out_len, out.size(), nonce, NONCE_LEN,
-                           ciphertext, length, nullptr, 0)) {
+    if (!open_to(nonce, ciphertext, length, out.data())) {
         out.clear();
         return false;
     }
-    out.resize(out_len);
     return true;
 }
 
@@ -313,7 +382,8 @@ std::optional<std::vector<uint8_t>> low_entropy_encode(const uint8_t* src, size_
         uint64_t source = load_be64(scratch);
         auto mask = low_chunk_mask(initial, rotation, chunk_index);
         if (!mask.has_value()) return std::nullopt;
-        uint64_t data_mask = pdep64(low_bits(take * 8), *mask);
+        uint64_t data_mask =
+            (take == *width) ? *mask : pdep64(low_bits(take * 8), *mask);
         uint64_t chunk = pdep64(source, *mask);
         if (padding_bit == 1) chunk |= ~data_mask;
         store_be64(out.data() + chunk_index * kLowChunk, chunk);
@@ -344,7 +414,8 @@ std::optional<std::vector<uint8_t>> low_entropy_decode(const uint8_t* encoded,
         uint64_t chunk = load_be64(encoded + chunk_index * kLowChunk);
         auto mask = low_chunk_mask(initial, rotation, chunk_index);
         if (!mask.has_value()) return std::nullopt;
-        uint64_t data_mask = pdep64(low_bits(take * 8), *mask);
+        uint64_t data_mask =
+            (take == *width) ? *mask : pdep64(low_bits(take * 8), *mask);
         uint64_t padding_mask = ~data_mask;
         uint64_t pad = chunk & padding_mask;
         uint8_t bit = 0;
@@ -370,8 +441,9 @@ std::optional<std::vector<uint8_t>> low_entropy_decode(const uint8_t* encoded,
     return out;
 }
 
-std::vector<uint8_t> encode_session_metadata(const SessionMetadata& metadata) {
-    std::vector<uint8_t> out(METADATA_LEN, 0);
+void encode_session_metadata_to(const SessionMetadata& metadata,
+                                uint8_t out[METADATA_LEN]) noexcept {
+    std::memset(out, 0, METADATA_LEN);
     out[0] = metadata.protocol;
     uint32_t ts = metadata.timestamp_minutes;
     out[2] = uint8_t(ts >> 24);
@@ -392,6 +464,11 @@ std::vector<uint8_t> encode_session_metadata(const SessionMetadata& metadata) {
     out[15] = uint8_t(metadata.payload_length >> 8);
     out[16] = uint8_t(metadata.payload_length);
     out[17] = metadata.suffix_length;
+}
+
+std::vector<uint8_t> encode_session_metadata(const SessionMetadata& metadata) {
+    std::vector<uint8_t> out(METADATA_LEN);
+    encode_session_metadata_to(metadata, out.data());
     return out;
 }
 
@@ -414,8 +491,9 @@ std::optional<SessionMetadata> decode_session_metadata(const uint8_t* data,
     return metadata;
 }
 
-std::vector<uint8_t> encode_data_metadata(const DataMetadata& metadata) {
-    std::vector<uint8_t> out(METADATA_LEN, 0);
+void encode_data_metadata_to(const DataMetadata& metadata,
+                             uint8_t out[METADATA_LEN]) noexcept {
+    std::memset(out, 0, METADATA_LEN);
     out[0] = metadata.protocol;
     if (is_low_entropy_protocol(metadata.protocol)) {
         out[1] = metadata.low_entropy_mode;
@@ -457,6 +535,11 @@ std::vector<uint8_t> encode_data_metadata(const DataMetadata& metadata) {
         out[30] = uint8_t(metadata.extracted_length);
         out[31] = metadata.mask_rotation;
     }
+}
+
+std::vector<uint8_t> encode_data_metadata(const DataMetadata& metadata) {
+    std::vector<uint8_t> out(METADATA_LEN);
+    encode_data_metadata_to(metadata, out.data());
     return out;
 }
 

@@ -124,20 +124,63 @@ bool write_all_fd(int fd, const uint8_t* data, size_t length) {
     return true;
 }
 
-std::vector<uint8_t> random_padding(size_t max_len) {
-    if (max_len == 0) return {};
-    uint8_t b = 0;
-    RAND_bytes(&b, 1);
-    size_t len = 1 + (static_cast<size_t>(b) % max_len);
-    std::vector<uint8_t> pad(len);
-    RAND_bytes(pad.data(), pad.size());
-    return pad;
+// Fast thread-local xoshiro256** PRNG seeded once per thread from BoringSSL
+// RAND_bytes. Used strictly for random prefix/suffix obfuscation padding; all
+// AEAD nonces still come directly from CSPRNG RAND_bytes.
+class FastPaddingRng {
+public:
+    FastPaddingRng() {
+        do {
+            RAND_bytes(reinterpret_cast<uint8_t*>(s_), sizeof(s_));
+        } while ((s_[0] | s_[1] | s_[2] | s_[3]) == 0);
+    }
+
+    uint64_t next() noexcept {
+        const uint64_t r = rotl(s_[1] * 5ULL, 7) * 9ULL;
+        const uint64_t t = s_[1] << 17;
+        s_[2] ^= s_[0];
+        s_[3] ^= s_[1];
+        s_[1] ^= s_[2];
+        s_[0] ^= s_[3];
+        s_[2] ^= t;
+        s_[3] = rotl(s_[3], 45);
+        return r;
+    }
+
+private:
+    static uint64_t rotl(uint64_t x, int k) noexcept {
+        return (x << k) | (x >> (64 - k));
+    }
+
+    uint64_t s_[4]{};
+};
+
+struct SegmentPadding {
+    uint8_t prefix[16];
+    uint8_t suffix[16];
+    uint8_t prefix_len{0};
+    uint8_t suffix_len{0};
+};
+
+uint8_t fill_random_padding(uint8_t out[16], size_t max_len) noexcept {
+    if (max_len == 0) return 0;
+    if (max_len > 16) max_len = 16;
+    thread_local FastPaddingRng rng;
+    uint64_t r0 = rng.next();
+    size_t len = 1 + (static_cast<size_t>(r0 & 0xFFu) % max_len);
+    uint64_t w0 = (r0 >> 8) | (rng.next() << 56);
+    std::memcpy(out, &w0, 8);
+    if (len > 8) {
+        uint64_t w1 = rng.next();
+        std::memcpy(out + 8, &w1, 8);
+    }
+    return static_cast<uint8_t>(len);
 }
 
 void choose_padding(bool is_tcp, uint16_t mtu, size_t payload_wire_len, bool is_session,
-                    std::vector<uint8_t>& prefix, std::vector<uint8_t>& suffix) {
-    prefix.clear();
-    suffix.clear();
+                    SegmentPadding& pad) noexcept {
+    pad.prefix_len = 0;
+    pad.suffix_len = 0;
     size_t room = 16;
     if (!is_tcp) {
         size_t base = m::NONCE_LEN + m::METADATA_LEN + m::TAG_LEN +
@@ -146,13 +189,128 @@ void choose_padding(bool is_tcp, uint16_t mtu, size_t payload_wire_len, bool is_
         room = (mtu > overhead) ? (static_cast<size_t>(mtu) - overhead) : 0;
     }
     if (is_session) {
-        suffix = random_padding(std::min<size_t>(room, 16));
+        pad.suffix_len = fill_random_padding(pad.suffix, std::min<size_t>(room, 16));
         return;
     }
-    prefix = random_padding(std::min<size_t>(room, 8));
-    size_t rem = (room > prefix.size()) ? (room - prefix.size()) : 0;
-    suffix = random_padding(std::min<size_t>(rem, 8));
+    pad.prefix_len = fill_random_padding(pad.prefix, std::min<size_t>(room, 8));
+    size_t rem = (room > pad.prefix_len) ? (room - pad.prefix_len) : 0;
+    pad.suffix_len = fill_random_padding(pad.suffix, std::min<size_t>(rem, 8));
 }
+
+// Contiguous power-of-2 byte ring buffer replacing std::deque<uint8_t>.
+class ByteRing {
+public:
+    bool empty() const noexcept { return size_ == 0; }
+    size_t size() const noexcept { return size_; }
+
+    uint8_t peek_at(size_t index) const noexcept {
+        return buf_[(head_ + index) & (buf_.size() - 1)];
+    }
+
+    void push_back(const uint8_t* data, size_t len) {
+        if (len == 0) return;
+        reserve_extra(len);
+        const size_t cap = buf_.size();
+        const size_t mask = cap - 1;
+        const size_t tail = (head_ + size_) & mask;
+        const size_t first = std::min(len, cap - tail);
+        std::memcpy(buf_.data() + tail, data, first);
+        if (len > first) {
+            std::memcpy(buf_.data(), data + first, len - first);
+        }
+        size_ += len;
+    }
+
+    size_t pop_front(uint8_t* out, size_t max_len) {
+        const size_t take = std::min(max_len, size_);
+        if (take == 0) return 0;
+        const size_t cap = buf_.size();
+        const size_t first = std::min(take, cap - head_);
+        std::memcpy(out, buf_.data() + head_, first);
+        if (take > first) {
+            std::memcpy(out + first, buf_.data(), take - first);
+        }
+        consume(take);
+        return take;
+    }
+
+    void consume(size_t n) noexcept {
+        if (n >= size_) {
+            head_ = 0;
+            size_ = 0;
+            return;
+        }
+        head_ = (head_ + n) & (buf_.size() - 1);
+        size_ -= n;
+    }
+
+private:
+    void reserve_extra(size_t extra) {
+        const size_t needed = size_ + extra;
+        if (needed <= buf_.size()) return;
+        size_t new_cap = buf_.empty() ? (32 * 1024) : buf_.size();
+        while (new_cap < needed) {
+            new_cap <<= 1;
+        }
+        std::vector<uint8_t> grown(new_cap);
+        if (size_ > 0) {
+            const size_t cap = buf_.size();
+            const size_t first = std::min(size_, cap - head_);
+            std::memcpy(grown.data(), buf_.data() + head_, first);
+            if (size_ > first) {
+                std::memcpy(grown.data() + first, buf_.data(), size_ - first);
+            }
+        }
+        buf_.swap(grown);
+        head_ = 0;
+    }
+
+    std::vector<uint8_t> buf_;
+    size_t head_{0};
+    size_t size_{0};
+};
+
+// Per-user cache of (2-minute rounded window timestamp -> derived 32-byte key +
+// initialized XChaCha20-Poly1305 AEAD context) so concurrent connections in the
+// same window pay zero PBKDF2 cost.
+struct WindowKeyEntry {
+    uint64_t window_sec{0};
+    std::vector<uint8_t> key;
+    m::Aead aead;
+
+    WindowKeyEntry(uint64_t w, std::vector<uint8_t> k)
+        : window_sec(w), key(std::move(k)), aead(key) {}
+};
+
+class UserWindowKeyCache {
+public:
+    explicit UserWindowKeyCache(std::vector<uint8_t> hashed_password)
+        : hashed_password_(std::move(hashed_password)) {}
+
+    std::shared_ptr<const WindowKeyEntry> get_or_derive(uint64_t window_sec) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        for (const auto& entry : slots_) {
+            if (entry && entry->window_sec == window_sec) {
+                return entry;
+            }
+        }
+        uint8_t salt_raw[m::KEY_LEN];
+        m::time_salt_for_window(window_sec, salt_raw);
+        std::vector<uint8_t> salt(salt_raw, salt_raw + m::KEY_LEN);
+        auto derived = m::derive_key(hashed_password_, salt);
+        auto created =
+            std::make_shared<WindowKeyEntry>(window_sec, std::move(derived));
+        slots_[next_slot_ & (slots_.size() - 1)] = created;
+        ++next_slot_;
+        return created;
+    }
+
+private:
+    std::vector<uint8_t> hashed_password_;
+    std::mutex mutex_;
+    std::array<std::shared_ptr<const WindowKeyEntry>, 8> slots_{};
+    size_t next_slot_{0};
+};
 
 size_t max_fragment_payload(bool is_tcp, uint16_t mtu) {
     if (is_tcp) return m::DATA_FRAGMENT_MAX;
@@ -314,28 +472,28 @@ public:
     }
 
     const std::vector<uint8_t>& key() const { return key_; }
+    bool is_first() const noexcept { return !has_nonce_; }
 
-    bool seal_append(const std::string& username, const uint8_t* plain, size_t len,
-                     std::vector<uint8_t>& wire) {
-        bool first = !has_nonce_;
-        if (first) {
+    bool seal_into(const std::string& username, const uint8_t* plain, size_t len,
+                   uint8_t*& dst) {
+        if (!has_nonce_) {
             RAND_bytes(nonce_, m::NONCE_LEN);
             m::apply_user_hint(nonce_, username);
             has_nonce_ = true;
-            wire.insert(wire.end(), nonce_, nonce_ + m::NONCE_LEN);
+            std::memcpy(dst, nonce_, m::NONCE_LEN);
+            dst += m::NONCE_LEN;
         } else {
             m::increment_nonce(nonce_);
         }
-        std::vector<uint8_t> sealed;
-        if (!aead_.seal(nonce_, plain, len, sealed)) return false;
-        wire.insert(wire.end(), sealed.begin(), sealed.end());
+        if (!aead_.seal_to(nonce_, plain, len, dst)) return false;
+        dst += len + m::TAG_LEN;
         return true;
     }
 
-    bool open_next(const uint8_t* sealed, size_t len, std::vector<uint8_t>& plain) {
+    bool open_next_to(const uint8_t* sealed, size_t len, uint8_t* plain_out) {
         if (!has_nonce_) return false;
         m::increment_nonce(nonce_);
-        return aead_.open(nonce_, sealed, len, plain);
+        return aead_.open_to(nonce_, sealed, len, plain_out);
     }
 
 private:
@@ -387,16 +545,16 @@ std::vector<uint8_t> build_inner_socks_reply(uint8_t rep = 0x00) {
 }
 
 // Returns <0 on malformed header, 0 if more bytes needed, or total header length.
-int socks_header_length(const std::deque<uint8_t>& buf) {
+int socks_header_length(const ByteRing& buf) noexcept {
     if (buf.size() < 4) return 0;
-    switch (buf[3]) {
+    switch (buf.peek_at(3)) {
         case 0x01:
             return (buf.size() < 10) ? 0 : 10;
         case 0x04:
             return (buf.size() < 22) ? 0 : 22;
         case 0x03: {
             if (buf.size() < 5) return 0;
-            size_t need = 7 + static_cast<size_t>(buf[4]);
+            size_t need = 7 + static_cast<size_t>(buf.peek_at(4));
             return (buf.size() < need) ? 0 : static_cast<int>(need);
         }
         default:
@@ -523,6 +681,7 @@ public:
     bool send_open(uint8_t proto, const std::vector<uint8_t>& payload);
     bool send_ack();
     bool write_app(const uint8_t* data, size_t len);
+    void close_write_local();
     void close_session(bool send_request);
     void mark_link_dead();
 
@@ -550,13 +709,7 @@ public:
             cv_.wait(lock, [&] { return !pipe_.empty() || remote_eof_ || aborted_; });
         }
         if (!pipe_.empty()) {
-            size_t n = std::min(cap, pipe_.size());
-            for (size_t i = 0; i < n; ++i) {
-                buf[i] = pipe_.front();
-                pipe_.pop_front();
-            }
-            cv_.notify_all();
-            return n;
+            return pipe_.pop_front(buf, cap);
         }
         if (aborted_) throw OpenError(OpenError::Kind::Transport);
         return 0;
@@ -571,19 +724,16 @@ public:
             int hlen = socks_header_length(pipe_);
             if (hlen < 0) return std::nullopt;
             if (hlen > 0) {
-                std::vector<uint8_t> hdr(static_cast<size_t>(hlen));
-                for (int i = 0; i < hlen; ++i) {
-                    hdr[static_cast<size_t>(i)] = pipe_.front();
-                    pipe_.pop_front();
-                }
-                cv_.notify_all();
+                uint8_t hdr[264];
+                pipe_.pop_front(hdr, static_cast<size_t>(hlen));
                 if (hdr[0] != 0x05 || (hdr[1] != 0x01 && hdr[1] != 0x03) || hdr[2] != 0x00) {
                     return std::nullopt;
                 }
                 std::string host;
                 uint16_t port = 0;
                 size_t next_off = 0;
-                if (!parse_socks_address_at(hdr.data(), hdr.size(), 3, host, port, next_off)) {
+                if (!parse_socks_address_at(hdr, static_cast<size_t>(hlen), 3, host, port,
+                                            next_off)) {
                     return std::nullopt;
                 }
                 if (hdr[1] == 0x01 && (host.empty() || port == 0)) return std::nullopt;
@@ -605,12 +755,8 @@ public:
             int hlen = socks_header_length(pipe_);
             if (hlen < 0) return false;
             if (hlen > 0) {
-                std::vector<uint8_t> hdr(static_cast<size_t>(hlen));
-                for (int i = 0; i < hlen; ++i) {
-                    hdr[static_cast<size_t>(i)] = pipe_.front();
-                    pipe_.pop_front();
-                }
-                cv_.notify_all();
+                uint8_t hdr[264];
+                pipe_.pop_front(hdr, static_cast<size_t>(hlen));
                 return hdr[0] == 0x05 && hdr[1] == 0x00 && hdr[2] == 0x00;
             }
             if (remote_eof_ || aborted_) return false;
@@ -629,28 +775,25 @@ public:
         std::unique_lock<std::mutex> lock(mutex_);
         for (;;) {
             if (!pipe_.empty()) {
-                if (pipe_[0] != 0x00) {
+                if (pipe_.peek_at(0) != 0x00) {
                     aborted_ = true;
                     return std::nullopt;
                 }
                 if (pipe_.size() >= 3) {
-                    size_t pkt_len = (static_cast<size_t>(pipe_[1]) << 8) | pipe_[2];
+                    size_t pkt_len =
+                        (static_cast<size_t>(pipe_.peek_at(1)) << 8) | pipe_.peek_at(2);
                     size_t total = 4 + pkt_len;
                     if (pipe_.size() >= total) {
-                        if (pipe_[total - 1] != 0xFF) {
+                        if (pipe_.peek_at(total - 1) != 0xFF) {
                             aborted_ = true;
                             return std::nullopt;
                         }
                         std::vector<uint8_t> pkt(pkt_len);
-                        pipe_.pop_front();
-                        pipe_.pop_front();
-                        pipe_.pop_front();
-                        for (size_t i = 0; i < pkt_len; ++i) {
-                            pkt[i] = pipe_.front();
-                            pipe_.pop_front();
+                        pipe_.consume(3);
+                        if (pkt_len > 0) {
+                            pipe_.pop_front(pkt.data(), pkt_len);
                         }
-                        pipe_.pop_front();  // 0xFF
-                        cv_.notify_all();
+                        pipe_.consume(1);  // 0xFF
                         return parse_socks_udp_packet(pkt.data(), pkt.size());
                     }
                 }
@@ -711,7 +854,7 @@ private:
         uint32_t offset = seq - next_recv_;
         if (offset == 0) {
             if (len > 0) {
-                pipe_.insert(pipe_.end(), data, data + len);
+                pipe_.push_back(data, len);
             }
             next_recv_ = next_recv_ + 1;
             for (;;) {
@@ -719,12 +862,12 @@ private:
                 if (it == held_.end()) break;
                 held_bytes_ -= it->second.size();
                 if (!it->second.empty()) {
-                    pipe_.insert(pipe_.end(), it->second.begin(), it->second.end());
+                    pipe_.push_back(it->second.data(), it->second.size());
                 }
                 held_.erase(it);
                 next_recv_ = next_recv_ + 1;
             }
-            cv_.notify_all();
+            cv_.notify_one();
         } else if (offset < kDefaultWindow) {
             if (held_.find(seq) == held_.end() &&
                 held_bytes_ + len <= kMaxPipeBytes) {
@@ -754,7 +897,7 @@ private:
     std::mutex mutex_;
     std::condition_variable cv_;
     std::condition_variable send_cv_;
-    std::deque<uint8_t> pipe_;
+    ByteRing pipe_;
     uint32_t next_recv_{0};
     std::map<uint32_t, std::vector<uint8_t>> held_;
     size_t held_bytes_{0};
@@ -766,6 +909,7 @@ private:
     bool open_resp_received_{false};
     uint8_t open_status_{0};
     bool remote_eof_{false};
+    bool write_closed_{false};
     bool aborted_{false};
     bool close_sent_{false};
     std::optional<uint32_t> pending_remote_close_seq_;
@@ -777,6 +921,7 @@ struct StoredUser {
     std::string email;
     std::string username;
     std::vector<uint8_t> hashed_password;
+    std::shared_ptr<UserWindowKeyCache> key_cache;
     std::shared_ptr<void> generation;
 };
 
@@ -789,7 +934,8 @@ class MieruLink : public std::enable_shared_from_this<MieruLink> {
 public:
     MieruLink(Role role, bool is_tcp, int fd, uint16_t mtu, PeerKey default_peer,
               std::shared_ptr<NonceReplayFilter> replay,
-              std::function<UserSnapshot()> get_users, SessionHandlerFn on_new_session)
+              std::function<std::shared_ptr<const UserSnapshot>()> get_users,
+              SessionHandlerFn on_new_session)
         : role_(role),
           is_tcp_(is_tcp),
           fd_(fd),
@@ -797,7 +943,12 @@ public:
           default_peer_(default_peer),
           replay_(std::move(replay)),
           get_users_(std::move(get_users)),
-          on_new_session_(std::move(on_new_session)) {}
+          on_new_session_(std::move(on_new_session)) {
+        if (is_tcp_) {
+            tcp_tx_buf_.reserve(m::NONCE_LEN + m::METADATA_LEN + m::TAG_LEN + 16 +
+                                m::DATA_FRAGMENT_MAX + m::TAG_LEN + 16);
+        }
+    }
 
     ~MieruLink() {
         close_link();
@@ -817,14 +968,18 @@ public:
         }
     }
 
-    void init_client(const std::string& username, const std::vector<uint8_t>& key) {
+    void init_client(const std::string& username,
+                     std::shared_ptr<const WindowKeyEntry> key_entry) {
         std::lock_guard<std::mutex> lock(send_mutex_);
         bound_username_ = username;
-        client_key_ = key;
+        client_key_entry_ = std::move(key_entry);
+        client_key_ = client_key_entry_->key;
         if (is_tcp_) {
-            tcp_send_ = std::make_unique<TcpDirection>(key);
+            tcp_send_ = std::make_unique<TcpDirection>(client_key_);
         }
     }
+
+    const std::vector<uint8_t>& client_key() const { return client_key_; }
 
     void start() {
         auto self = shared_from_this();
@@ -887,29 +1042,40 @@ public:
         retired_[{peer, sid}] = std::chrono::steady_clock::now();
     }
 
-    bool send_wire_segment(const MieruSession& sess, const std::vector<uint8_t>& meta32,
-                           const std::vector<uint8_t>& prefix, const uint8_t* payload,
-                           size_t payload_len, const std::vector<uint8_t>& suffix) {
+    bool send_wire_segment(const MieruSession& sess,
+                           const uint8_t meta32[m::METADATA_LEN],
+                           const SegmentPadding& pad, const uint8_t* payload,
+                           size_t payload_len) {
         if (!is_alive()) return false;
         if (is_tcp_) {
             std::lock_guard<std::mutex> lock(send_mutex_);
             if (!is_alive() || !tcp_send_) return false;
-            std::vector<uint8_t> wire;
-            wire.reserve(m::NONCE_LEN + m::METADATA_LEN + m::TAG_LEN + prefix.size() +
-                         payload_len + m::TAG_LEN + suffix.size());
-            if (!tcp_send_->seal_append(sess.username(), meta32.data(), meta32.size(),
-                                        wire)) {
+            const size_t total =
+                (tcp_send_->is_first() ? m::NONCE_LEN : 0) +
+                (m::METADATA_LEN + m::TAG_LEN) + pad.prefix_len +
+                (payload_len > 0 ? (payload_len + m::TAG_LEN) : 0) + pad.suffix_len;
+            if (tcp_tx_buf_.size() < total) {
+                tcp_tx_buf_.resize(total);
+            }
+            uint8_t* p = tcp_tx_buf_.data();
+            if (!tcp_send_->seal_into(sess.username(), meta32, m::METADATA_LEN, p)) {
                 return false;
             }
-            wire.insert(wire.end(), prefix.begin(), prefix.end());
+            if (pad.prefix_len > 0) {
+                std::memcpy(p, pad.prefix, pad.prefix_len);
+                p += pad.prefix_len;
+            }
             if (payload_len > 0) {
-                if (!tcp_send_->seal_append(sess.username(), payload, payload_len, wire)) {
+                if (!tcp_send_->seal_into(sess.username(), payload, payload_len, p)) {
                     return false;
                 }
             }
-            wire.insert(wire.end(), suffix.begin(), suffix.end());
+            if (pad.suffix_len > 0) {
+                std::memcpy(p, pad.suffix, pad.suffix_len);
+                p += pad.suffix_len;
+            }
             int fd = fd_.load(std::memory_order_acquire);
-            if (fd < 0 || !write_all_fd(fd, wire.data(), wire.size())) {
+            if (fd < 0 || !write_all_fd(fd, tcp_tx_buf_.data(), total)) {
                 close_link_locked_fd();
                 return false;
             }
@@ -918,37 +1084,47 @@ public:
             uint8_t nonce[m::NONCE_LEN];
             RAND_bytes(nonce, sizeof(nonce));
             m::apply_user_hint(nonce, sess.username());
-            std::vector<uint8_t> wire;
-            wire.reserve(m::NONCE_LEN + m::METADATA_LEN + m::TAG_LEN + prefix.size() +
-                         payload_len + m::TAG_LEN + suffix.size());
-            wire.insert(wire.end(), nonce, nonce + m::NONCE_LEN);
-            std::vector<uint8_t> sealed_meta;
-            if (!sess.aead().seal(nonce, meta32.data(), meta32.size(), sealed_meta)) {
+            const size_t total =
+                m::NONCE_LEN + m::METADATA_LEN + m::TAG_LEN + pad.prefix_len +
+                (payload_len > 0 ? (payload_len + m::TAG_LEN) : 0) + pad.suffix_len;
+            thread_local std::vector<uint8_t> udp_tx_buf;
+            if (udp_tx_buf.size() < total) {
+                udp_tx_buf.resize(std::max<size_t>(total, 2048));
+            }
+            uint8_t* p = udp_tx_buf.data();
+            std::memcpy(p, nonce, m::NONCE_LEN);
+            p += m::NONCE_LEN;
+            if (!sess.aead().seal_to(nonce, meta32, m::METADATA_LEN, p)) {
                 return false;
             }
-            wire.insert(wire.end(), sealed_meta.begin(), sealed_meta.end());
-            wire.insert(wire.end(), prefix.begin(), prefix.end());
+            p += m::METADATA_LEN + m::TAG_LEN;
+            if (pad.prefix_len > 0) {
+                std::memcpy(p, pad.prefix, pad.prefix_len);
+                p += pad.prefix_len;
+            }
             if (payload_len > 0) {
-                std::vector<uint8_t> sealed_payload;
-                if (!sess.aead().seal(nonce, payload, payload_len, sealed_payload)) {
+                if (!sess.aead().seal_to(nonce, payload, payload_len, p)) {
                     return false;
                 }
-                wire.insert(wire.end(), sealed_payload.begin(), sealed_payload.end());
+                p += payload_len + m::TAG_LEN;
             }
-            wire.insert(wire.end(), suffix.begin(), suffix.end());
+            if (pad.suffix_len > 0) {
+                std::memcpy(p, pad.suffix, pad.suffix_len);
+                p += pad.suffix_len;
+            }
 
             int fd = fd_.load(std::memory_order_acquire);
             if (fd < 0) return false;
             if (role_ == Role::Client) {
-                ssize_t n = ::send(fd, wire.data(), wire.size(), send_flags());
-                return n == static_cast<ssize_t>(wire.size());
+                ssize_t n = ::send(fd, udp_tx_buf.data(), total, send_flags());
+                return n == static_cast<ssize_t>(total);
             } else {
                 sockaddr_storage ss{};
                 socklen_t ss_len = 0;
                 sess.peer().to_sockaddr(ss, ss_len);
-                ssize_t n = ::sendto(fd, wire.data(), wire.size(), send_flags(),
+                ssize_t n = ::sendto(fd, udp_tx_buf.data(), total, send_flags(),
                                      reinterpret_cast<const sockaddr*>(&ss), ss_len);
-                return n == static_cast<ssize_t>(wire.size());
+                return n == static_cast<ssize_t>(total);
             }
         }
     }
@@ -1018,34 +1194,42 @@ private:
         std::string email;
         std::string username;
         std::shared_ptr<void> generation;
-        std::vector<uint8_t> key;
+        std::shared_ptr<const WindowKeyEntry> key_entry;
         UnifiedMeta meta;
     };
 
     std::optional<DiscoveredAccount> discover_first(const uint8_t nonce[m::NONCE_LEN],
                                                     const uint8_t sealed_meta[48]) {
+        uint8_t plain[m::METADATA_LEN];
         if (role_ == Role::Client) {
-            m::Aead aead(client_key_);
-            std::vector<uint8_t> plain;
-            if (!aead.open(nonce, sealed_meta, 48, plain)) return std::nullopt;
-            auto meta = parse_unified_meta(plain.data(), plain.size());
+            if (!client_key_entry_ ||
+                !client_key_entry_->aead.open_to(nonce, sealed_meta, 48, plain)) {
+                return std::nullopt;
+            }
+            auto meta = parse_unified_meta(plain, m::METADATA_LEN);
             if (!meta.has_value()) return std::nullopt;
-            return DiscoveredAccount{"", bound_username_, nullptr, client_key_, *meta};
+            return DiscoveredAccount{"", bound_username_, nullptr, client_key_entry_,
+                                     *meta};
         }
 
-        auto users = get_users_ ? get_users_() : UserSnapshot{};
-        auto salts = m::time_salts(unix_now());
-        for (const auto& user : users) {
-            if (!m::check_user_hint(nonce, user.username)) continue;
-            for (const auto& salt : salts) {
-                auto key = m::derive_key(user.hashed_password, salt);
-                m::Aead attempt(key);
-                std::vector<uint8_t> plain;
-                if (attempt.open(nonce, sealed_meta, 48, plain)) {
-                    auto meta = parse_unified_meta(plain.data(), plain.size());
+        auto users = get_users_ ? get_users_() : nullptr;
+        if (!users || users->empty()) return std::nullopt;
+
+        constexpr uint64_t kInterval = 120;
+        const uint64_t rounded = m::rounded_time_window(unix_now());
+        // Check current 2-minute window first (hits on first try for synced clocks),
+        // then adjacent +/- 2-minute windows.
+        const uint64_t windows[3] = {rounded, rounded - kInterval, rounded + kInterval};
+
+        for (const auto& user : *users) {
+            if (!user.key_cache || !m::check_user_hint(nonce, user.username)) continue;
+            for (uint64_t w : windows) {
+                auto entry = user.key_cache->get_or_derive(w);
+                if (entry->aead.open_to(nonce, sealed_meta, 48, plain)) {
+                    auto meta = parse_unified_meta(plain, m::METADATA_LEN);
                     if (!meta.has_value()) return std::nullopt;
                     return DiscoveredAccount{user.email, user.username, user.generation,
-                                             std::move(key), *meta};
+                                             std::move(entry), *meta};
                 }
             }
         }
@@ -1124,6 +1308,8 @@ private:
         std::unique_ptr<TcpDirection> recv_dir;
         std::string bound_email;
         std::weak_ptr<void> bound_gen;
+        std::vector<uint8_t> payload_plain;
+        payload_plain.reserve(m::DATA_FRAGMENT_MAX);
 
         while (is_alive()) {
             bool first = (recv_dir == nullptr);
@@ -1137,19 +1323,19 @@ private:
                 if (replay_ && replay_->reject_and_record(hdr)) break;
                 auto disc = discover_first(hdr, hdr + m::NONCE_LEN);
                 if (!disc.has_value()) break;
-                recv_dir = std::make_unique<TcpDirection>(disc->key, hdr);
+                recv_dir = std::make_unique<TcpDirection>(disc->key_entry->key, hdr);
                 bound_email = disc->email;
                 bound_gen = disc->generation;
                 if (role_ == Role::Server) {
                     std::lock_guard<std::mutex> lock(send_mutex_);
                     bound_username_ = disc->username;
-                    tcp_send_ = std::make_unique<TcpDirection>(disc->key);
+                    tcp_send_ = std::make_unique<TcpDirection>(disc->key_entry->key);
                 }
                 meta = disc->meta;
             } else {
-                std::vector<uint8_t> plain_meta;
-                if (!recv_dir->open_next(hdr, hdr_len, plain_meta)) break;
-                auto parsed = parse_unified_meta(plain_meta.data(), plain_meta.size());
+                uint8_t plain_meta[m::METADATA_LEN];
+                if (!recv_dir->open_next_to(hdr, hdr_len, plain_meta)) break;
+                auto parsed = parse_unified_meta(plain_meta, m::METADATA_LEN);
                 if (!parsed.has_value()) break;
                 meta = *parsed;
             }
@@ -1159,7 +1345,7 @@ private:
                 in.take(meta.prefix_length);
             }
 
-            std::vector<uint8_t> payload_plain;
+            size_t plain_len = 0;
             if (meta.payload_length > 0) {
                 size_t wire_len = static_cast<size_t>(meta.payload_length) + m::TAG_LEN;
                 if (!in.fill(wire_len)) break;
@@ -1171,12 +1357,21 @@ private:
                     if (!decoded.has_value()) break;
                     decoded->insert(decoded->end(), wire_payload + meta.payload_length,
                                     wire_payload + wire_len);
-                    if (!recv_dir->open_next(decoded->data(), decoded->size(),
-                                             payload_plain)) {
+                    plain_len = meta.extracted_length;
+                    if (payload_plain.size() < plain_len) {
+                        payload_plain.resize(plain_len);
+                    }
+                    if (!recv_dir->open_next_to(decoded->data(), decoded->size(),
+                                                payload_plain.data())) {
                         break;
                     }
                 } else {
-                    if (!recv_dir->open_next(wire_payload, wire_len, payload_plain)) {
+                    plain_len = meta.payload_length;
+                    if (payload_plain.size() < plain_len) {
+                        payload_plain.resize(plain_len);
+                    }
+                    if (!recv_dir->open_next_to(wire_payload, wire_len,
+                                                payload_plain.data())) {
                         break;
                     }
                 }
@@ -1187,9 +1382,9 @@ private:
                 in.take(meta.suffix_length);
             }
 
-            dispatch_segment(default_peer_, meta, payload_plain.data(),
-                             payload_plain.size(), bound_username_, bound_email, bound_gen,
-                             recv_dir->key());
+            dispatch_segment(default_peer_, meta,
+                             plain_len > 0 ? payload_plain.data() : nullptr, plain_len,
+                             bound_username_, bound_email, bound_gen, recv_dir->key());
         }
 
         close_link();
@@ -1197,6 +1392,10 @@ private:
 
     void udp_reader_loop() {
         std::vector<uint8_t> pkt(65536);
+        std::vector<uint8_t> payload_plain;
+        payload_plain.reserve(4096);
+        std::vector<std::shared_ptr<MieruSession>> peer_sessions;
+
         while (is_alive()) {
             int fd = fd_.load(std::memory_order_acquire);
             if (fd < 0) break;
@@ -1245,7 +1444,7 @@ private:
             std::shared_ptr<MieruSession> matched_sess;
             UnifiedMeta meta{};
             {
-                std::vector<std::shared_ptr<MieruSession>> peer_sessions;
+                peer_sessions.clear();
                 {
                     std::lock_guard<std::mutex> lock(sessions_mutex_);
                     auto it = sessions_.lower_bound({peer, 0});
@@ -1254,12 +1453,19 @@ private:
                         ++it;
                     }
                 }
-                std::set<std::vector<uint8_t>> tried_keys;
-                for (const auto& s : peer_sessions) {
-                    if (!tried_keys.insert(s->key()).second) continue;
-                    std::vector<uint8_t> plain_meta;
-                    if (!s->aead().open(nonce, sealed_meta, 48, plain_meta)) continue;
-                    auto parsed = parse_unified_meta(plain_meta.data(), plain_meta.size());
+                for (size_t i = 0; i < peer_sessions.size(); ++i) {
+                    const auto& s = peer_sessions[i];
+                    bool dup_key = false;
+                    for (size_t k = 0; k < i; ++k) {
+                        if (peer_sessions[k]->key() == s->key()) {
+                            dup_key = true;
+                            break;
+                        }
+                    }
+                    if (dup_key) continue;
+                    uint8_t plain_meta[m::METADATA_LEN];
+                    if (!s->aead().open_to(nonce, sealed_meta, 48, plain_meta)) continue;
+                    auto parsed = parse_unified_meta(plain_meta, m::METADATA_LEN);
                     if (!parsed.has_value()) break;
                     meta = *parsed;
                     for (const auto& cand : peer_sessions) {
@@ -1272,14 +1478,17 @@ private:
                 }
             }
 
+            std::shared_ptr<const WindowKeyEntry> disc_entry;
+            const m::Aead* pkt_aead = nullptr;
+            const std::vector<uint8_t>* ukey_ptr = nullptr;
             std::string uname;
             std::string uemail;
             std::weak_ptr<void> ugen;
-            std::vector<uint8_t> ukey;
             if (matched_sess) {
                 uname = matched_sess->username();
                 uemail = matched_sess->user_email();
-                ukey = matched_sess->key();
+                pkt_aead = &matched_sess->aead();
+                ukey_ptr = &matched_sess->key();
             } else {
                 auto disc = discover_first(nonce, sealed_meta);
                 if (!disc.has_value()) continue;
@@ -1291,20 +1500,21 @@ private:
                 uname = std::move(disc->username);
                 uemail = std::move(disc->email);
                 ugen = disc->generation;
-                ukey = std::move(disc->key);
+                disc_entry = std::move(disc->key_entry);
+                pkt_aead = &disc_entry->aead;
+                ukey_ptr = &disc_entry->key;
             }
 
             if (rest_len < meta.prefix_length) continue;
             const uint8_t* body = rest + meta.prefix_length;
             size_t body_len = rest_len - meta.prefix_length;
 
-            std::vector<uint8_t> payload_plain;
+            size_t plain_len = 0;
             if (meta.payload_length == 0) {
                 if (body_len != meta.suffix_length) continue;
             } else {
                 size_t wire_len = static_cast<size_t>(meta.payload_length) + m::TAG_LEN;
                 if (body_len != wire_len + meta.suffix_length) continue;
-                m::Aead pkt_aead(ukey);
                 if (m::is_low_entropy_protocol(meta.protocol)) {
                     auto decoded = m::low_entropy_decode(
                         body, meta.payload_length, meta.extracted_length, meta.low_mode,
@@ -1312,17 +1522,28 @@ private:
                     if (!decoded.has_value()) continue;
                     decoded->insert(decoded->end(), body + meta.payload_length,
                                     body + wire_len);
-                    if (!pkt_aead.open(nonce, decoded->data(), decoded->size(),
-                                       payload_plain)) {
+                    plain_len = meta.extracted_length;
+                    if (payload_plain.size() < plain_len) {
+                        payload_plain.resize(plain_len);
+                    }
+                    if (!pkt_aead->open_to(nonce, decoded->data(), decoded->size(),
+                                           payload_plain.data())) {
                         continue;
                     }
                 } else {
-                    if (!pkt_aead.open(nonce, body, wire_len, payload_plain)) continue;
+                    plain_len = meta.payload_length;
+                    if (payload_plain.size() < plain_len) {
+                        payload_plain.resize(plain_len);
+                    }
+                    if (!pkt_aead->open_to(nonce, body, wire_len, payload_plain.data())) {
+                        continue;
+                    }
                 }
             }
 
-            dispatch_segment(peer, meta, payload_plain.data(), payload_plain.size(),
-                             uname, uemail, ugen, ukey);
+            dispatch_segment(peer, meta,
+                             plain_len > 0 ? payload_plain.data() : nullptr, plain_len,
+                             uname, uemail, ugen, *ukey_ptr);
         }
         close_link();
     }
@@ -1363,14 +1584,16 @@ private:
     uint16_t mtu_;
     PeerKey default_peer_;
     std::shared_ptr<NonceReplayFilter> replay_;
-    std::function<UserSnapshot()> get_users_;
+    std::function<std::shared_ptr<const UserSnapshot>()> get_users_;
     SessionHandlerFn on_new_session_;
 
     std::atomic<bool> alive_{true};
     std::mutex send_mutex_;
     std::string bound_username_;
+    std::shared_ptr<const WindowKeyEntry> client_key_entry_;
     std::vector<uint8_t> client_key_;
     std::unique_ptr<TcpDirection> tcp_send_;
+    std::vector<uint8_t> tcp_tx_buf_;
 
     std::mutex sessions_mutex_;
     std::map<std::pair<PeerKey, uint32_t>, std::weak_ptr<MieruSession>> sessions_;
@@ -1386,11 +1609,10 @@ bool MieruSession::emit_segment(uint8_t proto, uint32_t seq, uint8_t fragment,
     auto link = link_.lock();
     if (!link || !link->is_alive()) return false;
 
-    std::vector<uint8_t> prefix, suffix;
-    choose_padding(is_tcp_, mtu_, payload_len, m::is_session_protocol(proto), prefix,
-                   suffix);
+    SegmentPadding pad;
+    choose_padding(is_tcp_, mtu_, payload_len, m::is_session_protocol(proto), pad);
 
-    std::vector<uint8_t> meta32;
+    uint8_t meta32[m::METADATA_LEN];
     {
         std::lock_guard<std::mutex> lock(mutex_);
         if (m::is_session_protocol(proto)) {
@@ -1401,8 +1623,8 @@ bool MieruSession::emit_segment(uint8_t proto, uint32_t seq, uint8_t fragment,
             sm.sequence = seq;
             sm.status = 0;
             sm.payload_length = static_cast<uint16_t>(payload_len);
-            sm.suffix_length = static_cast<uint8_t>(suffix.size());
-            meta32 = m::encode_session_metadata(sm);
+            sm.suffix_length = pad.suffix_len;
+            m::encode_session_metadata_to(sm, meta32);
         } else {
             m::DataMetadata dm;
             dm.protocol = proto;
@@ -1412,10 +1634,10 @@ bool MieruSession::emit_segment(uint8_t proto, uint32_t seq, uint8_t fragment,
             dm.unack_sequence = next_recv_;
             dm.window_size = current_window_locked();
             dm.fragment_number = fragment;
-            dm.prefix_length = static_cast<uint8_t>(prefix.size());
+            dm.prefix_length = pad.prefix_len;
             dm.payload_length = static_cast<uint16_t>(payload_len);
-            dm.suffix_length = static_cast<uint8_t>(suffix.size());
-            meta32 = m::encode_data_metadata(dm);
+            dm.suffix_length = pad.suffix_len;
+            m::encode_data_metadata_to(dm, meta32);
         }
 
         if (track_flight && !is_tcp_) {
@@ -1430,7 +1652,7 @@ bool MieruSession::emit_segment(uint8_t proto, uint32_t seq, uint8_t fragment,
         }
     }
 
-    if (!link->send_wire_segment(*this, meta32, prefix, payload, payload_len, suffix)) {
+    if (!link->send_wire_segment(*this, meta32, pad, payload, payload_len)) {
         if (track_flight && !is_tcp_) {
             std::lock_guard<std::mutex> lock(mutex_);
             flights_.erase(seq);
@@ -1496,7 +1718,9 @@ bool MieruSession::write_app(const uint8_t* data, size_t len) {
                         });
                     if (!ok) return false;
                 }
-                if (closed_.load(std::memory_order_acquire) || aborted_) return false;
+                if (closed_.load(std::memory_order_acquire) || aborted_ || write_closed_) {
+                    return false;
+                }
                 seq = next_send_++;
             }
 
@@ -1507,6 +1731,18 @@ bool MieruSession::write_app(const uint8_t* data, size_t len) {
         pos += pdu_len;
     }
     return true;
+}
+
+void MieruSession::close_write_local() {
+    bool both_closed = false;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        write_closed_ = true;
+        both_closed = remote_eof_;
+    }
+    if (both_closed) {
+        close_session(true);
+    }
 }
 
 void MieruSession::close_session(bool send_request) {
@@ -1720,6 +1956,8 @@ public:
         return length;
     }
 
+    void close_write() override { sess_->close_session(true); }
+
     void report_connect(bool ok) override {
         if (replied_.exchange(true, std::memory_order_acq_rel)) return;
         auto reply = build_inner_socks_reply(ok ? 0x00 : 0x01);
@@ -1802,6 +2040,8 @@ struct InboundSharedState {
 
     std::mutex users_mutex;
     std::map<std::string, StoredUser> users;  // email -> StoredUser
+    std::shared_ptr<const UserSnapshot> users_snapshot{
+        std::make_shared<UserSnapshot>()};
 
     std::mutex links_mutex;
     std::vector<std::weak_ptr<MieruLink>> links;
@@ -1832,12 +2072,16 @@ struct InboundSharedState {
                             [&] { return active_tcp_workers == 0; });
     }
 
-    UserSnapshot snapshot_users() {
+    void rebuild_users_snapshot_locked() {
+        auto snap = std::make_shared<UserSnapshot>();
+        snap->reserve(users.size());
+        for (const auto& [_, u] : users) snap->push_back(u);
+        users_snapshot = std::move(snap);
+    }
+
+    std::shared_ptr<const UserSnapshot> snapshot_users() {
         std::lock_guard<std::mutex> lock(users_mutex);
-        UserSnapshot out;
-        out.reserve(users.size());
-        for (const auto& [_, u] : users) out.push_back(u);
-        return out;
+        return users_snapshot;
     }
 
     void register_link(const std::shared_ptr<MieruLink>& link) {
@@ -2020,19 +2264,27 @@ bool MieruInbound::add_user(const MieruAccount& account) {
         }
     }
     std::shared_ptr<void> gen = std::make_shared<int>(1);
+    std::shared_ptr<UserWindowKeyCache> cache;
     auto it = impl_->state->users.find(key);
     if (it != impl_->state->users.end() && it->second.username == account.username &&
         it->second.hashed_password == hashed) {
         gen = it->second.generation;
+        cache = it->second.key_cache;
     }
-    impl_->state->users[key] =
-        StoredUser{key, account.username, std::move(hashed), std::move(gen)};
+    if (!cache) {
+        cache = std::make_shared<UserWindowKeyCache>(hashed);
+    }
+    impl_->state->users[key] = StoredUser{
+        key, account.username, std::move(hashed), std::move(cache), std::move(gen)};
+    impl_->state->rebuild_users_snapshot_locked();
     return true;
 }
 
 bool MieruInbound::remove_user(const std::string& email) {
     std::lock_guard<std::mutex> lock(impl_->state->users_mutex);
-    return impl_->state->users.erase(email) > 0;
+    bool removed = impl_->state->users.erase(email) > 0;
+    if (removed) impl_->state->rebuild_users_snapshot_locked();
+    return removed;
 }
 
 bool MieruInbound::listen(const std::string& address, uint16_t port) {
@@ -2210,6 +2462,8 @@ public:
         return length;
     }
 
+    void close_write() override { sess_->close_write_local(); }
+
 private:
     std::shared_ptr<MieruLink> link_;
     std::shared_ptr<MieruSession> sess_;
@@ -2254,6 +2508,7 @@ public:
     explicit MieruClientPool(MieruLandingConfig cfg)
         : cfg_(std::move(cfg)),
           hashed_pw_(m::hash_password(cfg_.password, cfg_.username)),
+          key_cache_(hashed_pw_),
           replay_(std::make_shared<NonceReplayFilter>()) {
         if (!cfg_.dns) cfg_.dns = std::make_shared<DnsResolver>();
     }
@@ -2316,8 +2571,7 @@ public:
 
 private:
     std::shared_ptr<MieruLink> acquire_link() {
-        auto current_salt = m::time_salts(unix_now())[1];
-        auto current_key = m::derive_key(hashed_pw_, current_salt);
+        auto key_entry = key_cache_.get_or_derive(m::rounded_time_window(unix_now()));
         {
             std::lock_guard<std::mutex> lock(mutex_);
             links_.erase(std::remove_if(links_.begin(), links_.end(),
@@ -2327,11 +2581,10 @@ private:
                          links_.end());
             // Only reuse an active link when its derived timeSalt key still
             // matches the current 2-minute window and has room.
-            if (last_key_ == current_key) {
-                for (auto& l : links_) {
-                    if (l->active_session_count() < 8) {
-                        return l;
-                    }
+            for (auto& l : links_) {
+                if (l->client_key() == key_entry->key &&
+                    l->active_session_count() < 8) {
+                    return l;
                 }
             }
         }
@@ -2356,12 +2609,11 @@ private:
         auto link = std::make_shared<MieruLink>(
             Role::Client, cfg_.transport == Transport::Tcp, fd, /*mtu=*/1400, peer,
             replay_, nullptr, nullptr);
-        link->init_client(cfg_.username, current_key);
+        link->init_client(cfg_.username, key_entry);
         link->start();
 
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            last_key_ = current_key;
             links_.push_back(link);
         }
         return link;
@@ -2369,9 +2621,9 @@ private:
 
     MieruLandingConfig cfg_;
     std::vector<uint8_t> hashed_pw_;
+    UserWindowKeyCache key_cache_;
     std::shared_ptr<NonceReplayFilter> replay_;
     std::mutex mutex_;
-    std::vector<uint8_t> last_key_;
     std::vector<std::shared_ptr<MieruLink>> links_;
 };
 

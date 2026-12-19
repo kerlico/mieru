@@ -37,6 +37,12 @@ std::vector<uint8_t> hash_password(const std::string& password,
 // The three time salts around `unix_now`, each sha256(BE64(rounded seconds)).
 std::vector<std::vector<uint8_t>> time_salts(uint64_t unix_now);
 
+// Half-up rounded 2-minute window timestamp (in unix seconds) for `unix_now`.
+uint64_t rounded_time_window(uint64_t unix_now) noexcept;
+
+// Computes sha256(BE64(window_sec)) into `out_salt` without heap allocation.
+void time_salt_for_window(uint64_t window_sec, uint8_t out_salt[KEY_LEN]) noexcept;
+
 // pbkdf2-hmac-sha256(hashed_password, salt, 64 iterations, 32 bytes).
 std::vector<uint8_t> derive_key(const std::vector<uint8_t>& hashed_password,
                                 const std::vector<uint8_t>& salt);
@@ -48,6 +54,11 @@ public:
     ~Aead();
     Aead(const Aead&) = delete;
     Aead& operator=(const Aead&) = delete;
+
+    bool seal_to(const uint8_t nonce[NONCE_LEN], const uint8_t* plaintext, size_t length,
+                 uint8_t* out) const;
+    bool open_to(const uint8_t nonce[NONCE_LEN], const uint8_t* ciphertext, size_t length,
+                 uint8_t* out) const;
 
     bool seal(const uint8_t nonce[NONCE_LEN], const uint8_t* plaintext, size_t length,
               std::vector<uint8_t>& out) const;
@@ -132,6 +143,8 @@ struct SessionMetadata {
     uint8_t suffix_length{};
 };
 
+void encode_session_metadata_to(const SessionMetadata& metadata,
+                                uint8_t out[METADATA_LEN]) noexcept;
 std::vector<uint8_t> encode_session_metadata(const SessionMetadata& metadata);
 std::optional<SessionMetadata> decode_session_metadata(const uint8_t* data,
                                                        size_t length);
@@ -155,6 +168,8 @@ struct DataMetadata {
     uint8_t mask_rotation{};
 };
 
+void encode_data_metadata_to(const DataMetadata& metadata,
+                             uint8_t out[METADATA_LEN]) noexcept;
 std::vector<uint8_t> encode_data_metadata(const DataMetadata& metadata);
 std::optional<DataMetadata> decode_data_metadata(const uint8_t* data, size_t length);
 

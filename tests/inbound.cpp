@@ -627,7 +627,7 @@ int main() {
         auto stream = land(Destination{"mieru-echo.test", echo_port, Transport::Tcp});
         assert(stream != nullptr);
 
-        std::vector<uint8_t> big(90 * 1024);
+        std::vector<uint8_t> big(512 * 1024 + 97);
         for (size_t i = 0; i < big.size(); ++i) big[i] = uint8_t((i * 31 + 7) & 0xff);
         std::thread writer([&]() { write_stream_all(*stream, big.data(), big.size()); });
         std::vector<uint8_t> echoed(big.size());
@@ -653,6 +653,7 @@ int main() {
         std::vector<uint8_t> after_echo(after_fail.size());
         read_stream_exact(*stream, after_echo.data(), after_echo.size());
         assert(std::string(after_echo.begin(), after_echo.end()) == after_fail);
+        stream->close_write();
         stream.reset();
 
         // 4 concurrent sessions multiplexed over the same MieruLandingConfig dialer.
