@@ -18,12 +18,14 @@
 #include "../mieru.hpp"
 
 #include <arpa/inet.h>
+#include <atomic>
 #include <cassert>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <mutex>
 #include <netinet/in.h>
+#include <poll.h>
 #include <sys/random.h>
 #include <sys/socket.h>
 #include <thread>
@@ -782,6 +784,452 @@ int main() {
             std::vector<uint8_t> got(msg.size());
             read_stream_exact(*s, got.data(), got.size());
             assert(std::string(got.begin(), got.end()) == msg);
+        }
+    }
+
+    // 7. P0 + P1 regressions:
+    //    7a. Unauthenticated UDP flood must NOT evict valid NonceReplayFilter entries.
+    //    7b. UDP close_session keeps in-flight flights_ retransmission alive.
+    //    7c. Early DataServerToClient before OpenSessionResponse opens client session cleanly.
+    //    7d. UDP zero-window advertisement followed by proactive recovery ACK on pipe drain.
+    {
+        auto hashed_alice = m::hash_password("secret-pass", "alice");
+        uint8_t salt_raw[m::KEY_LEN];
+        m::time_salt_for_window(m::rounded_time_window(unix_now()), salt_raw);
+        auto alice_key = m::derive_key(
+            hashed_alice, std::vector<uint8_t>(salt_raw, salt_raw + m::KEY_LEN));
+        m::Aead alice_aead(alice_key);
+
+        auto build_udp_pkt = [&](const uint8_t meta32[m::METADATA_LEN], const uint8_t* payload,
+                                 size_t payload_len, uint8_t out_nonce[m::NONCE_LEN]) {
+            assert(::getentropy(out_nonce, m::NONCE_LEN) == 0);
+            m::apply_user_hint(out_nonce, "alice");
+            std::vector<uint8_t> pkt(m::NONCE_LEN + m::METADATA_LEN + m::TAG_LEN +
+                                     (payload_len > 0 ? payload_len + m::TAG_LEN : 0));
+            std::memcpy(pkt.data(), out_nonce, m::NONCE_LEN);
+            assert(alice_aead.seal_to(out_nonce, meta32, m::METADATA_LEN, pkt.data() + m::NONCE_LEN));
+            if (payload_len > 0) {
+                assert(alice_aead.seal_to(out_nonce, payload, payload_len,
+                                          pkt.data() + m::NONCE_LEN + m::METADATA_LEN + m::TAG_LEN));
+            }
+            return pkt;
+        };
+
+        // 7a. Post-AEAD NonceReplayFilter survives 20,000 unauthenticated UDP flood packets.
+        {
+            int cfd = ::socket(AF_INET, SOCK_DGRAM, 0);
+            assert(cfd >= 0);
+            sockaddr_in srv{};
+            srv.sin_family = AF_INET;
+            srv.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            srv.sin_port = htons(mieru_udp_port);
+            assert(::connect(cfd, reinterpret_cast<sockaddr*>(&srv), sizeof(srv)) == 0);
+
+            std::vector<uint8_t> socks_req = {0x05, 0x01, 0x00, 0x01, 127, 0, 0, 1,
+                                              uint8_t(echo_port >> 8), uint8_t(echo_port)};
+            m::SessionMetadata om;
+            om.protocol = m::OpenSessionRequest;
+            om.timestamp_minutes = minutes_now();
+            om.session_id = 4242;
+            om.sequence = 0;
+            om.payload_length = static_cast<uint16_t>(socks_req.size());
+            uint8_t ometa[m::METADATA_LEN];
+            m::encode_session_metadata_to(om, ometa);
+            uint8_t valid_nonce[m::NONCE_LEN];
+            auto open_pkt = build_udp_pkt(ometa, socks_req.data(), socks_req.size(), valid_nonce);
+            assert(::send(cfd, open_pkt.data(), open_pkt.size(), 0) ==
+                   static_cast<ssize_t>(open_pkt.size()));
+
+            // Wait for server response confirming session opened & nonce recorded.
+            struct pollfd pfd{cfd, POLLIN, 0};
+            assert(::poll(&pfd, 1, 2000) > 0);
+            uint8_t rbuf[2048];
+            while (::poll(&pfd, 1, 50) > 0) {
+                (void)::recv(cfd, rbuf, sizeof(rbuf), 0);
+            }
+
+            // Close session 4242 cleanly so it is no longer an active session.
+            m::SessionMetadata cm;
+            cm.protocol = m::CloseSessionRequest;
+            cm.timestamp_minutes = minutes_now();
+            cm.session_id = 4242;
+            cm.sequence = 1;
+            uint8_t cmeta[m::METADATA_LEN];
+            m::encode_session_metadata_to(cm, cmeta);
+            uint8_t cnonce[m::NONCE_LEN];
+            auto close_pkt = build_udp_pkt(cmeta, nullptr, 0, cnonce);
+            assert(::send(cfd, close_pkt.data(), close_pkt.size(), 0) ==
+                   static_cast<ssize_t>(close_pkt.size()));
+            while (::poll(&pfd, 1, 100) > 0) {
+                (void)::recv(cfd, rbuf, sizeof(rbuf), 0);
+            }
+
+            // Flood 20,000 unauthenticated garbage UDP packets (> old 16,384 table limit).
+            int ffd = ::socket(AF_INET, SOCK_DGRAM, 0);
+            assert(ffd >= 0);
+            uint8_t junk[80]{};
+            for (uint32_t i = 0; i < 20000; ++i) {
+                std::memcpy(junk, &i, sizeof(i));
+                junk[4] = 0xDE;
+                junk[5] = 0xAD;
+                (void)::sendto(ffd, junk, sizeof(junk), 0,
+                               reinterpret_cast<sockaddr*>(&srv), sizeof(srv));
+            }
+            ::close(ffd);
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+
+            // Drain any stale retransmits before replaying the original OpenSessionRequest.
+            while (::poll(&pfd, 1, 50) > 0) {
+                (void)::recv(cfd, rbuf, sizeof(rbuf), 0);
+            }
+
+            // Replay the EXACT SAME 16-byte nonce prefix with a DIFFERENT session_id (4243,
+            // not in `retired_`): ONLY NonceReplayFilter can reject it, proving the 20,000
+            // garbage UDP packets did NOT evict valid nonces!
+            m::SessionMetadata om2 = om;
+            om2.session_id = 4243;
+            uint8_t ometa2[m::METADATA_LEN];
+            m::encode_session_metadata_to(om2, ometa2);
+            std::vector<uint8_t> replay_pkt(m::NONCE_LEN + m::METADATA_LEN + m::TAG_LEN +
+                                            socks_req.size() + m::TAG_LEN);
+            std::memcpy(replay_pkt.data(), valid_nonce, m::NONCE_LEN);
+            assert(alice_aead.seal_to(valid_nonce, ometa2, m::METADATA_LEN,
+                                      replay_pkt.data() + m::NONCE_LEN));
+            assert(alice_aead.seal_to(valid_nonce, socks_req.data(), socks_req.size(),
+                                      replay_pkt.data() + m::NONCE_LEN + m::METADATA_LEN +
+                                          m::TAG_LEN));
+            assert(::send(cfd, replay_pkt.data(), replay_pkt.size(), 0) ==
+                   static_cast<ssize_t>(replay_pkt.size()));
+            assert(::poll(&pfd, 1, 200) == 0);
+            ::close(cfd);
+
+            // Legitimate new session still works cleanly after the flood.
+            auto post_flood = make_mieru_landing(MieruLandingConfig{
+                "127.0.0.1", mieru_udp_port, Transport::Udp, "alice", "secret-pass", nullptr});
+            auto s = post_flood(Destination{"127.0.0.1", echo_port, Transport::Tcp});
+            assert(s != nullptr);
+            const std::string ok_msg = "post-flood-ok";
+            write_stream_all(*s, reinterpret_cast<const uint8_t*>(ok_msg.data()), ok_msg.size());
+            std::vector<uint8_t> got(ok_msg.size());
+            read_stream_exact(*s, got.data(), got.size());
+            assert(std::string(got.begin(), got.end()) == ok_msg);
+        }
+
+        // 7b. Reliable UDP close_session keeps in-flight retransmission alive:
+        //     drop the first DataServerToClient payload packet sent right before server closes.
+        {
+            int pfd = ::socket(AF_INET, SOCK_DGRAM, 0);
+            assert(pfd >= 0);
+            sockaddr_in paddr{};
+            paddr.sin_family = AF_INET;
+            paddr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            paddr.sin_port = 0;
+            assert(::bind(pfd, reinterpret_cast<sockaddr*>(&paddr), sizeof(paddr)) == 0);
+            socklen_t plen = sizeof(paddr);
+            assert(::getsockname(pfd, reinterpret_cast<sockaddr*>(&paddr), &plen) == 0);
+            uint16_t proxy_port = ntohs(paddr.sin_port);
+
+            int sfd = ::socket(AF_INET, SOCK_DGRAM, 0);
+            assert(sfd >= 0);
+            sockaddr_in srv{};
+            srv.sin_family = AF_INET;
+            srv.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            srv.sin_port = htons(mieru_udp_port);
+            assert(::connect(sfd, reinterpret_cast<sockaddr*>(&srv), sizeof(srv)) == 0);
+
+            std::atomic<bool> stop_proxy{false};
+            std::atomic<bool> dropped_data{false};
+            std::thread proxy([pfd, sfd, &stop_proxy, &dropped_data, &alice_aead]() {
+                sockaddr_in client_sa{};
+                socklen_t client_len = 0;
+                int server_data_seen = 0;
+                uint8_t buf[65536];
+                while (!stop_proxy.load(std::memory_order_acquire)) {
+                    struct pollfd pfds[2] = {{pfd, POLLIN, 0}, {sfd, POLLIN, 0}};
+                    int pr = ::poll(pfds, 2, 50);
+                    if (pr <= 0) continue;
+                    if (pfds[0].revents & POLLIN) {
+                        sockaddr_in from{};
+                        socklen_t flen = sizeof(from);
+                        ssize_t n = ::recvfrom(pfd, buf, sizeof(buf), 0,
+                                               reinterpret_cast<sockaddr*>(&from), &flen);
+                        if (n > 0) {
+                            client_sa = from;
+                            client_len = flen;
+                            (void)::send(sfd, buf, static_cast<size_t>(n), 0);
+                        }
+                    }
+                    if (pfds[1].revents & POLLIN) {
+                        ssize_t n = ::recv(sfd, buf, sizeof(buf), 0);
+                        if (n > 0 && client_len > 0) {
+                            uint8_t meta[m::METADATA_LEN];
+                            bool drop = false;
+                            if (n >= 72 && alice_aead.open_to(buf, buf + 24, 48, meta)) {
+                                if (m::is_data_protocol(meta[0])) {
+                                    ++server_data_seen;
+                                    // 1st DataServerToClient is the 10B SOCKS5 reply;
+                                    // 2nd DataServerToClient is the oneshot echo payload right before close_session(true)!
+                                    if (server_data_seen == 2 && !dropped_data.exchange(true)) {
+                                        drop = true;
+                                    }
+                                }
+                            }
+                            if (!drop) {
+                                (void)::sendto(pfd, buf, static_cast<size_t>(n), 0,
+                                               reinterpret_cast<sockaddr*>(&client_sa), client_len);
+                            }
+                        }
+                    }
+                }
+            });
+
+            {
+                auto land = make_mieru_landing(MieruLandingConfig{
+                    "127.0.0.1", proxy_port, Transport::Udp, "alice", "secret-pass", nullptr});
+                auto s = land(Destination{"127.0.0.1", oneshot_echo_port, Transport::Tcp});
+                assert(s != nullptr);
+                const std::string payload = "retransmit-while-closing-ok";
+                write_stream_all(*s, reinterpret_cast<const uint8_t*>(payload.data()),
+                                 payload.size());
+                std::vector<uint8_t> got(payload.size());
+                read_stream_exact(*s, got.data(), got.size());
+                assert(std::string(got.begin(), got.end()) == payload);
+            }
+            assert(dropped_data.load());
+            stop_proxy.store(true, std::memory_order_release);
+            proxy.join();
+            ::close(sfd);
+            ::close(pfd);
+        }
+
+        // 7c. Early DataServerToClient before OpenSessionResponse:
+        //     drop server's OpenSessionResponse (and initial AckServerToClient) so
+        //     DataServerToClient arrives first on the client UDP landing.
+        {
+            int pfd = ::socket(AF_INET, SOCK_DGRAM, 0);
+            assert(pfd >= 0);
+            sockaddr_in paddr{};
+            paddr.sin_family = AF_INET;
+            paddr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            paddr.sin_port = 0;
+            assert(::bind(pfd, reinterpret_cast<sockaddr*>(&paddr), sizeof(paddr)) == 0);
+            socklen_t plen = sizeof(paddr);
+            assert(::getsockname(pfd, reinterpret_cast<sockaddr*>(&paddr), &plen) == 0);
+            uint16_t proxy_port = ntohs(paddr.sin_port);
+
+            int sfd = ::socket(AF_INET, SOCK_DGRAM, 0);
+            assert(sfd >= 0);
+            sockaddr_in srv{};
+            srv.sin_family = AF_INET;
+            srv.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            srv.sin_port = htons(mieru_udp_port);
+            assert(::connect(sfd, reinterpret_cast<sockaddr*>(&srv), sizeof(srv)) == 0);
+
+            std::atomic<bool> stop_proxy{false};
+            std::atomic<bool> dropped_open_resp{false};
+            std::thread proxy([pfd, sfd, &stop_proxy, &dropped_open_resp, &alice_aead]() {
+                sockaddr_in client_sa{};
+                socklen_t client_len = 0;
+                bool forwarded_first_data = false;
+                uint8_t buf[65536];
+                while (!stop_proxy.load(std::memory_order_acquire)) {
+                    struct pollfd pfds[2] = {{pfd, POLLIN, 0}, {sfd, POLLIN, 0}};
+                    int pr = ::poll(pfds, 2, 50);
+                    if (pr <= 0) continue;
+                    if (pfds[0].revents & POLLIN) {
+                        sockaddr_in from{};
+                        socklen_t flen = sizeof(from);
+                        ssize_t n = ::recvfrom(pfd, buf, sizeof(buf), 0,
+                                               reinterpret_cast<sockaddr*>(&from), &flen);
+                        if (n > 0) {
+                            client_sa = from;
+                            client_len = flen;
+                            (void)::send(sfd, buf, static_cast<size_t>(n), 0);
+                        }
+                    }
+                    if (pfds[1].revents & POLLIN) {
+                        ssize_t n = ::recv(sfd, buf, sizeof(buf), 0);
+                        if (n > 0 && client_len > 0) {
+                            uint8_t meta[m::METADATA_LEN];
+                            bool drop = false;
+                            if (n >= 72 && alice_aead.open_to(buf, buf + 24, 48, meta)) {
+                                if (meta[0] == m::OpenSessionResponse) {
+                                    dropped_open_resp.store(true, std::memory_order_release);
+                                    drop = true;
+                                } else if (!forwarded_first_data &&
+                                           meta[0] == m::AckServerToClient) {
+                                    drop = true;
+                                } else if (m::is_data_protocol(meta[0])) {
+                                    forwarded_first_data = true;
+                                }
+                            }
+                            if (!drop) {
+                                (void)::sendto(pfd, buf, static_cast<size_t>(n), 0,
+                                               reinterpret_cast<sockaddr*>(&client_sa), client_len);
+                            }
+                        }
+                    }
+                }
+            });
+
+            {
+                auto land = make_mieru_landing(MieruLandingConfig{
+                    "127.0.0.1", proxy_port, Transport::Udp, "alice", "secret-pass", nullptr});
+                auto s = land(Destination{"127.0.0.1", echo_port, Transport::Tcp});
+                assert(s != nullptr);
+                const std::string payload = "early-data-before-open-resp-ok";
+                write_stream_all(*s, reinterpret_cast<const uint8_t*>(payload.data()),
+                                 payload.size());
+                std::vector<uint8_t> got(payload.size());
+                read_stream_exact(*s, got.data(), got.size());
+                assert(std::string(got.begin(), got.end()) == payload);
+            }
+            assert(dropped_open_resp.load());
+            stop_proxy.store(true, std::memory_order_release);
+            proxy.join();
+            ::close(sfd);
+            ::close(pfd);
+        }
+
+        // 7d. UDP zero-window advertisement & proactive recovery ACK when pipe drains below 50%.
+        {
+            int sink_lfd = ::socket(AF_INET, SOCK_STREAM, 0);
+            assert(sink_lfd >= 0);
+            int yes = 1;
+            ::setsockopt(sink_lfd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+            int small_rcv = 4096;
+            ::setsockopt(sink_lfd, SOL_SOCKET, SO_RCVBUF, &small_rcv, sizeof(small_rcv));
+            sockaddr_in saddr{};
+            saddr.sin_family = AF_INET;
+            saddr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            saddr.sin_port = 0;
+            assert(::bind(sink_lfd, reinterpret_cast<sockaddr*>(&saddr), sizeof(saddr)) == 0);
+            assert(::listen(sink_lfd, 4) == 0);
+            socklen_t slen = sizeof(saddr);
+            assert(::getsockname(sink_lfd, reinterpret_cast<sockaddr*>(&saddr), &slen) == 0);
+            uint16_t sink_port = ntohs(saddr.sin_port);
+
+            std::atomic<bool> release_sink{false};
+            std::atomic<bool> stop_sink{false};
+            std::thread sink_thread([sink_lfd, &release_sink, &stop_sink]() {
+                int cfd = ::accept(sink_lfd, nullptr, nullptr);
+                if (cfd >= 0) {
+                    while (!release_sink.load(std::memory_order_acquire) &&
+                           !stop_sink.load(std::memory_order_acquire)) {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                    }
+                    uint8_t drain[32768];
+                    while (!stop_sink.load(std::memory_order_acquire)) {
+                        struct pollfd p{cfd, POLLIN, 0};
+                        if (::poll(&p, 1, 50) <= 0) continue;
+                        ssize_t n = ::recv(cfd, drain, sizeof(drain), 0);
+                        if (n <= 0) break;
+                    }
+                    ::close(cfd);
+                }
+                ::close(sink_lfd);
+            });
+
+            int cfd = ::socket(AF_INET, SOCK_DGRAM, 0);
+            assert(cfd >= 0);
+            sockaddr_in srv{};
+            srv.sin_family = AF_INET;
+            srv.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            srv.sin_port = htons(mieru_udp_port);
+            assert(::connect(cfd, reinterpret_cast<sockaddr*>(&srv), sizeof(srv)) == 0);
+
+            std::vector<uint8_t> socks_req = {0x05, 0x01, 0x00, 0x01, 127, 0, 0, 1,
+                                              uint8_t(sink_port >> 8), uint8_t(sink_port)};
+            m::SessionMetadata om;
+            om.protocol = m::OpenSessionRequest;
+            om.timestamp_minutes = minutes_now();
+            om.session_id = 7777;
+            om.sequence = 0;
+            om.payload_length = static_cast<uint16_t>(socks_req.size());
+            uint8_t ometa[m::METADATA_LEN];
+            m::encode_session_metadata_to(om, ometa);
+            uint8_t nonce[m::NONCE_LEN];
+            auto open_pkt = build_udp_pkt(ometa, socks_req.data(), socks_req.size(), nonce);
+            assert(::send(cfd, open_pkt.data(), open_pkt.size(), 0) ==
+                   static_cast<ssize_t>(open_pkt.size()));
+
+            // Wait briefly for OpenSessionResponse + SOCKS5 reply so sink is connected.
+            uint8_t rbuf[2048];
+            struct pollfd pfd{cfd, POLLIN, 0};
+            assert(::poll(&pfd, 1, 2000) > 0);
+            while (::poll(&pfd, 1, 50) > 0) {
+                (void)::recv(cfd, rbuf, sizeof(rbuf), 0);
+            }
+
+            // Fill server pipe_ in-order (paced every 16 packets so kernel UDP never drops)
+            // past 2 MiB until server advertises low/zero window (<= 4).
+            std::vector<uint8_t> chunk(1024, 0x7B);
+            bool saw_low_window = false;
+            uint32_t seq = 1;
+            uint32_t acked_seq = 1;
+            for (int i = 0; i < 6000 && !saw_low_window; ++i) {
+                m::DataMetadata dm;
+                dm.protocol = m::DataClientToServer;
+                dm.timestamp_minutes = minutes_now();
+                dm.session_id = 7777;
+                dm.sequence = seq++;
+                dm.unack_sequence = 2;
+                dm.window_size = 4096;
+                dm.payload_length = static_cast<uint16_t>(chunk.size());
+                uint8_t dmeta[m::METADATA_LEN];
+                m::encode_data_metadata_to(dm, dmeta);
+                auto dpkt = build_udp_pkt(dmeta, chunk.data(), chunk.size(), nonce);
+                (void)::send(cfd, dpkt.data(), dpkt.size(), 0);
+
+                int wait_ms = ((i & 15) == 15) ? 50 : 0;
+                while (::poll(&pfd, 1, wait_ms) > 0) {
+                    wait_ms = 0;
+                    ssize_t n = ::recv(cfd, rbuf, sizeof(rbuf), 0);
+                    uint8_t plain_meta[m::METADATA_LEN];
+                    if (n >= 72 && alice_aead.open_to(rbuf, rbuf + 24, 48, plain_meta) &&
+                        plain_meta[0] == m::AckServerToClient) {
+                        auto parsed = m::decode_data_metadata(plain_meta, m::METADATA_LEN);
+                        if (parsed.has_value() && parsed->session_id == 7777) {
+                            if (parsed->unack_sequence > acked_seq) {
+                                acked_seq = parsed->unack_sequence;
+                            }
+                            if (parsed->window_size <= 4) {
+                                saw_low_window = true;
+                            }
+                        }
+                    }
+                }
+            }
+            assert(saw_low_window);
+            assert(acked_seq > 1);
+
+            // Drain any already-in-flight ACKs, then release the stalled sink WITHOUT sending
+            // any more client packets: server MUST proactively emit a window-update ACK!
+            while (::poll(&pfd, 1, 30) > 0) {
+                (void)::recv(cfd, rbuf, sizeof(rbuf), 0);
+            }
+            release_sink.store(true, std::memory_order_release);
+
+            bool saw_window_recovery = false;
+            auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+            while (!saw_window_recovery && std::chrono::steady_clock::now() < deadline) {
+                if (::poll(&pfd, 1, 100) <= 0) continue;
+                ssize_t n = ::recv(cfd, rbuf, sizeof(rbuf), 0);
+                uint8_t plain_meta[m::METADATA_LEN];
+                if (n >= 72 && alice_aead.open_to(rbuf, rbuf + 24, 48, plain_meta) &&
+                    plain_meta[0] == m::AckServerToClient) {
+                    auto parsed = m::decode_data_metadata(plain_meta, m::METADATA_LEN);
+                    if (parsed.has_value() && parsed->session_id == 7777 &&
+                        parsed->window_size > 100) {
+                        saw_window_recovery = true;
+                    }
+                }
+            }
+            assert(saw_window_recovery);
+
+            stop_sink.store(true, std::memory_order_release);
+            ::close(cfd);
+            sink_thread.join();
         }
     }
 
