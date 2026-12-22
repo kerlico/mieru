@@ -3,6 +3,7 @@
 
 #include "../mieru.hpp"
 #include "../bbr.hpp"
+#include "../containers.hpp"
 
 #include <openssl/aead.h>
 #include <openssl/hmac.h>
@@ -446,6 +447,129 @@ int main() {
                 std::memcpy(enc_scratch.data() + 16 * 8, saved_chunk, 8);
             }
         }
+    }
+
+    // Data-plane O(1) container, 32-bit wrap-around, BBRv3 envelope, and worker pool tests:
+    {
+        // 1. SimdReplayFilter exact 128-bit replay rejection across 10,000 entries.
+        SimdReplayFilter rf;
+        for (uint32_t i = 0; i < 10000; ++i) {
+            uint8_t n16[16]{};
+            std::memcpy(n16, &i, sizeof(i));
+            n16[15] = uint8_t(i & 0xFF);
+            assert(!rf.reject_and_record(0x1234ULL, n16));
+            assert(rf.reject_and_record(0x1234ULL, n16));
+            // Distinct peer_hash does not collide.
+            assert(!rf.reject_and_record(0x5678ULL, n16));
+        }
+
+        // 2. FlatHashMap insert/erase churn compaction (memory bounded, zero tombstone leak).
+        FlatHashMap<uint32_t, uint64_t> fmap;
+        for (uint32_t round = 0; round < 5000; ++round) {
+            fmap.upsert(round, uint64_t(round) * 3ULL);
+            auto* v = fmap.find(round);
+            assert(v && *v == uint64_t(round) * 3ULL);
+            assert(fmap.erase(round));
+            assert(fmap.find(round) == nullptr);
+        }
+        assert(fmap.empty());
+        assert(fmap.capacity() <= 32);
+
+        // 3. SeqRing & ReorderBitmapRing across UINT32_MAX -> 0 wrap-around + growth.
+        SeqRing<int> sring;
+        const uint32_t start_seq = 0xFFFFFFFCu;
+        for (uint32_t k = 0; k < 150; ++k) {
+            assert(sring.insert(start_seq + k, int(k)) != nullptr);
+        }
+        assert(sring.size() == 150);
+        uint32_t hi_seq = 0;
+        int* hi_val = sring.highest_occupied(&hi_seq);
+        assert(hi_val && hi_seq == start_seq + 149 && *hi_val == 149);
+        int erased_cnt = 0;
+        sring.erase_before(
+            start_seq + 100, [](uint32_t, const int&) { return true; },
+            [&](uint32_t, int&) { ++erased_cnt; });
+        assert(erased_cnt == 100 && sring.size() == 50);
+        assert(sring.find(start_seq + 99) == nullptr);
+        assert(*sring.find(start_seq + 100) == 100);
+        sring.clear_and_release();
+
+        SlabPacketPool pool;
+        ReorderBitmapRing rring;
+        uint32_t rbase = 0xFFFFFFFDu;
+        // Insert out-of-order across 32-bit wrap and across 64->128 ring growth!
+        for (uint32_t off : {uint32_t(75), uint32_t(3), uint32_t(1), uint32_t(2)}) {
+            uint8_t byte = uint8_t(off);
+            assert(rring.insert(rbase, rbase + off, pool.copy_from(&byte, 1)));
+        }
+        // Duplicate out-of-order rejected.
+        {
+            uint8_t dup = 99;
+            assert(!rring.insert(rbase, rbase + 2, pool.copy_from(&dup, 1)));
+        }
+        // Advance past rbase (arrives now) -> drains +1, +2, +3 in order!
+        ++rbase;
+        PacketBuf popped;
+        for (uint32_t exp : {uint32_t(1), uint32_t(2), uint32_t(3)}) {
+            assert(rring.pop_ready(rbase, popped));
+            assert(popped.size == 1 && popped.data[0] == uint8_t(exp));
+            pool.recycle(std::move(popped));
+            ++rbase;
+        }
+        assert(!rring.pop_ready(rbase, popped));
+        assert(rring.size() == 1);  // offset 75 still waiting
+        rring.clear_and_release(pool);
+        pool.clear_and_release();
+
+        // 4. MicroTimerHeap schedule, reschedule earlier/later, cancel, and ordered pop.
+        MicroTimerHeap theap;
+        theap.schedule(10, 5000);
+        theap.schedule(20, 2000);
+        theap.schedule(30, 8000);
+        theap.schedule(30, 1000);  // reschedule key 30 to earliest!
+        theap.cancel(20);
+        assert(theap.next_deadline_ns().value_or(0) == 1000);
+        assert(theap.pop_due(999) == std::nullopt);
+        assert(theap.pop_due(1500).value_or(0) == 30);
+        assert(theap.pop_due(6000).value_or(0) == 10);
+        assert(theap.empty());
+
+        // 5. BBRv3 high-loss inflight_hi ceiling & TLP PTO bounds.
+        UdpBbr bbr3(1200);
+        assert(bbr3.tlp_pto_us(30'000, 5'000, true) >= 42'000);
+        auto t0 = std::chrono::steady_clock::now();
+        for (int r = 0; r < 6; ++r) {
+            auto st = bbr3.on_send(t0, 240 * 1024, 240 * 1024);
+            if (r == 5) {
+                // Simulate >10% sustained congestion loss in round 5 -> sets inflight_hi.
+                bbr3.on_loss(36 * 1024);
+            }
+            t0 += std::chrono::milliseconds(30);
+            bbr3.on_ack(t0, 240 * 1024, st, 30'000, 240 * 1024);
+        }
+        // Trigger next round start so round 5's loss envelope is evaluated.
+        {
+            auto st = bbr3.on_send(t0, 240 * 1024, 240 * 1024);
+            t0 += std::chrono::milliseconds(30);
+            bbr3.on_ack(t0, 240 * 1024, st, 30'000, 240 * 1024);
+        }
+        assert(bbr3.inflight_hi_bytes() < UdpBbr::kMaxCwndSegs * 1200);
+
+        // 6. SessionWorkerPool reuse & deterministic shutdown under burst tasks.
+        std::atomic<int> done_tasks{0};
+        {
+            SessionWorkerPool wpool;
+            for (int i = 0; i < 64; ++i) {
+                wpool.submit([&]() { done_tasks.fetch_add(1, std::memory_order_relaxed); });
+            }
+            auto wait_end = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+            while (done_tasks.load(std::memory_order_relaxed) < 64 &&
+                   std::chrono::steady_clock::now() < wait_end) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            }
+            wpool.shutdown();
+        }
+        assert(done_tasks.load() == 64);
     }
 
     std::printf("mieru crypto tests ok\n");
