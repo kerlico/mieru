@@ -1301,6 +1301,33 @@ bool StreamAead::seal_frame_into(const UserHintHasher& hint,
     return true;
 }
 
+bool StreamAead::try_reserve_parallel_nonces(size_t num_ops,
+                                             uint8_t out_subkey[KEY_LEN],
+                                             uint64_t& out_first_lo64) noexcept {
+    if (!key_valid_ || !has_nonce_ || !sub_ok_ || num_ops == 0) {
+        return false;
+    }
+    if (UINT64_MAX - nonce_lo64_ < num_ops) [[unlikely]] {
+        return false;
+    }
+    out_first_lo64 = nonce_lo64_ + 1ULL;
+    nonce_lo64_ += num_ops;
+    store_be64(nonce_ + 16, nonce_lo64_);
+    store_be64(ietf_nonce_ + 4, nonce_lo64_);
+    std::memcpy(out_subkey, subkey_, KEY_LEN);
+    return true;
+}
+
+void StreamAead::seal_reserved_into(const uint8_t subkey[KEY_LEN],
+                                    uint64_t nonce_lo64,
+                                    const uint8_t* plain, size_t len,
+                                    uint8_t*& dst) noexcept {
+    uint8_t ietf_nonce[IETF_NONCE_LEN]{};
+    store_be64(ietf_nonce + 4, nonce_lo64);
+    direct_ietf_seal_scatter(subkey, ietf_nonce, plain, len, dst, dst + len);
+    dst += len + TAG_LEN;
+}
+
 bool StreamAead::open_next_to(const uint8_t* sealed, size_t sealed_len,
                               uint8_t* plain_out) noexcept {
     if (!has_nonce_ || sealed_len < TAG_LEN || sealed == nullptr) return false;

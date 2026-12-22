@@ -194,6 +194,20 @@ public:
                          const uint8_t* suffix, size_t suffix_len,
                          uint8_t*& dst) noexcept;
 
+    // Reserves `num_ops` consecutive implicit nonces in O(1) when the stream
+    // subkey is already active and `[nonce_lo64_ + 1, nonce_lo64_ + num_ops]`
+    // does not wrap 2^64, enabling multi-core parallel StreamAead sealing.
+    bool try_reserve_parallel_nonces(size_t num_ops,
+                                     uint8_t out_subkey[KEY_LEN],
+                                     uint64_t& out_first_lo64) noexcept;
+
+    // Stateless thread-safe sealer using a `(subkey, nonce_lo64)` pair reserved
+    // via `try_reserve_parallel_nonces`.
+    static void seal_reserved_into(const uint8_t subkey[KEY_LEN],
+                                   uint64_t nonce_lo64,
+                                   const uint8_t* plain, size_t len,
+                                   uint8_t*& dst) noexcept;
+
     // Increments the implicit nonce and decrypts `sealed_len` (ciphertext + 16B
     // tag) into `plain_out` (supports in-place `plain_out == sealed`).
     bool open_next_to(const uint8_t* sealed, size_t sealed_len,

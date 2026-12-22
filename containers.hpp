@@ -398,7 +398,7 @@ struct PacketBuf {
 class SlabPacketPool {
 public:
     static constexpr uint32_t kSlabBytes = 2048;
-    static constexpr size_t kMaxCached = 128;
+    static constexpr size_t kMaxCached = 512;
 
     PacketBuf acquire(size_t len) {
         PacketBuf b;
@@ -725,20 +725,19 @@ public:
     size_t size() const noexcept { return size_; }
 
     uint8_t peek_at(size_t index) const noexcept {
-        return buf_[(head_ + index) & (buf_.size() - 1)];
+        return buf_[(head_ + index) & (cap_ - 1)];
     }
 
     // Returns a contiguous writable pointer of at least `len` bytes at the tail
     // whenever possible without wrapping (resets head_=0 automatically when empty),
     // or nullptr if wrapping across the ring boundary is required.
     uint8_t* try_prepare_contiguous_write(size_t len) {
-        if (len == 0) return buf_.data();
+        if (len == 0) return buf_.get();
         if (size_ == 0) head_ = 0;
         reserve_extra(len);
-        const size_t cap = buf_.size();
-        const size_t tail = (head_ + size_) & (cap - 1);
-        if (tail + len <= cap) {
-            return buf_.data() + tail;
+        const size_t tail = (head_ + size_) & (cap_ - 1);
+        if (tail + len <= cap_) {
+            return buf_.get() + tail;
         }
         return nullptr;
     }
@@ -752,13 +751,12 @@ public:
             commit_write(len);
             return;
         }
-        const size_t cap = buf_.size();
-        const size_t mask = cap - 1;
+        const size_t mask = cap_ - 1;
         const size_t tail = (head_ + size_) & mask;
-        const size_t first = std::min(len, cap - tail);
-        std::memcpy(buf_.data() + tail, data, first);
+        const size_t first = std::min(len, cap_ - tail);
+        std::memcpy(buf_.get() + tail, data, first);
         if (len > first) {
-            std::memcpy(buf_.data(), data + first, len - first);
+            std::memcpy(buf_.get(), data + first, len - first);
         }
         size_ += len;
     }
@@ -766,11 +764,10 @@ public:
     size_t pop_front(uint8_t* out, size_t max_len) noexcept {
         const size_t take = std::min(max_len, size_);
         if (take == 0) return 0;
-        const size_t cap = buf_.size();
-        const size_t first = std::min(take, cap - head_);
-        std::memcpy(out, buf_.data() + head_, first);
+        const size_t first = std::min(take, cap_ - head_);
+        std::memcpy(out, buf_.get() + head_, first);
         if (take > first) {
-            std::memcpy(out + first, buf_.data(), take - first);
+            std::memcpy(out + first, buf_.get(), take - first);
         }
         consume(take);
         return take;
@@ -780,18 +777,21 @@ public:
         if (n >= size_) {
             head_ = 0;
             size_ = 0;
-            // Reclaim oversized buffer once fully drained to keep idle RSS low.
-            if (buf_.capacity() > 65536) {
-                std::vector<uint8_t>(4096).swap(buf_);
+            // Reclaim only oversized (> 256 KiB) rings down to 32 KiB once empty
+            // so 64–128 KiB relay bursts never thrash malloc/free/munmap.
+            if (cap_ > 262144) {
+                buf_.reset(new uint8_t[32768]);
+                cap_ = 32768;
             }
             return;
         }
-        head_ = (head_ + n) & (buf_.size() - 1);
+        head_ = (head_ + n) & (cap_ - 1);
         size_ -= n;
     }
 
     void clear_and_release() noexcept {
-        std::vector<uint8_t>().swap(buf_);
+        buf_.reset();
+        cap_ = 0;
         head_ = 0;
         size_ = 0;
     }
@@ -799,23 +799,24 @@ public:
 private:
     void reserve_extra(size_t extra) {
         const size_t needed = size_ + extra;
-        if (needed <= buf_.size()) return;
-        size_t new_cap = buf_.empty() ? 4096 : buf_.size();
+        if (needed <= cap_) return;
+        size_t new_cap = (cap_ == 0) ? 16384 : cap_;
         while (new_cap < needed) new_cap <<= 1;
-        std::vector<uint8_t> grown(new_cap);
+        std::unique_ptr<uint8_t[]> grown(new uint8_t[new_cap]);
         if (size_ > 0) {
-            const size_t cap = buf_.size();
-            const size_t first = std::min(size_, cap - head_);
-            std::memcpy(grown.data(), buf_.data() + head_, first);
+            const size_t first = std::min(size_, cap_ - head_);
+            std::memcpy(grown.get(), buf_.get() + head_, first);
             if (size_ > first) {
-                std::memcpy(grown.data() + first, buf_.data(), size_ - first);
+                std::memcpy(grown.get() + first, buf_.get(), size_ - first);
             }
         }
         buf_.swap(grown);
+        cap_ = new_cap;
         head_ = 0;
     }
 
-    std::vector<uint8_t> buf_;
+    std::unique_ptr<uint8_t[]> buf_;
+    size_t cap_{0};
     size_t head_{0};
     size_t size_{0};
 };

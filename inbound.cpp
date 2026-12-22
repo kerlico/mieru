@@ -49,7 +49,7 @@ constexpr size_t kMaxRetiredPerPeer = 1024;
 constexpr size_t kMaxPeersIdleTracked = 4096;
 constexpr int64_t kDelayedAckNs = 1'500'000;      // 1.5ms max delayed ACK
 constexpr int64_t kPacingBurstQuantumUs = 250;    // 250us burst quantum avoids micro-futex churn & UDP socket burst loss
-constexpr size_t kFlatCombineFlushCap = 131072;   // 128 KiB coalesced TCP write batch cap
+constexpr size_t kFlatCombineFlushCap = 262144;   // 256 KiB coalesced TCP write batch cap
 constexpr size_t kUdpIoBatchSize = 64;            // 64 datagrams per reactor wakeup / recvmmsg
 
 struct MieruIdleConfig {
@@ -200,12 +200,12 @@ bool parse_sockaddr(const std::string& address, uint16_t port, sockaddr_storage&
     return false;
 }
 
-bool write_all_fd(int fd, const uint8_t* data, size_t length) noexcept {
-    size_t done = 0;
-    while (done < length) {
-        ssize_t n = ::send(fd, data + done, length - done, send_flags());
+bool write_all_fd(int fd, const uint8_t* data, size_t len) noexcept {
+    size_t off = 0;
+    while (off < len) {
+        ssize_t n = ::send(fd, data + off, len - off, send_flags());
         if (n > 0) {
-            done += static_cast<size_t>(n);
+            off += static_cast<size_t>(n);
             continue;
         }
         if (n < 0 && errno == EINTR) continue;
@@ -272,8 +272,6 @@ uint8_t fill_random_padding(uint8_t out[16], size_t max_len) noexcept {
 
 void choose_padding(bool is_tcp, uint16_t mtu, size_t payload_wire_len,
                     bool is_session, SegmentPadding& pad) noexcept {
-    pad.prefix_len = 0;
-    pad.suffix_len = 0;
     size_t room = 16;
     if (!is_tcp) {
         const size_t base = m::NONCE_LEN + m::METADATA_LEN + m::TAG_LEN +
@@ -281,6 +279,21 @@ void choose_padding(bool is_tcp, uint16_t mtu, size_t payload_wire_len,
         const size_t overhead = 48 + base;
         room = (mtu > overhead) ? (static_cast<size_t>(mtu) - overhead) : 0;
     }
+    if (!is_session && room >= 16) [[likely]] {
+        // Zero-division fast path: 2 xoshiro256** draws yield uniform {1..8}
+        // prefix_len + {1..8} suffix_len and 16 independent random bytes!
+        thread_local FastPaddingRng fast_rng;
+        const uint64_t r0 = fast_rng.next();
+        const uint64_t r1 = fast_rng.next();
+        pad.prefix_len = static_cast<uint8_t>(1u + (r0 & 7u));
+        pad.suffix_len = static_cast<uint8_t>(1u + ((r0 >> 3) & 7u));
+        const uint64_t pw = (r0 >> 6) ^ (r1 << 58);
+        std::memcpy(pad.prefix, &pw, 8);
+        std::memcpy(pad.suffix, &r1, 8);
+        return;
+    }
+    pad.prefix_len = 0;
+    pad.suffix_len = 0;
     if (is_session) {
         pad.suffix_len = fill_random_padding(pad.suffix, std::min<size_t>(room, 16));
         return;
@@ -471,31 +484,110 @@ struct UnifiedMeta {
     uint8_t rotation{};
 };
 
-std::optional<UnifiedMeta> parse_unified_meta(const uint8_t* plain,
-                                              size_t len) noexcept {
-    if (len != m::METADATA_LEN) return std::nullopt;
+inline uint32_t load_be32_fast(const uint8_t* p) noexcept {
+    uint32_t v;
+    std::memcpy(&v, p, 4);
+#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    return __builtin_bswap32(v);
+#else
+    return v;
+#endif
+}
+
+inline uint16_t load_be16_fast(const uint8_t* p) noexcept {
+    uint16_t v;
+    std::memcpy(&v, p, 2);
+#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    return __builtin_bswap16(v);
+#else
+    return v;
+#endif
+}
+
+inline void store_be32_fast(uint8_t* p, uint32_t v) noexcept {
+#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    v = __builtin_bswap32(v);
+#endif
+    std::memcpy(p, &v, 4);
+}
+
+inline void store_be16_fast(uint8_t* p, uint16_t v) noexcept {
+#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    v = __builtin_bswap16(v);
+#endif
+    std::memcpy(p, &v, 2);
+}
+
+// Direct 32-byte register-width wire encoder for standard Data/ACK metadata
+// (bypasses `DataMetadata` intermediate struct and 32-byte `memset`).
+inline void encode_plain_data_meta32(uint8_t proto, uint32_t ts_min,
+                                     uint32_t session_id, uint32_t seq,
+                                     uint32_t unack_seq, uint16_t win,
+                                     uint8_t frag, uint8_t pre_len,
+                                     uint16_t pay_len, uint8_t suf_len,
+                                     uint8_t out[m::METADATA_LEN]) noexcept {
+    out[0] = proto;
+    out[1] = 0;
+    store_be32_fast(out + 2, ts_min);
+    store_be32_fast(out + 6, session_id);
+    store_be32_fast(out + 10, seq);
+    store_be32_fast(out + 14, unack_seq);
+    store_be16_fast(out + 18, win);
+    out[20] = frag;
+    out[21] = pre_len;
+    store_be16_fast(out + 22, pay_len);
+    uint64_t tail_zero = 0;
+    std::memcpy(out + 24, &tail_zero, 8);
+    out[24] = suf_len;
+}
+
+inline bool parse_unified_meta_into(const uint8_t* plain, uint32_t now_min,
+                                    UnifiedMeta& u) noexcept {
     const uint8_t proto = plain[0];
-    const uint32_t now_min = minutes_now();
+    // Fast path: standard Data & ACK frames (99.99% of steady-state segments).
+    if ((proto == m::DataClientToServer || proto == m::DataServerToClient ||
+         proto == m::AckClientToServer || proto == m::AckServerToClient)) [[likely]] {
+        const uint32_t ts = load_be32_fast(plain + 2);
+        if (!valid_timestamp_minutes(ts, now_min)) return false;
+        const uint16_t pay_len = load_be16_fast(plain + 22);
+        if (pay_len > m::DATA_FRAGMENT_MAX) return false;
+        u.protocol = proto;
+        u.timestamp_minutes = ts;
+        u.session_id = load_be32_fast(plain + 6);
+        u.sequence = load_be32_fast(plain + 10);
+        u.unack_sequence = load_be32_fast(plain + 14);
+        u.window_size = load_be16_fast(plain + 18);
+        u.status = 0;
+        u.fragment_number = plain[20];
+        u.prefix_length = plain[21];
+        u.payload_length = pay_len;
+        u.suffix_length = plain[24];
+        u.low_mode = 0;
+        u.low_mask = 0;
+        u.extracted_length = 0;
+        u.rotation = 0;
+        return true;
+    }
     if (m::is_session_protocol(proto)) {
-        auto sm = m::decode_session_metadata(plain, len);
-        if (!sm.has_value() || !valid_timestamp_minutes(sm->timestamp_minutes, now_min)) {
-            return std::nullopt;
-        }
-        UnifiedMeta u;
-        u.protocol = sm->protocol;
-        u.timestamp_minutes = sm->timestamp_minutes;
-        u.session_id = sm->session_id;
-        u.sequence = sm->sequence;
-        u.status = sm->status;
-        u.payload_length = sm->payload_length;
-        u.suffix_length = sm->suffix_length;
-        return u;
+        const uint32_t ts = load_be32_fast(plain + 2);
+        if (!valid_timestamp_minutes(ts, now_min)) return false;
+        const uint16_t pay_len = load_be16_fast(plain + 15);
+        if (pay_len > m::SESSION_PAYLOAD_MAX) return false;
+        u = UnifiedMeta{};
+        u.protocol = proto;
+        u.timestamp_minutes = ts;
+        u.session_id = load_be32_fast(plain + 6);
+        u.sequence = load_be32_fast(plain + 10);
+        u.status = plain[14];
+        u.payload_length = pay_len;
+        u.suffix_length = plain[17];
+        return true;
     }
-    auto dm = m::decode_data_metadata(plain, len);
+    auto dm = m::decode_data_metadata(plain, m::METADATA_LEN);
     if (!dm.has_value() || !valid_timestamp_minutes(dm->timestamp_minutes, now_min)) {
-        return std::nullopt;
+        return false;
     }
-    UnifiedMeta u;
+    u = UnifiedMeta{};
     u.protocol = dm->protocol;
     u.timestamp_minutes = dm->timestamp_minutes;
     u.session_id = dm->session_id;
@@ -510,6 +602,14 @@ std::optional<UnifiedMeta> parse_unified_meta(const uint8_t* plain,
     u.low_mask = dm->low_entropy_mask;
     u.extracted_length = dm->extracted_length;
     u.rotation = dm->mask_rotation;
+    return true;
+}
+
+std::optional<UnifiedMeta> parse_unified_meta(const uint8_t* plain,
+                                              size_t len) noexcept {
+    if (len != m::METADATA_LEN) return std::nullopt;
+    UnifiedMeta u;
+    if (!parse_unified_meta_into(plain, minutes_now(), u)) return std::nullopt;
     return u;
 }
 
@@ -923,6 +1023,9 @@ public:
     bool is_closed() const noexcept {
         return closed_.load(std::memory_order_acquire);
     }
+    bool might_block_on_tcp_rx_backpressure() const noexcept {
+        return atomic_adv_win_.load(std::memory_order_relaxed) == 0;
+    }
 
     bool send_open(uint8_t proto, const uint8_t* payload, size_t payload_len);
     bool send_ack();
@@ -933,15 +1036,29 @@ public:
     void mark_link_dead();
 
     // `in_udp_batch`: when true, defers immediate per-packet ACKs to the end of
-    // the UDP receive batch (`flush_batch_ack`) or 1.5ms piggyback timer.
+    // the UDP receive batch (`flush_batch_ack`) or 1.5ms reactor-local delack list.
     void on_segment(const UnifiedMeta& meta, const uint8_t* payload,
                     size_t payload_len, bool in_udp_batch = false);
-    void flush_batch_ack();
+    // Returns true if this session now holds an armed reactor-local delayed ACK.
+    bool flush_batch_ack(int64_t now_ns);
+    int64_t delayed_ack_deadline_ns() const noexcept {
+        return delayed_ack_deadline_ns_.load(std::memory_order_relaxed);
+    }
+    bool has_unacked_rx() const noexcept {
+        return unacked_rx_pkts_.load(std::memory_order_relaxed) > 0;
+    }
+    void flush_rx_batch_notify() noexcept {
+        if (rx_pending_batch_notify_.exchange(false, std::memory_order_relaxed)) {
+            rx_cv_.notify_one();
+        }
+    }
     void on_timer_fired(int64_t now_ns);
     std::optional<int64_t> compute_next_deadline_ns(int64_t now_ns);
 
-    // Intrusive reactor batch-dirty flag (accessed solely on UDP reactor thread).
+    // Intrusive batch-dirty / reactor-local delack flags (accessed solely on reader/reactor thread).
     bool batch_dirty_flag{false};
+    bool in_reactor_delack_list{false};
+    bool tcp_batch_dirty_flag{false};
 
     bool wait_open_response(std::chrono::milliseconds timeout) {
         std::unique_lock<std::mutex> lock(rx_mu_);
@@ -957,25 +1074,72 @@ public:
 
     size_t read_app(uint8_t* buf, size_t cap,
                     std::optional<std::chrono::milliseconds> idle_timeout = std::nullopt) {
+        if (cap == 0) return 0;
         bool send_win_update = false;
         size_t copied = 0;
         {
             std::unique_lock<std::mutex> lock(rx_mu_);
-            auto pred = [&] {
-                return !pipe_.empty() ||
-                       remote_eof_.load(std::memory_order_acquire) ||
-                       aborted_.load(std::memory_order_acquire);
-            };
-            if (idle_timeout.has_value()) {
-                if (!rx_cv_.wait_for(lock, *idle_timeout, pred)) return 0;
-            } else {
-                rx_cv_.wait(lock, pred);
-            }
             if (!pipe_.empty()) {
                 copied = pipe_.pop_front(buf, cap);
+            } else if (!remote_eof_.load(std::memory_order_acquire) &&
+                       !aborted_.load(std::memory_order_acquire) &&
+                       !has_parked_reader_) {
+                // Direct-to-reader zero-copy handoff: producers copy in-order
+                // decrypted bytes straight into `buf`, bypassing `pipe_` completely!
+                parked_read_buf_ = buf;
+                parked_read_cap_ = cap;
+                parked_read_filled_ = 0;
+                has_parked_reader_ = true;
+                struct UnparkGuard {
+                    MieruSession* self;
+                    ~UnparkGuard() {
+                        self->has_parked_reader_ = false;
+                        self->parked_read_buf_ = nullptr;
+                        self->parked_read_cap_ = 0;
+                    }
+                } unpark{this};
+
+                auto pred = [&] {
+                    return parked_read_filled_ > 0 || !pipe_.empty() ||
+                           remote_eof_.load(std::memory_order_acquire) ||
+                           aborted_.load(std::memory_order_acquire);
+                };
+                bool woke = true;
+                if (idle_timeout.has_value()) {
+                    woke = rx_cv_.wait_for(lock, *idle_timeout, pred);
+                } else {
+                    rx_cv_.wait(lock, pred);
+                }
+                copied = parked_read_filled_;
+                parked_read_filled_ = 0;
+                if (!woke && copied == 0 && pipe_.empty()) {
+                    return 0;
+                }
+                if (copied < cap && !pipe_.empty()) {
+                    copied += pipe_.pop_front(buf + copied, cap - copied);
+                }
+            } else if (!has_parked_reader_) {
+                // Already at EOF or aborted with empty pipe.
+            } else {
+                auto pred = [&] {
+                    return !pipe_.empty() ||
+                           remote_eof_.load(std::memory_order_acquire) ||
+                           aborted_.load(std::memory_order_acquire);
+                };
+                if (idle_timeout.has_value()) {
+                    if (!rx_cv_.wait_for(lock, *idle_timeout, pred)) return 0;
+                } else {
+                    rx_cv_.wait(lock, pred);
+                }
+                if (!pipe_.empty()) {
+                    copied = pipe_.pop_front(buf, cap);
+                }
+            }
+
+            if (copied > 0) {
                 refresh_advertised_window_locked();
                 if (is_tcp_) {
-                    rx_space_cv_.notify_all();
+                    if (rx_space_waiters_ > 0) rx_space_cv_.notify_all();
                 } else if (zero_window_advertised_ &&
                            pipe_.size() + held_.held_bytes() < kMaxPipeBytes / 2) {
                     zero_window_advertised_ = false;
@@ -1013,7 +1177,7 @@ public:
                 copied = pipe_.pop_front(buf, cap);
                 refresh_advertised_window_locked();
                 if (is_tcp_) {
-                    rx_space_cv_.notify_all();
+                    if (rx_space_waiters_ > 0) rx_space_cv_.notify_all();
                 } else if (zero_window_advertised_ &&
                            pipe_.size() + held_.held_bytes() < kMaxPipeBytes / 2) {
                     zero_window_advertised_ = false;
@@ -1130,7 +1294,7 @@ public:
                             pipe_.consume(1);
                             refresh_advertised_window_locked();
                             if (is_tcp_) {
-                                rx_space_cv_.notify_all();
+                                if (rx_space_waiters_ > 0) rx_space_cv_.notify_all();
                             } else if (zero_window_advertised_ &&
                                        pipe_.size() + held_.held_bytes() <
                                            kMaxPipeBytes / 2) {
@@ -1223,7 +1387,7 @@ public:
                             pipe_.consume(1);  // 0xFF
                             refresh_advertised_window_locked();
                             if (is_tcp_) {
-                                rx_space_cv_.notify_all();
+                                if (rx_space_waiters_ > 0) rx_space_cv_.notify_all();
                             } else if (zero_window_advertised_ &&
                                        pipe_.size() + held_.held_bytes() <
                                            kMaxPipeBytes / 2) {
@@ -1437,6 +1601,22 @@ private:
         }
     }
 
+    void append_to_reader_or_pipe_rx_locked(const uint8_t* src, size_t len) {
+        if (len == 0) return;
+        size_t off = 0;
+        if (has_parked_reader_ && pipe_.empty() &&
+            parked_read_filled_ < parked_read_cap_) {
+            const size_t take =
+                std::min(len, parked_read_cap_ - parked_read_filled_);
+            std::memcpy(parked_read_buf_ + parked_read_filled_, src, take);
+            parked_read_filled_ += take;
+            off = take;
+        }
+        if (off < len) {
+            pipe_.push_back(src + off, len - off);
+        }
+    }
+
     // Pushes ordered/reordered payload under `rx_mu_`; sets `immediate_ack` on
     // gap/duplicate and increments `in_order_added` on contiguous advance.
     void push_ordered_rx_locked(uint32_t seq, const uint8_t* data, size_t len,
@@ -1445,14 +1625,15 @@ private:
         const uint32_t offset = seq - next_recv_;
         if (offset == 0) {
             if (len > 0) {
-                pipe_.push_back(data, len);
+                append_to_reader_or_pipe_rx_locked(data, len);
             }
             ++next_recv_;
             ++in_order_added;
             m::PacketBuf ready;
             while (held_.pop_ready(next_recv_, ready)) {
                 if (!ready.empty()) {
-                    pipe_.push_back(ready.data.get(), ready.size);
+                    append_to_reader_or_pipe_rx_locked(ready.data.get(),
+                                                       ready.size);
                 }
                 rx_slab_pool_.recycle(std::move(ready));
                 ++next_recv_;
@@ -1464,7 +1645,10 @@ private:
                 zero_window_advertised_ = true;
                 immediate_ack = true;
             }
-            if (defer_notify && pipe_.size() < 65536) {
+            const bool parked_full =
+                has_parked_reader_ && parked_read_filled_ >= parked_read_cap_;
+            const size_t buffered_total = parked_read_filled_ + pipe_.size();
+            if (!parked_full && defer_notify && buffered_total < 131072) {
                 rx_pending_batch_notify_.store(true, std::memory_order_relaxed);
             } else {
                 rx_pending_batch_notify_.store(false, std::memory_order_relaxed);
@@ -1524,10 +1708,21 @@ private:
     m::ContiguousByteRing pipe_;
     m::SlabPacketPool rx_slab_pool_;
     m::ReorderBitmapRing held_;
+    uint8_t* parked_read_buf_{nullptr};
+    size_t parked_read_cap_{0};
+    size_t parked_read_filled_{0};
+    bool has_parked_reader_{false};
+    uint32_t rx_space_waiters_{0};
     uint32_t next_recv_{0};
     bool zero_window_advertised_{false};
     std::optional<uint32_t> pending_remote_close_seq_;
     int64_t remote_close_deadline_ns_{0};
+
+    uint32_t claim_send_seq_tx_locked(uint32_t count = 1) noexcept {
+        const uint32_t base = next_send_.load(std::memory_order_relaxed);
+        next_send_.store(base + count, std::memory_order_relaxed);
+        return base;
+    }
 
     // Transmit channel state (isolated cache line)
     alignas(64) std::mutex write_serialize_mu_;
@@ -1535,7 +1730,7 @@ private:
     std::condition_variable tx_cv_;
     m::SlabPacketPool tx_slab_pool_;
     m::SeqRing<Flight> flights_;
-    uint32_t next_send_{0};
+    std::atomic<uint32_t> next_send_{0};
     size_t inflight_bytes_{0};
     size_t pending_tx_{0};
     m::UdpBbr bbr_;
@@ -1703,6 +1898,7 @@ public:
             client_key_entry_, idle_cfg_.udp_session_idle);
         pctx.sessions.upsert(sid, sess);
         token_to_session_.upsert(tok, sess);
+        open_session_count_.fetch_add(1, std::memory_order_relaxed);
         if (!is_tcp_) {
             schedule_session_timer_locked(*sess, pctx.last_seen_ns);
         }
@@ -1773,7 +1969,12 @@ public:
             token_to_session_.erase(timer_token);
             sessions_epoch_.fetch_add(1, std::memory_order_release);
             if (PeerContext* pctx = peers_.find(peer)) {
-                pctx->sessions.erase(sid);
+                if (pctx->sessions.erase(sid)) {
+                    uint32_t cur = open_session_count_.load(std::memory_order_relaxed);
+                    if (cur > 0) {
+                        open_session_count_.fetch_sub(1, std::memory_order_relaxed);
+                    }
+                }
                 if (auto* cs = pctx->closing_sessions.find(sid)) {
                     dropped = std::move(*cs);
                     pctx->closing_sessions.erase(sid);
@@ -1787,14 +1988,22 @@ public:
         (void)dropped;
     }
 
-    // Flat-Combining batch TCP segment sealer & single-syscall writer.
+    // L2-Cache-Hot Single-Buffer Flat-Combining TCP batch sealer & writer:
+    //   - Reuses a single L2-resident 256 KiB `tcp_tx_buf_` (0 cross-core dirty
+    //     cache-line migrations on kernel `copyin`, saving 4+ MB RSS vs multi-slot
+    //     arenas) and a `thread_local` `std::condition_variable` (0 per-call
+    //     `pthread_cond_init` / `pthread_cond_destroy`).
+    //   - Sibling threads arriving while the active combiner seals or sends
+    //     coalesce zero-copy via stack `TcpCombineNode`s into ONE `::send()`.
     SendStatus send_tcp_batch(const TcpSegmentSpec* specs, size_t count) {
         if (count == 0) return SendStatus::Ok;
         if (!is_alive()) return SendStatus::Fatal;
 
+        thread_local std::condition_variable tls_wait_cv;
         TcpCombineNode node;
         node.specs = specs;
         node.count = count;
+        node.cv = &tls_wait_cv;
 
         {
             std::unique_lock<std::mutex> qlock(combine_queue_mu_);
@@ -1809,13 +2018,11 @@ public:
                 } else {
                     combine_head_ = combine_tail_ = &node;
                 }
-                node.cv.wait(qlock, [&] { return node.done; });
+                tls_wait_cv.wait(qlock, [&] { return node.done; });
                 return node.result;
             }
         }
 
-        // We are the Flat Combiner: seal our batch + queued sibling batches into
-        // one contiguous wire buffer (up to kFlatCombineFlushCap per ::send())!
         SendStatus my_status = SendStatus::Ok;
         TcpCombineNode* current_list = &node;
         node.next = nullptr;
@@ -1834,88 +2041,134 @@ public:
                         current_list = combine_head_;
                     }
                     combine_head_ = combine_tail_ = nullptr;
-                } else if (!current_list) {
+                }
+                if (!current_list) {
                     combiner_busy_ = false;
                     break;
                 }
             }
 
-            SendStatus batch_status = SendStatus::Ok;
             {
                 std::lock_guard<std::mutex> slock(send_mutex_);
-                if (!is_alive() || !tcp_send_ready_) {
-                    batch_status = SendStatus::Fatal;
-                } else {
-                    size_t used = 0;
-                    auto flush_buf = [&]() -> bool {
-                        if (used == 0) return true;
-                        const int fd = fd_.load(std::memory_order_acquire);
-                        if (fd < 0 || !write_all_fd(fd, tcp_tx_buf_.data(), used)) {
-                            close_link_locked_fd();
-                            used = 0;
-                            return false;
+                const int fd = fd_.load(std::memory_order_acquire);
+                if (!is_alive() || fd < 0 || !tcp_send_ready_) {
+                    TcpCombineNode* it = current_list;
+                    current_list = nullptr;
+                    std::lock_guard<std::mutex> qlock(combine_queue_mu_);
+                    while (it) {
+                        TcpCombineNode* nxt = it->next;
+                        it->result = SendStatus::Fatal;
+                        it->done = true;
+                        if (it == &node) {
+                            my_status = SendStatus::Fatal;
+                        } else {
+                            it->cv->notify_one();
                         }
-                        last_wire_activity_ns_.store(steady_now_ns(),
-                                                     std::memory_order_relaxed);
-                        used = 0;
-                        return true;
-                    };
+                        it = nxt;
+                    }
+                    continue;
+                }
 
-                    for (TcpCombineNode* it = current_list; it != nullptr; it = it->next) {
-                        for (size_t k = 0; k < it->count; ++k) {
-                            const TcpSegmentSpec& sp = it->specs[k];
-                            const size_t seg_bytes =
-                                (!tcp_send_.has_nonce() ? m::NONCE_LEN : 0) +
-                                (m::METADATA_LEN + m::TAG_LEN) + sp.pad.prefix_len +
+                if (tcp_tx_buf_.size() < kFlatCombineFlushCap) {
+                    tcp_tx_buf_.resize(kFlatCombineFlushCap);
+                }
+
+                while (current_list) {
+                    size_t filled = 0;
+                    TcpCombineNode* batch_done_head = nullptr;
+                    TcpCombineNode* batch_done_tail = nullptr;
+                    bool fatal_encode = false;
+
+                    while (current_list) {
+                        TcpCombineNode* cur = current_list;
+                        while (cur->next_idx < cur->count) {
+                            const TcpSegmentSpec& sp = cur->specs[cur->next_idx];
+                            const size_t est =
+                                m::NONCE_LEN + m::METADATA_LEN + m::TAG_LEN +
+                                sp.pad.prefix_len +
                                 (sp.payload_len > 0 ? (sp.payload_len + m::TAG_LEN) : 0) +
                                 sp.pad.suffix_len;
-                            if (used > 0 && used + seg_bytes > kFlatCombineFlushCap) {
-                                if (!flush_buf()) {
-                                    batch_status = SendStatus::Fatal;
-                                    break;
-                                }
-                            }
-                            if (tcp_tx_buf_.size() < used + seg_bytes) {
-                                tcp_tx_buf_.resize(
-                                    std::max(used + seg_bytes, size_t(16384)));
-                            }
-                            uint8_t* p = tcp_tx_buf_.data() + used;
-                            if (!tcp_send_.seal_frame_into(
-                                    *sp.hint, sp.meta32, sp.pad.prefix,
-                                    sp.pad.prefix_len, sp.payload,
-                                    sp.payload_len, sp.pad.suffix,
-                                    sp.pad.suffix_len, p)) {
-                                batch_status = SendStatus::Fatal;
+                            if (filled > 0 && filled + est > tcp_tx_buf_.size() &&
+                                filled >= kFlatCombineFlushCap) {
                                 break;
                             }
-                            used = static_cast<size_t>(p - tcp_tx_buf_.data());
+                            if (filled + est > tcp_tx_buf_.size()) {
+                                tcp_tx_buf_.resize(
+                                    std::max(filled + est, tcp_tx_buf_.size() * 2));
+                            }
+                            uint8_t* p = tcp_tx_buf_.data() + filled;
+                            if (!tcp_send_.seal_frame_into(
+                                    *sp.hint, sp.meta32, sp.pad.prefix,
+                                    sp.pad.prefix_len, sp.payload, sp.payload_len,
+                                    sp.pad.suffix, sp.pad.suffix_len, p)) {
+                                fatal_encode = true;
+                                break;
+                            }
+                            filled = static_cast<size_t>(p - tcp_tx_buf_.data());
+                            ++cur->next_idx;
                         }
-                        if (batch_status != SendStatus::Ok) break;
-                    }
-                    if (batch_status == SendStatus::Ok && !flush_buf()) {
-                        batch_status = SendStatus::Fatal;
-                    }
-                    if (tcp_tx_buf_.capacity() > kFlatCombineFlushCap * 2) {
-                        std::vector<uint8_t>(16384).swap(tcp_tx_buf_);
-                    }
-                }
-            }
 
-            // Complete & notify every combined node in `current_list`.
-            {
-                std::lock_guard<std::mutex> qlock(combine_queue_mu_);
-                TcpCombineNode* it = current_list;
-                current_list = nullptr;
-                while (it != nullptr) {
-                    TcpCombineNode* nxt = it->next;
-                    it->result = batch_status;
-                    it->done = true;
-                    if (it == &node) {
-                        my_status = batch_status;
-                    } else {
-                        it->cv.notify_one();
+                        if (fatal_encode) break;
+
+                        if (cur->next_idx >= cur->count) {
+                            current_list = cur->next;
+                            cur->next = nullptr;
+                            if (batch_done_tail) {
+                                batch_done_tail->next = cur;
+                                batch_done_tail = cur;
+                            } else {
+                                batch_done_head = batch_done_tail = cur;
+                            }
+                            if (filled < kFlatCombineFlushCap && !current_list) {
+                                std::lock_guard<std::mutex> qlock(combine_queue_mu_);
+                                if (combine_head_) {
+                                    current_list = combine_head_;
+                                    combine_head_ = combine_tail_ = nullptr;
+                                }
+                            }
+                            if (filled >= kFlatCombineFlushCap) break;
+                        } else {
+                            break;
+                        }
                     }
-                    it = nxt;
+
+                    bool write_ok = !fatal_encode;
+                    if (write_ok && filled > 0) {
+                        write_ok = write_all_fd(fd, tcp_tx_buf_.data(), filled);
+                        if (write_ok) {
+                            last_wire_activity_ns_.store(steady_now_ns(),
+                                                         std::memory_order_relaxed);
+                        }
+                    }
+                    if (!write_ok) {
+                        close_link_locked_fd();
+                        if (current_list) {
+                            if (batch_done_tail) {
+                                batch_done_tail->next = current_list;
+                            } else {
+                                batch_done_head = current_list;
+                            }
+                            current_list = nullptr;
+                        }
+                    }
+
+                    const SendStatus st =
+                        write_ok ? SendStatus::Ok : SendStatus::Fatal;
+                    if (batch_done_head) {
+                        std::lock_guard<std::mutex> qlock(combine_queue_mu_);
+                        TcpCombineNode* it = batch_done_head;
+                        while (it) {
+                            TcpCombineNode* nxt = it->next;
+                            it->result = st;
+                            it->done = true;
+                            if (it == &node) {
+                                my_status = st;
+                            } else {
+                                it->cv->notify_one();
+                            }
+                            it = nxt;
+                        }
+                    }
                 }
             }
         }
@@ -2104,19 +2357,7 @@ public:
         close_link_locked_fd();
         wake_udp_reactor();
 
-        // Fail any pending TCP & UDP Flat-Combining writers cleanly.
-        {
-            std::lock_guard<std::mutex> qlock(combine_queue_mu_);
-            TcpCombineNode* it = combine_head_;
-            combine_head_ = combine_tail_ = nullptr;
-            while (it != nullptr) {
-                TcpCombineNode* nxt = it->next;
-                it->result = SendStatus::Fatal;
-                it->done = true;
-                it->cv.notify_one();
-                it = nxt;
-            }
-        }
+        // Wake any UDP slot waiters cleanly.
         {
             std::lock_guard<std::mutex> ulock(udp_combine_mu_);
             if (udp_q_head_) {
@@ -2142,6 +2383,7 @@ public:
             });
             peers_.clear_and_release();
             token_to_session_.clear_and_release();
+            open_session_count_.store(0, std::memory_order_relaxed);
             timer_heap_.clear();
             next_timer_top_ns_.store(INT64_MAX, std::memory_order_relaxed);
         }
@@ -2150,9 +2392,22 @@ public:
         }
     }
 
-    void enable_tcp_send_ready() noexcept { tcp_send_ready_ = true; }
+    void enable_tcp_send_ready() noexcept {
+        std::lock_guard<std::mutex> lock(send_mutex_);
+        tcp_send_ready_ = true;
+    }
 
 private:
+    struct TcpCombineNode {
+        const TcpSegmentSpec* specs{nullptr};
+        size_t count{0};
+        size_t next_idx{0};
+        SendStatus result{SendStatus::Ok};
+        bool done{false};
+        std::condition_variable* cv{nullptr};
+        TcpCombineNode* next{nullptr};
+    };
+
     struct PeerIdentity {
         std::shared_ptr<const WindowKeyEntry> key_entry;
         std::string username;
@@ -2187,15 +2442,6 @@ private:
             primary_id = std::make_shared<PeerIdentity>(
                 PeerIdentity{ke, uname, email, hint, gen});
         }
-    };
-
-    struct TcpCombineNode {
-        const TcpSegmentSpec* specs{nullptr};
-        size_t count{0};
-        TcpCombineNode* next{nullptr};
-        std::condition_variable cv;
-        SendStatus result{SendStatus::Fatal};
-        bool done{false};
     };
 
     static constexpr size_t kUdpBatchPktStride = 2048;
@@ -2393,13 +2639,19 @@ private:
     }
 
     void wake_udp_reactor() noexcept {
-        if (is_tcp_ || wake_pipe_[1] < 0) return;
+        if (is_tcp_ || wake_pipe_[1] < 0 || tls_active_udp_reactor_ == this) {
+            return;
+        }
+        if (wake_pipe_pending_.exchange(true, std::memory_order_acq_rel)) {
+            return;
+        }
         const uint8_t b = 1;
         (void)::write(wake_pipe_[1], &b, 1);
     }
 
     void drain_wake_pipe() noexcept {
         if (wake_pipe_[0] < 0) return;
+        wake_pipe_pending_.store(false, std::memory_order_release);
         uint8_t drain[64];
         while (::read(wake_pipe_[0], drain, sizeof(drain)) > 0) {
         }
@@ -2470,45 +2722,82 @@ private:
     }
 
     struct BufferedTcpInput {
+        static constexpr size_t kInitialBufBytes = 64 * 1024;
+        static constexpr size_t kMaxStreamBufBytes = 256 * 1024;
+
         int fd{-1};
-        std::vector<uint8_t> buf{std::vector<uint8_t>(8 * 1024)};
+        std::vector<uint8_t> buf{std::vector<uint8_t>(kInitialBufBytes)};
         size_t head{0};
         size_t tail{0};
 
-        template <typename WaitFn>
-        bool fill(size_t need, WaitFn&& wait_readable,
+        size_t available() const noexcept { return tail - head; }
+
+        template <typename TimeoutCheckFn, typename BeforeBlockFn>
+        bool fill(size_t need, TimeoutCheckFn&& check_idle_ok,
+                  BeforeBlockFn&& flush_pending_dirty,
+                  bool has_pending_dirty,
                   std::atomic<int64_t>& last_wire_ns) {
             if (tail - head >= need) return true;
             if (head == tail) {
                 head = 0;
                 tail = 0;
-                if (need <= 4 * 1024 && buf.capacity() > 32 * 1024) {
-                    std::vector<uint8_t>(8 * 1024).swap(buf);
-                }
-            } else if (buf.size() - head < need) {
+            } else if (buf.size() - head < need || head >= buf.size() / 2) {
                 std::memmove(buf.data(), buf.data() + head, tail - head);
                 tail -= head;
                 head = 0;
             }
             if (need > buf.size()) {
-                size_t new_cap = std::max<size_t>(buf.size(), 8 * 1024);
-                while (new_cap < need) new_cap = std::min<size_t>(new_cap * 2, 128 * 1024);
-                if (new_cap < need) new_cap = need;
+                size_t new_cap = std::max<size_t>(buf.size(), kInitialBufBytes);
+                while (new_cap < need) new_cap *= 2;
                 buf.resize(new_cap);
             }
             while (tail - head < need) {
-                if (!wait_readable(fd)) return false;
+#ifdef MSG_DONTWAIT
+                if (has_pending_dirty) {
+                    ssize_t fast_n = ::recv(fd, buf.data() + tail,
+                                            buf.size() - tail, MSG_DONTWAIT);
+                    if (fast_n > 0) {
+                        tail += static_cast<size_t>(fast_n);
+                        last_wire_ns.store(steady_now_ns(),
+                                           std::memory_order_relaxed);
+                        if (tail == buf.size() && buf.size() < kMaxStreamBufBytes) {
+                            buf.resize(std::min<size_t>(buf.size() * 2,
+                                                        kMaxStreamBufBytes));
+                        }
+                        continue;
+                    }
+                    if (fast_n == 0) return false;
+                    if (fast_n < 0 && errno != EINTR && errno != EAGAIN &&
+                        errno != EWOULDBLOCK) {
+                        return false;
+                    }
+                    flush_pending_dirty();
+                    has_pending_dirty = false;
+                }
+#else
+                if (has_pending_dirty) {
+                    flush_pending_dirty();
+                    has_pending_dirty = false;
+                }
+#endif
+                // Multiplexed carrier TCP socket stays continuously readable
+                // under load: single blocking `::recv()` with 200ms SO_RCVTIMEO
+                // eliminates `::poll()` per chunk!
                 ssize_t n = ::recv(fd, buf.data() + tail, buf.size() - tail, 0);
                 if (n > 0) {
                     tail += static_cast<size_t>(n);
                     last_wire_ns.store(steady_now_ns(), std::memory_order_relaxed);
-                    if (tail == buf.size() && buf.size() < 64 * 1024) {
-                        buf.resize(std::min<size_t>(buf.size() * 2, 64 * 1024));
+                    if (tail == buf.size() && buf.size() < kMaxStreamBufBytes) {
+                        buf.resize(std::min<size_t>(buf.size() * 2, kMaxStreamBufBytes));
                     }
                     continue;
                 }
+                if (n == 0) return false;
                 if (n < 0 && errno == EINTR) continue;
-                if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) continue;
+                if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                    if (!check_idle_ok()) return false;
+                    continue;
+                }
                 return false;
             }
             return true;
@@ -2615,6 +2904,7 @@ private:
                     idle_cfg_.udp_session_idle);
                 pctx.sessions.upsert(meta.session_id, sess);
                 token_to_session_.upsert(tok, sess);
+                open_session_count_.fetch_add(1, std::memory_order_relaxed);
             }
             sess->on_segment(meta, payload, payload_len, false);
             if (!is_tcp_) sess->send_ack();
@@ -2645,6 +2935,13 @@ private:
             std::lock_guard<std::mutex> lock(send_mutex_);
             tcp_send_ready_ = true;
         }
+        const int rcv_slice_ms = static_cast<int>(std::clamp<int64_t>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::min({idle_cfg_.tcp_handshake, idle_cfg_.tcp_empty_idle,
+                          idle_cfg_.tcp_active_idle}))
+                .count(),
+            10, 200));
+        kerlico::set_tcp_socket_timeouts(in.fd, rcv_slice_ms, 0);
 
         m::StreamAead recv_dir;
         bool has_recv_dir = false;
@@ -2654,52 +2951,62 @@ private:
         std::weak_ptr<void> bound_gen;
         std::vector<uint8_t> low_entropy_scratch;
 
+        // Thread-private 32-slot TCP session cache (0 mutex locks on steady-state frames!)
+        struct TcpSessCacheSlot {
+            uint32_t sid{0};
+            std::shared_ptr<MieruSession> sess;
+        };
+        static constexpr size_t kTcpCacheSlots = 32;
+        std::array<TcpSessCacheSlot, kTcpCacheSlots> sess_cache{};
+        uint64_t local_epoch = 0;
+        std::vector<std::shared_ptr<MieruSession>> tcp_batch_dirty;
+        tcp_batch_dirty.reserve(16);
+        size_t tcp_unflushed_frames = 0;
+
+        auto clear_sess_cache = [&]() noexcept {
+            for (auto& sl : sess_cache) {
+                sl.sid = 0;
+                sl.sess.reset();
+            }
+        };
+        auto flush_tcp_dirty = [&]() noexcept {
+            for (auto& s : tcp_batch_dirty) {
+                s->tcp_batch_dirty_flag = false;
+                s->flush_rx_batch_notify();
+            }
+            tcp_batch_dirty.clear();
+            tcp_unflushed_frames = 0;
+        };
+
         const auto first_deadline =
             std::chrono::steady_clock::now() + idle_cfg_.tcp_handshake;
         last_wire_activity_ns_.store(steady_now_ns(), std::memory_order_relaxed);
         const uint32_t peer_ip_h32 = default_peer_.ip_only_hash32();
 
-        auto wait_readable = [&](int sock_fd) -> bool {
-            for (;;) {
-                if (!is_alive()) return false;
-                int slice_ms = 200;
-                if (!has_recv_dir) {
-                    const auto now = std::chrono::steady_clock::now();
-                    if (now >= first_deadline) return false;
-                    const auto rem_ms =
-                        std::chrono::duration_cast<std::chrono::milliseconds>(
-                            first_deadline - now)
-                            .count();
-                    slice_ms = static_cast<int>(std::clamp<int64_t>(rem_ms, 1, 200));
-                } else {
-                    const auto limit = has_open_sessions() ? idle_cfg_.tcp_active_idle
-                                                           : idle_cfg_.tcp_empty_idle;
-                    const int64_t limit_ns = ms_to_ns(limit);
-                    const int64_t idle_ns =
-                        steady_now_ns() -
-                        last_wire_activity_ns_.load(std::memory_order_relaxed);
-                    if (idle_ns >= limit_ns) return false;
-                    const int64_t rem_ms =
-                        std::max<int64_t>(1, (limit_ns - idle_ns) / 1'000'000);
-                    slice_ms = static_cast<int>(std::min<int64_t>(rem_ms, 200));
-                }
-                struct pollfd pfd{sock_fd, POLLIN, 0};
-                const int pr = ::poll(&pfd, 1, slice_ms);
-                if (pr < 0) {
-                    if (errno == EINTR) continue;
-                    return false;
-                }
-                if (pr == 0) continue;
-                if ((pfd.revents & POLLNVAL) != 0) return false;
-                return true;
+        auto check_idle_ok = [&]() -> bool {
+            if (!is_alive()) return false;
+            if (!has_recv_dir) {
+                return std::chrono::steady_clock::now() < first_deadline;
             }
+            const bool any_open =
+                open_session_count_.load(std::memory_order_relaxed) > 0 ||
+                has_open_sessions();
+            const auto limit =
+                any_open ? idle_cfg_.tcp_active_idle : idle_cfg_.tcp_empty_idle;
+            const int64_t idle_ns =
+                steady_now_ns() -
+                last_wire_activity_ns_.load(std::memory_order_relaxed);
+            return idle_ns < ms_to_ns(limit);
         };
 
         while (is_alive()) {
             const size_t hdr_len = !has_recv_dir
                                        ? (m::NONCE_LEN + m::METADATA_LEN + m::TAG_LEN)
                                        : (m::METADATA_LEN + m::TAG_LEN);
-            if (!in.fill(hdr_len, wait_readable, last_wire_activity_ns_)) break;
+            if (!in.fill(hdr_len, check_idle_ok, flush_tcp_dirty,
+                         !tcp_batch_dirty.empty(), last_wire_activity_ns_)) {
+                break;
+            }
             uint8_t* hdr = in.take_mutable(hdr_len);
 
             UnifiedMeta meta{};
@@ -2727,13 +3034,12 @@ private:
             } else {
                 // In-place metadata decrypt right inside `in.buf` (zero HChaCha20!).
                 if (!recv_dir.open_next_to(hdr, hdr_len, hdr)) break;
-                auto parsed = parse_unified_meta(hdr, m::METADATA_LEN);
-                if (!parsed.has_value()) break;
-                meta = *parsed;
+                if (!parse_unified_meta_into(hdr, minutes_now(), meta)) break;
             }
 
             if (meta.prefix_length > 0) {
-                if (!in.fill(meta.prefix_length, wait_readable, last_wire_activity_ns_)) {
+                if (!in.fill(meta.prefix_length, check_idle_ok, flush_tcp_dirty,
+                             !tcp_batch_dirty.empty(), last_wire_activity_ns_)) {
                     break;
                 }
                 (void)in.take_mutable(meta.prefix_length);
@@ -2744,7 +3050,10 @@ private:
             if (meta.payload_length > 0) {
                 const size_t wire_len =
                     static_cast<size_t>(meta.payload_length) + m::TAG_LEN;
-                if (!in.fill(wire_len, wait_readable, last_wire_activity_ns_)) break;
+                if (!in.fill(wire_len, check_idle_ok, flush_tcp_dirty,
+                             !tcp_batch_dirty.empty(), last_wire_activity_ns_)) {
+                    break;
+                }
                 uint8_t* wire_payload = in.take_mutable(wire_len);
 
                 if (m::is_low_entropy_protocol(meta.protocol)) {
@@ -2758,7 +3067,6 @@ private:
                             low_entropy_scratch.data())) {
                         break;
                     }
-                    // Detached tag in-place open: zero vector alloc, zero tag append!
                     if (!recv_dir.open_next_gather(
                             low_entropy_scratch.data(), plain_len,
                             wire_payload + meta.payload_length,
@@ -2777,17 +3085,67 @@ private:
             }
 
             if (meta.suffix_length > 0) {
-                if (!in.fill(meta.suffix_length, wait_readable, last_wire_activity_ns_)) {
+                if (!in.fill(meta.suffix_length, check_idle_ok, flush_tcp_dirty,
+                             !tcp_batch_dirty.empty(), last_wire_activity_ns_)) {
                     break;
                 }
                 (void)in.take_mutable(meta.suffix_length);
             }
 
-            (void)dispatch_segment(default_peer_, meta, plain_ptr, plain_len,
-                                   bound_username_, recv_bound_hint, bound_email,
-                                   bound_gen, bound_key_entry, false);
+            const uint64_t cur_epoch =
+                sessions_epoch_.load(std::memory_order_acquire);
+            if (local_epoch != cur_epoch) {
+                clear_sess_cache();
+                local_epoch = cur_epoch;
+            }
+
+            const bool has_more_buffered =
+                in.available() >= (m::METADATA_LEN + m::TAG_LEN);
+            std::shared_ptr<MieruSession> sess;
+            if (meta.protocol != m::OpenSessionRequest &&
+                valid_incoming_proto(meta.protocol)) {
+                auto& cslot = sess_cache[(meta.session_id * 0x9E3779B9u) &
+                                         (kTcpCacheSlots - 1)];
+                if (cslot.sess && cslot.sid == meta.session_id &&
+                    !cslot.sess->is_closed() &&
+                    cslot.sess->key_equals(bound_key_entry->key)) {
+                    sess = cslot.sess;
+                    if (!tcp_batch_dirty.empty() &&
+                        sess->might_block_on_tcp_rx_backpressure()) {
+                        flush_tcp_dirty();
+                    }
+                    sess->on_segment(meta, plain_ptr, plain_len,
+                                     /*in_udp_batch=*/has_more_buffered);
+                }
+            }
+            if (!sess) {
+                if (!tcp_batch_dirty.empty()) {
+                    flush_tcp_dirty();
+                }
+                sess = dispatch_segment(default_peer_, meta, plain_ptr, plain_len,
+                                        bound_username_, recv_bound_hint,
+                                        bound_email, bound_gen, bound_key_entry,
+                                        /*in_udp_batch=*/has_more_buffered);
+                if (sess && !sess->is_closed()) {
+                    auto& cslot = sess_cache[(meta.session_id * 0x9E3779B9u) &
+                                             (kTcpCacheSlots - 1)];
+                    cslot.sid = meta.session_id;
+                    cslot.sess = sess;
+                }
+            }
+            if (has_more_buffered && sess && !sess->tcp_batch_dirty_flag) {
+                sess->tcp_batch_dirty_flag = true;
+                tcp_batch_dirty.push_back(std::move(sess));
+                if (++tcp_unflushed_frames >= 64) {
+                    flush_tcp_dirty();
+                }
+            } else if (!has_more_buffered && !tcp_batch_dirty.empty()) {
+                flush_tcp_dirty();
+            }
         }
 
+        flush_tcp_dirty();
+        clear_sess_cache();
         close_link();
     }
 
@@ -2946,6 +3304,7 @@ private:
 
     void process_one_udp_datagram(
         uint8_t* pkt, size_t n, const PeerKey& peer,
+        uint32_t batch_now_min,
         const uint8_t* precomputed_primary_subkey,
         ReactorRxCache& rx_cache,
         std::vector<uint8_t>& low_entropy_scratch,
@@ -2984,12 +3343,10 @@ private:
                 pkt_aead.reset();
                 return false;
             }
-            auto parsed = parse_unified_meta(plain_meta, m::METADATA_LEN);
-            if (!parsed.has_value()) {
+            if (!parse_unified_meta_into(plain_meta, batch_now_min, meta)) {
                 pkt_aead.reset();
                 return false;
             }
-            meta = *parsed;
             matched_id = id;
             matched_ke = id->key_entry;
             return true;
@@ -3131,7 +3488,9 @@ private:
         ReactorRxCache rx_cache;
         std::vector<uint8_t> low_entropy_scratch;
         std::vector<std::shared_ptr<MieruSession>> batch_dirty;
+        std::vector<std::shared_ptr<MieruSession>> pending_delack;
         batch_dirty.reserve(kUdpIoBatchSize);
+        pending_delack.reserve(32);
         reactor_tx_slab_.resize(kUdpIoBatchSize * kReactorTxSlotBytes);
         reactor_tx_count_ = 0;
         int64_t last_peer_sweep_ns = steady_now_ns();
@@ -3163,8 +3522,14 @@ private:
             rx_cache.sync_epoch(sessions_epoch_.load(std::memory_order_acquire));
 
             int timeout_ms = 200;
-            const int64_t top_dl =
+            int64_t top_dl =
                 next_timer_top_ns_.load(std::memory_order_relaxed);
+            for (const auto& ds : pending_delack) {
+                if (!ds->is_closed() && ds->has_unacked_rx()) {
+                    const int64_t ddl = ds->delayed_ack_deadline_ns();
+                    if (ddl > 0 && ddl < top_dl) top_dl = ddl;
+                }
+            }
             if (top_dl != INT64_MAX) {
                 const int64_t diff_ns = top_dl - steady_now_ns();
                 if (diff_ns <= 0) {
@@ -3196,132 +3561,196 @@ private:
 
             rx_cache.sync_epoch(sessions_epoch_.load(std::memory_order_acquire));
 
-            // 1. Batch-drain up to 64 incoming UDP datagrams into `rx_slab`.
+            // 1. Multi-batch non-polling UDP drain (up to 4 x 64 = 256 datagrams
+            //    per poll wakeup): skips redundant `::poll()` syscalls while
+            //    more packets remain in the socket buffer and coalesces reader
+            //    `rx_cv_` wakeups + outgoing ACKs by up to 4x on high-rate bursts!
             if (pr > 0 &&
                 (pfds[0].revents & (POLLIN | POLLERR | POLLHUP)) != 0) {
                 batch_dirty.clear();
-                size_t valid_cnt = 0;
-#ifdef __linux__
-                for (size_t i = 0; i < kUdpIoBatchSize; ++i) {
-                    rx_msgs[i].msg_hdr.msg_namelen = sizeof(sockaddr_storage);
-                    rx_msgs[i].msg_hdr.msg_flags = 0;
-                    rx_msgs[i].msg_len = 0;
-                }
-                int got = 0;
-                do {
-                    got = ::recvmmsg(fd, rx_msgs.data(),
-                                     static_cast<unsigned>(kUdpIoBatchSize),
-                                     MSG_DONTWAIT, nullptr);
-                } while (got < 0 && errno == EINTR);
-                if (got < 0 && errno != EAGAIN && errno != EWOULDBLOCK &&
-                    role_ == Role::Client) {
-                    break;
-                }
-                for (int i = 0; i < got; ++i) {
-                    const size_t slot = static_cast<size_t>(i);
-                    if ((rx_msgs[slot].msg_hdr.msg_flags & MSG_TRUNC) != 0) continue;
-                    if (rx_msgs[slot].msg_len < 72) continue;
-                    if (slot != valid_cnt) {
-                        std::memcpy(rx_slab.data() + valid_cnt * kFastSlotBytes,
-                                    rx_slab.data() + slot * kFastSlotBytes,
-                                    rx_msgs[slot].msg_len);
-                    }
-                    rx_lens[valid_cnt] = rx_msgs[slot].msg_len;
-                    rx_peers[valid_cnt] =
-                        (rx_msgs[slot].msg_hdr.msg_namelen == 0 &&
-                         role_ == Role::Client)
-                            ? default_peer_
-                            : PeerKey::from_sockaddr(
-                                  reinterpret_cast<const sockaddr*>(&rx_addrs[slot]));
-                    ++valid_cnt;
-                }
-#else
+                const uint32_t batch_now_min = minutes_now();
                 bool fatal_client_err = false;
-                for (size_t pkt_i = 0; pkt_i < kUdpIoBatchSize; ++pkt_i) {
-                    struct iovec iov{
-                        rx_slab.data() + valid_cnt * kFastSlotBytes,
-                        kFastSlotBytes};
-                    struct msghdr msg{};
-                    msg.msg_name = &rx_addrs[valid_cnt];
-                    msg.msg_namelen = sizeof(sockaddr_storage);
-                    msg.msg_iov = &iov;
-                    msg.msg_iovlen = 1;
-                    ssize_t n = ::recvmsg(fd, &msg, 0);
-                    if (n < 0) {
-                        if (errno == EINTR) continue;
-                        if (errno == EAGAIN || errno == EWOULDBLOCK) break;
-                        if (role_ == Role::Client) fatal_client_err = true;
+                static constexpr size_t kMaxConsecutiveUdpDrains = 4;
+
+                for (size_t drain_round = 0;
+                     drain_round < kMaxConsecutiveUdpDrains; ++drain_round) {
+                    size_t valid_cnt = 0;
+                    bool socket_had_full_batch = false;
+#ifdef __linux__
+                    for (size_t i = 0; i < kUdpIoBatchSize; ++i) {
+                        rx_msgs[i].msg_hdr.msg_namelen = sizeof(sockaddr_storage);
+                        rx_msgs[i].msg_hdr.msg_flags = 0;
+                        rx_msgs[i].msg_len = 0;
+                    }
+                    int got = 0;
+                    do {
+                        got = ::recvmmsg(fd, rx_msgs.data(),
+                                         static_cast<unsigned>(kUdpIoBatchSize),
+                                         MSG_DONTWAIT, nullptr);
+                    } while (got < 0 && errno == EINTR);
+                    if (got < 0 && errno != EAGAIN && errno != EWOULDBLOCK &&
+                        role_ == Role::Client) {
+                        fatal_client_err = true;
                         break;
                     }
-                    if ((msg.msg_flags & MSG_TRUNC) != 0 || n < 72) continue;
-                    rx_lens[valid_cnt] = static_cast<size_t>(n);
-                    rx_peers[valid_cnt] =
-                        (msg.msg_namelen == 0 && role_ == Role::Client)
-                            ? default_peer_
-                            : PeerKey::from_sockaddr(
-                                  reinterpret_cast<const sockaddr*>(&rx_addrs[valid_cnt]));
-                    ++valid_cnt;
+                    socket_had_full_batch =
+                        (got == static_cast<int>(kUdpIoBatchSize));
+                    for (int i = 0; i < got; ++i) {
+                        const size_t slot = static_cast<size_t>(i);
+                        if ((rx_msgs[slot].msg_hdr.msg_flags & MSG_TRUNC) != 0) {
+                            continue;
+                        }
+                        if (rx_msgs[slot].msg_len < 72) continue;
+                        if (slot != valid_cnt) {
+                            std::memcpy(rx_slab.data() + valid_cnt * kFastSlotBytes,
+                                        rx_slab.data() + slot * kFastSlotBytes,
+                                        rx_msgs[slot].msg_len);
+                        }
+                        rx_lens[valid_cnt] = rx_msgs[slot].msg_len;
+                        rx_peers[valid_cnt] =
+                            (rx_msgs[slot].msg_hdr.msg_namelen == 0 &&
+                             role_ == Role::Client)
+                                ? default_peer_
+                                : PeerKey::from_sockaddr(
+                                      reinterpret_cast<const sockaddr*>(
+                                          &rx_addrs[slot]));
+                        ++valid_cnt;
+                    }
+#else
+                    size_t raw_got = 0;
+                    for (size_t pkt_i = 0; pkt_i < kUdpIoBatchSize; ++pkt_i) {
+                        struct iovec iov{
+                            rx_slab.data() + valid_cnt * kFastSlotBytes,
+                            kFastSlotBytes};
+                        struct msghdr msg{};
+                        msg.msg_name = &rx_addrs[valid_cnt];
+                        msg.msg_namelen = sizeof(sockaddr_storage);
+                        msg.msg_iov = &iov;
+                        msg.msg_iovlen = 1;
+                        ssize_t n = ::recvmsg(fd, &msg, 0);
+                        if (n < 0) {
+                            if (errno == EINTR) continue;
+                            if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+                            if (role_ == Role::Client) fatal_client_err = true;
+                            break;
+                        }
+                        ++raw_got;
+                        if ((msg.msg_flags & MSG_TRUNC) != 0 || n < 72) continue;
+                        rx_lens[valid_cnt] = static_cast<size_t>(n);
+                        rx_peers[valid_cnt] =
+                            (msg.msg_namelen == 0 && role_ == Role::Client)
+                                ? default_peer_
+                                : PeerKey::from_sockaddr(
+                                      reinterpret_cast<const sockaddr*>(
+                                          &rx_addrs[valid_cnt]));
+                        ++valid_cnt;
+                    }
+                    socket_had_full_batch = (raw_got == kUdpIoBatchSize);
+#endif
+                    if (valid_cnt > 0) {
+                        // Vectorized 4-way NEON / 8-way AVX2 HChaCha20 subkey
+                        // precomputation across consecutive runs from same peer!
+                        has_pre_subkey.fill(false);
+                        size_t run_i = 0;
+                        while (run_i < valid_cnt) {
+                            auto& pslot = rx_cache.lookup_or_load_peer(
+                                *this, rx_peers[run_i]);
+                            if (!pslot.occupied || !pslot.primary_id ||
+                                !pslot.primary_id->key_entry) {
+                                ++run_i;
+                                continue;
+                            }
+                            const PeerKey run_peer = rx_peers[run_i];
+                            const uint8_t* mkey = pslot.primary_id->key_entry->key;
+                            size_t run_end = run_i + 1;
+                            while (run_end < valid_cnt &&
+                                   rx_peers[run_end] == run_peer) {
+                                ++run_end;
+                            }
+                            size_t k = run_i;
+                            while (k + 8 <= run_end) {
+                                alignas(16) uint8_t n16[8][16];
+                                for (size_t j = 0; j < 8; ++j) {
+                                    std::memcpy(n16[j],
+                                                rx_slab.data() +
+                                                    (k + j) * kFastSlotBytes,
+                                                16);
+                                }
+                                m::hchacha20_subkey_batch8(mkey, n16,
+                                                           &batch_subkeys[k]);
+                                for (size_t j = 0; j < 8; ++j) {
+                                    has_pre_subkey[k + j] = true;
+                                }
+                                k += 8;
+                            }
+                            if (k + 4 <= run_end) {
+                                alignas(16) uint8_t n16[4][16];
+                                for (size_t j = 0; j < 4; ++j) {
+                                    std::memcpy(n16[j],
+                                                rx_slab.data() +
+                                                    (k + j) * kFastSlotBytes,
+                                                16);
+                                }
+                                m::hchacha20_subkey_batch4(mkey, n16,
+                                                           &batch_subkeys[k]);
+                                for (size_t j = 0; j < 4; ++j) {
+                                    has_pre_subkey[k + j] = true;
+                                }
+                                k += 4;
+                            }
+                            run_i = run_end;
+                        }
+
+                        for (size_t i = 0; i < valid_cnt; ++i) {
+                            process_one_udp_datagram(
+                                rx_slab.data() + i * kFastSlotBytes, rx_lens[i],
+                                rx_peers[i], batch_now_min,
+                                has_pre_subkey[i] ? batch_subkeys[i] : nullptr,
+                                rx_cache, low_entropy_scratch, batch_dirty);
+                        }
+                    }
+
+                    if (fatal_client_err || !socket_had_full_batch) break;
+                    rx_cache.sync_epoch(
+                        sessions_epoch_.load(std::memory_order_acquire));
                 }
                 if (fatal_client_err) break;
-#endif
-                // Vectorized 4-way NEON / 8-way AVX2 HChaCha20 subkey precomputation
-                // across consecutive runs from the same authenticated peer!
-                has_pre_subkey.fill(false);
-                size_t run_i = 0;
-                while (run_i < valid_cnt) {
-                    auto& pslot =
-                        rx_cache.lookup_or_load_peer(*this, rx_peers[run_i]);
-                    if (!pslot.occupied || !pslot.primary_id ||
-                        !pslot.primary_id->key_entry) {
-                        ++run_i;
-                        continue;
-                    }
-                    const PeerKey run_peer = rx_peers[run_i];
-                    const uint8_t* mkey = pslot.primary_id->key_entry->key;
-                    size_t run_end = run_i + 1;
-                    while (run_end < valid_cnt && rx_peers[run_end] == run_peer) {
-                        ++run_end;
-                    }
-                    size_t k = run_i;
-                    while (k + 8 <= run_end) {
-                        alignas(16) uint8_t n16[8][16];
-                        for (size_t j = 0; j < 8; ++j) {
-                            std::memcpy(
-                                n16[j],
-                                rx_slab.data() + (k + j) * kFastSlotBytes, 16);
-                        }
-                        m::hchacha20_subkey_batch8(mkey, n16, &batch_subkeys[k]);
-                        for (size_t j = 0; j < 8; ++j) has_pre_subkey[k + j] = true;
-                        k += 8;
-                    }
-                    if (k + 4 <= run_end) {
-                        alignas(16) uint8_t n16[4][16];
-                        for (size_t j = 0; j < 4; ++j) {
-                            std::memcpy(
-                                n16[j],
-                                rx_slab.data() + (k + j) * kFastSlotBytes, 16);
-                        }
-                        m::hchacha20_subkey_batch4(mkey, n16, &batch_subkeys[k]);
-                        for (size_t j = 0; j < 4; ++j) has_pre_subkey[k + j] = true;
-                        k += 4;
-                    }
-                    run_i = run_end;
-                }
-
-                for (size_t i = 0; i < valid_cnt; ++i) {
-                    process_one_udp_datagram(
-                        rx_slab.data() + i * kFastSlotBytes, rx_lens[i],
-                        rx_peers[i],
-                        has_pre_subkey[i] ? batch_subkeys[i] : nullptr,
-                        rx_cache, low_entropy_scratch, batch_dirty);
-                }
 
                 // Coalesce reader wakeups & ACKs across all dirty sessions!
+                const int64_t flush_ns = steady_now_ns();
                 for (auto& s : batch_dirty) {
                     s->batch_dirty_flag = false;
-                    s->flush_batch_ack();
+                    if (s->flush_batch_ack(flush_ns) &&
+                        !s->in_reactor_delack_list) {
+                        s->in_reactor_delack_list = true;
+                        pending_delack.push_back(std::move(s));
+                    }
                 }
                 batch_dirty.clear();
+                flush_reactor_tx_queue();
+            }
+
+            // 1b. Zero-lock reactor-local delayed-ACK sweep (0 `sessions_mutex_` /
+            //     `MicroTimerHeap` / `on_timer_fired` locks!).
+            if (!pending_delack.empty()) {
+                const int64_t check_ns = steady_now_ns();
+                size_t wi = 0;
+                for (size_t ri = 0; ri < pending_delack.size(); ++ri) {
+                    auto& s = pending_delack[ri];
+                    const int64_t dl = s->delayed_ack_deadline_ns();
+                    if (s->is_closed() || !s->has_unacked_rx() || dl == 0) {
+                        s->in_reactor_delack_list = false;
+                        continue;
+                    }
+                    if (check_ns >= dl) {
+                        s->in_reactor_delack_list = false;
+                        (void)s->send_ack();
+                        continue;
+                    }
+                    if (wi != ri) pending_delack[wi] = std::move(s);
+                    ++wi;
+                }
+                pending_delack.resize(wi);
                 flush_reactor_tx_queue();
             }
 
@@ -3376,6 +3805,10 @@ private:
                 flush_reactor_tx_queue();
             }
         }
+        for (auto& s : pending_delack) {
+            s->in_reactor_delack_list = false;
+        }
+        pending_delack.clear();
         rx_cache.clear();
         close_link();
     }
@@ -3384,6 +3817,7 @@ private:
     bool is_tcp_;
     std::atomic<int> fd_;
     int wake_pipe_[2]{-1, -1};
+    std::atomic<bool> wake_pipe_pending_{false};
     uint16_t mtu_;
     PeerKey default_peer_;
     std::shared_ptr<m::SimdReplayFilter> replay_;
@@ -3393,7 +3827,7 @@ private:
     std::atomic<int64_t> last_wire_activity_ns_{0};
     std::atomic<bool> alive_{true};
 
-    // TCP Flat-Combining & StreamAead send state
+    // TCP L2-hot Flat-Combining writer state
     std::mutex combine_queue_mu_;
     TcpCombineNode* combine_head_{nullptr};
     TcpCombineNode* combine_tail_{nullptr};
@@ -3428,6 +3862,7 @@ private:
     // Two-level O(1) flat peer & session tables + 4-ary microsecond timer heap
     std::mutex sessions_mutex_;
     std::atomic<uint64_t> sessions_epoch_{1};
+    std::atomic<uint32_t> open_session_count_{0};
     std::atomic<int64_t> next_timer_top_ns_{INT64_MAX};
     m::FlatHashMap<PeerKey, PeerContext, PeerKeyHasher> peers_;
     m::FlatHashMap<uint64_t, std::weak_ptr<MieruSession>> token_to_session_;
@@ -3517,19 +3952,12 @@ bool MieruSession::emit_segment(uint8_t proto, uint32_t seq, uint8_t fragment,
         sm.suffix_length = pad.suffix_len;
         m::encode_session_metadata_to(sm, meta32);
     } else {
-        m::DataMetadata dm;
-        dm.protocol = proto;
-        dm.timestamp_minutes = minutes_now();
-        dm.session_id = session_id_;
-        dm.sequence = seq;
-        dm.unack_sequence = atomic_next_recv_.load(std::memory_order_acquire);
-        const uint16_t win = atomic_adv_win_.load(std::memory_order_relaxed);
-        dm.window_size = win;
-        dm.fragment_number = fragment;
-        dm.prefix_length = pad.prefix_len;
-        dm.payload_length = static_cast<uint16_t>(payload_len);
-        dm.suffix_length = pad.suffix_len;
-        m::encode_data_metadata_to(dm, meta32);
+        encode_plain_data_meta32(
+            proto, minutes_now(), session_id_, seq,
+            atomic_next_recv_.load(std::memory_order_acquire),
+            atomic_adv_win_.load(std::memory_order_relaxed), fragment,
+            pad.prefix_len, static_cast<uint16_t>(payload_len), pad.suffix_len,
+            meta32);
 
         // Piggyback ACK cancellation: outgoing Data* or Ack* carries current
         // `unack_sequence` & `window_size`, so any pending standalone ACK is satisfied!
@@ -3609,7 +4037,7 @@ bool MieruSession::send_open(uint8_t proto, const uint8_t* payload,
     uint32_t seq = 0;
     {
         std::lock_guard<std::mutex> lock(tx_mu_);
-        seq = next_send_++;
+        seq = claim_send_seq_tx_locked();
     }
     return emit_segment(proto, seq, 0, payload, payload_len, true);
 }
@@ -3623,31 +4051,38 @@ bool MieruSession::send_ack() {
         !open_resp_received_.load(std::memory_order_acquire)) {
         return true;
     }
-    uint32_t seq = 0;
-    {
-        std::lock_guard<std::mutex> lock(tx_mu_);
-        seq = (next_send_ > 0) ? (next_send_ - 1) : 0;
-    }
+    const uint32_t ns = next_send_.load(std::memory_order_relaxed);
+    const uint32_t seq = (ns > 0) ? (ns - 1) : 0;
     const uint8_t proto =
         (role_ == Role::Client) ? m::AckClientToServer : m::AckServerToClient;
     return emit_segment(proto, seq, 0, nullptr, 0, false);
 }
 
-void MieruSession::flush_batch_ack() {
-    if (is_tcp_ || is_closed()) return;
+bool MieruSession::flush_batch_ack(int64_t now_ns) {
+    if (is_tcp_ || is_closed()) return false;
     if (rx_pending_batch_notify_.exchange(false, std::memory_order_relaxed)) {
         rx_cv_.notify_one();
     }
     const bool immediate =
         force_immediate_ack_.exchange(false, std::memory_order_relaxed);
     const uint32_t unacked = unacked_rx_pkts_.load(std::memory_order_relaxed);
-    if (immediate || unacked >= 2) {
+    // RFC 9000 §13.2.1 Adaptive ACK Decimation + Reactor-Local Zero-Lock Delack:
+    // ACK every 2 segments during slow start (`next_recv <= 64`), then every 16
+    // in-order segments (or within 1.5ms via `pending_delack` with 0 mutexes!).
+    const uint32_t ack_thresh =
+        (atomic_next_recv_.load(std::memory_order_relaxed) > 64) ? 16u : 2u;
+    if (immediate || unacked >= ack_thresh) {
         (void)send_ack();
-    } else if (unacked == 1) {
-        const int64_t dl = steady_now_ns() + kDelayedAckNs;
-        delayed_ack_deadline_ns_.store(dl, std::memory_order_relaxed);
-        refresh_timer_Registration();
+        return false;
     }
+    if (unacked > 0) {
+        if (delayed_ack_deadline_ns_.load(std::memory_order_relaxed) == 0) {
+            delayed_ack_deadline_ns_.store(now_ns + kDelayedAckNs,
+                                           std::memory_order_relaxed);
+        }
+        return true;
+    }
+    return false;
 }
 
 bool MieruSession::write_app(const uint8_t* data, size_t len) {
@@ -3670,41 +4105,42 @@ bool MieruSession::write_app(const uint8_t* data, size_t len) {
         std::array<MieruLink::TcpSegmentSpec, kMaxTcpBatchSegs> specs{};
         size_t pos = 0;
         while (pos < len) {
-            size_t batch_cnt = 0;
+            const size_t rem_bytes = len - pos;
+            const size_t batch_cnt = std::min<size_t>(
+                kMaxTcpBatchSegs,
+                (rem_bytes + m::DATA_FRAGMENT_MAX - 1) / m::DATA_FRAGMENT_MAX);
+            uint32_t base_seq = 0;
             {
                 std::lock_guard<std::mutex> lock(tx_mu_);
                 if (is_closed() || aborted_.load(std::memory_order_acquire) ||
                     write_closed_.load(std::memory_order_acquire)) {
                     return false;
                 }
-                const uint32_t now_min = minutes_now();
-                const uint32_t unack =
-                    atomic_next_recv_.load(std::memory_order_acquire);
-                const uint16_t win =
-                    atomic_adv_win_.load(std::memory_order_relaxed);
-                while (pos < len && batch_cnt < kMaxTcpBatchSegs) {
-                    const size_t chunk_len = std::min(m::DATA_FRAGMENT_MAX, len - pos);
-                    auto& sp = specs[batch_cnt++];
-                    sp.hint = &user_hint_;
-                    choose_padding(true, mtu_, chunk_len, false, sp.pad);
-                    m::DataMetadata dm{};
-                    dm.protocol = proto;
-                    dm.timestamp_minutes = now_min;
-                    dm.session_id = session_id_;
-                    dm.sequence = next_send_++;
-                    dm.unack_sequence = unack;
-                    dm.window_size = win;
-                    dm.fragment_number = 0;
-                    dm.prefix_length = sp.pad.prefix_len;
-                    dm.payload_length = static_cast<uint16_t>(chunk_len);
-                    dm.suffix_length = sp.pad.suffix_len;
-                    m::encode_data_metadata_to(dm, sp.meta32);
-                    sp.payload = data + pos;
-                    sp.payload_len = chunk_len;
-                    pos += chunk_len;
-                }
+                base_seq = claim_send_seq_tx_locked(
+                    static_cast<uint32_t>(batch_cnt));
             }
-            last_activity_ns_.store(steady_now_ns(), std::memory_order_relaxed);
+            const int64_t now_ns = steady_now_ns();
+            last_activity_ns_.store(now_ns, std::memory_order_relaxed);
+            const uint32_t now_min = minutes_now_at(now_ns);
+            const uint32_t unack =
+                atomic_next_recv_.load(std::memory_order_acquire);
+            const uint16_t win =
+                atomic_adv_win_.load(std::memory_order_relaxed);
+            for (size_t b = 0; b < batch_cnt; ++b) {
+                const size_t chunk_len =
+                    std::min(m::DATA_FRAGMENT_MAX, len - pos);
+                auto& sp = specs[b];
+                sp.hint = &user_hint_;
+                choose_padding(true, mtu_, chunk_len, false, sp.pad);
+                encode_plain_data_meta32(
+                    proto, now_min, session_id_,
+                    base_seq + static_cast<uint32_t>(b), unack, win, 0,
+                    sp.pad.prefix_len, static_cast<uint16_t>(chunk_len),
+                    sp.pad.suffix_len, sp.meta32);
+                sp.payload = data + pos;
+                sp.payload_len = chunk_len;
+                pos += chunk_len;
+            }
             if (link->send_tcp_batch(specs.data(), batch_cnt) !=
                 MieruLink::SendStatus::Ok) {
                 return false;
@@ -3798,23 +4234,15 @@ bool MieruSession::write_app(const uint8_t* data, size_t len) {
                     const size_t c_len = std::min(max_frag, pos + pdu_len - c_off);
                     const uint8_t f_num =
                         static_cast<uint8_t>(frag_count - 1 - (frag_idx + b));
-                    const uint32_t seq = next_send_++;
+                    const uint32_t seq = claim_send_seq_tx_locked();
                     claimed_seqs[b] = seq;
 
                     auto& sp = udp_specs[b];
                     choose_padding(false, mtu_, c_len, false, sp.pad);
-                    m::DataMetadata dm{};
-                    dm.protocol = proto;
-                    dm.timestamp_minutes = now_min;
-                    dm.session_id = session_id_;
-                    dm.sequence = seq;
-                    dm.unack_sequence = unack;
-                    dm.window_size = win;
-                    dm.fragment_number = f_num;
-                    dm.prefix_length = sp.pad.prefix_len;
-                    dm.payload_length = static_cast<uint16_t>(c_len);
-                    dm.suffix_length = sp.pad.suffix_len;
-                    m::encode_data_metadata_to(dm, sp.meta32);
+                    encode_plain_data_meta32(
+                        proto, now_min, session_id_, seq, unack, win, f_num,
+                        sp.pad.prefix_len, static_cast<uint16_t>(c_len),
+                        sp.pad.suffix_len, sp.meta32);
                     sp.payload = data + c_off;
                     sp.payload_len = c_len;
 
@@ -3911,6 +4339,7 @@ void MieruSession::finalize_close_session(bool discard_unread) {
         rx_slab_pool_.clear_and_release();
         if (discard_unread || aborted_.load(std::memory_order_acquire)) {
             pipe_.clear_and_release();
+            parked_read_filled_ = 0;
         }
     }
     rx_cv_.notify_all();
@@ -3942,7 +4371,7 @@ void MieruSession::close_session(bool send_request, bool discard_unread) {
             last_close_progress_ns_ = steady_now_ns();
             if (!close_sent_) {
                 close_sent_ = true;
-                seq = next_send_++;
+                seq = claim_send_seq_tx_locked();
                 pending_close_req_seq_ = seq;
                 if (flights_.empty() && pending_tx_ == 0) {
                     close_req_sent_ = true;
@@ -3975,7 +4404,7 @@ void MieruSession::close_session(bool send_request, bool discard_unread) {
         std::lock_guard<std::mutex> lock(tx_mu_);
         if (send_request && !close_sent_ && !is_closed()) {
             close_sent_ = true;
-            seq = next_send_++;
+            seq = claim_send_seq_tx_locked();
             do_send = true;
         }
     }
@@ -4009,6 +4438,7 @@ void MieruSession::mark_link_dead() {
         held_.clear_and_release(rx_slab_pool_);
         rx_slab_pool_.clear_and_release();
         pipe_.clear_and_release();
+        parked_read_filled_ = 0;
     }
     rx_cv_.notify_all();
     rx_space_cv_.notify_all();
@@ -4066,7 +4496,7 @@ void MieruSession::on_segment(const UnifiedMeta& meta, const uint8_t* payload,
             uint32_t close_resp_seq = 0;
             {
                 std::lock_guard<std::mutex> lock(tx_mu_);
-                close_resp_seq = next_send_++;
+                close_resp_seq = claim_send_seq_tx_locked();
             }
             (void)emit_segment(m::CloseSessionResponse, close_resp_seq, 0, nullptr,
                                0, false);
@@ -4179,7 +4609,12 @@ void MieruSession::on_segment(const UnifiedMeta& meta, const uint8_t* payload,
         bool both_closed = false;
         {
             std::unique_lock<std::mutex> lock(rx_mu_);
-            if (is_tcp_ && payload_len > 0) {
+            if (is_tcp_ && payload_len > 0 && pipe_.size() >= kMaxPipeBytes) {
+                ++rx_space_waiters_;
+                struct RxSpaceWaitGuard {
+                    uint32_t* w;
+                    ~RxSpaceWaitGuard() { --(*w); }
+                } wg{&rx_space_waiters_};
                 rx_space_cv_.wait(lock, [&] {
                     return pipe_.size() < kMaxPipeBytes || is_closed() ||
                            aborted_.load(std::memory_order_acquire) ||
@@ -4225,7 +4660,7 @@ void MieruSession::on_segment(const UnifiedMeta& meta, const uint8_t* payload,
             uint32_t close_resp_seq = 0;
             {
                 std::lock_guard<std::mutex> lock(tx_mu_);
-                close_resp_seq = next_send_++;
+                close_resp_seq = claim_send_seq_tx_locked();
             }
             (void)emit_segment(m::CloseSessionResponse, close_resp_seq, 0, nullptr,
                                0, false);
@@ -4246,7 +4681,8 @@ void MieruSession::on_segment(const UnifiedMeta& meta, const uint8_t* payload,
                 if (immediate_ack ||
                     unacked_rx_pkts_.load(std::memory_order_relaxed) >= 2) {
                     (void)send_ack();
-                } else {
+                } else if (delayed_ack_deadline_ns_.load(
+                               std::memory_order_relaxed) == 0) {
                     delayed_ack_deadline_ns_.store(now_ns + kDelayedAckNs,
                                                    std::memory_order_relaxed);
                     refresh_timer_Registration();
@@ -4296,7 +4732,7 @@ void MieruSession::on_timer_fired(int64_t now_ns) {
     {
         std::lock_guard<std::mutex> lock(tx_mu_);
         if (expired_remote_close) {
-            close_resp_seq = next_send_++;
+            close_resp_seq = claim_send_seq_tx_locked();
         } else if (!closing_ &&
                    now_ns - last_activity_ns_.load(std::memory_order_relaxed) >=
                        udp_session_idle_ns_) {

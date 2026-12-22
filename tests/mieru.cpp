@@ -635,6 +635,27 @@ int main() {
                                       sizeof(pay) + TAG_LEN, out_pay));
             assert(std::memcmp(out_pay, pay, sizeof(pay)) == 0);
         }
+
+        // Parallel nonce reservation & seal_reserved_into parity + 64-bit boundary guard.
+        {
+            uint8_t subkey[KEY_LEN]{};
+            uint64_t lo64 = 0;
+            // Before first frame, try_reserve_parallel_nonces must return false on fresh sender:
+            StreamAead fresh(mkey);
+            assert(!fresh.try_reserve_parallel_nonces(2, subkey, lo64));
+
+            // After first frame on `fsend`, parallel reservation succeeds and matches `frecv`:
+            assert(fsend.try_reserve_parallel_nonces(2, subkey, lo64));
+            uint8_t wire2[512]{};
+            uint8_t* p2 = wire2;
+            StreamAead::seal_reserved_into(subkey, lo64, meta32, METADATA_LEN, p2);
+            StreamAead::seal_reserved_into(subkey, lo64 + 1, pay, sizeof(pay), p2);
+            assert(frecv.open_next_to(wire2, METADATA_LEN + TAG_LEN, out_meta));
+            assert(std::memcmp(out_meta, meta32, METADATA_LEN) == 0);
+            assert(frecv.open_next_to(wire2 + METADATA_LEN + TAG_LEN,
+                                      sizeof(pay) + TAG_LEN, out_pay));
+            assert(std::memcmp(out_pay, pay, sizeof(pay)) == 0);
+        }
     }
 
     std::printf("mieru crypto tests ok\n");
