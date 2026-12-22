@@ -48,7 +48,7 @@ constexpr auto kUdpSessionIdleTimeout = std::chrono::seconds(300);
 constexpr size_t kMaxRetiredPerPeer = 1024;
 constexpr size_t kMaxPeersIdleTracked = 4096;
 constexpr int64_t kDelayedAckNs = 1'500'000;      // 1.5ms max delayed ACK
-constexpr int64_t kPacingBurstQuantumUs = 250;    // 250us burst quantum avoids micro-futex churn
+constexpr int64_t kPacingBurstQuantumUs = 250;    // 250us burst quantum avoids micro-futex churn & UDP socket burst loss
 constexpr size_t kFlatCombineFlushCap = 131072;   // 128 KiB coalesced TCP write batch cap
 constexpr size_t kUdpIoBatchSize = 64;            // 64 datagrams per reactor wakeup / recvmmsg
 
@@ -881,6 +881,12 @@ public:
 
     uint32_t id() const noexcept { return session_id_; }
     uint64_t timer_token() const noexcept { return timer_token_; }
+    int64_t scheduled_deadline_ns() const noexcept {
+        return scheduled_deadline_ns_.load(std::memory_order_relaxed);
+    }
+    void set_scheduled_deadline_ns(int64_t dl) noexcept {
+        scheduled_deadline_ns_.store(dl, std::memory_order_relaxed);
+    }
     const PeerKey& peer() const noexcept { return peer_; }
     const std::string& username() const noexcept { return username_; }
     const m::UserHintHasher& user_hint() const noexcept { return user_hint_; }
@@ -1371,7 +1377,9 @@ private:
             }
             last_close_progress_ns_ = now_ns;
             rearm_tlp_tx_locked(now_ns);
-            tx_cv_.notify_all();
+            if (tx_waiters_ > 0) {
+                tx_cv_.notify_all();
+            }
         } else if (peer_win > 0 && tx_waiters_ > 0) {
             tx_cv_.notify_all();
         }
@@ -1463,6 +1471,7 @@ private:
     std::atomic<int64_t> last_activity_ns_{0};
     std::atomic<uint32_t> unacked_rx_pkts_{0};
     std::atomic<int64_t> delayed_ack_deadline_ns_{0};
+    std::atomic<int64_t> scheduled_deadline_ns_{INT64_MAX};
     std::atomic<bool> force_immediate_ack_{false};
     std::atomic<bool> open_resp_received_{false};
     std::atomic<uint8_t> open_status_{0};
@@ -1670,12 +1679,35 @@ public:
 
     void update_session_timer(MieruSession& sess) noexcept {
         if (is_tcp_ || !is_alive()) return;
+        if (sess.is_closed()) {
+            std::lock_guard<std::mutex> lock(sessions_mutex_);
+            timer_heap_.cancel(sess.timer_token());
+            sess.set_scheduled_deadline_ns(INT64_MAX);
+            return;
+        }
+        const int64_t now_ns = steady_now_ns();
+        const auto next_dl = sess.compute_next_deadline_ns(now_ns);
+        if (next_dl.has_value()) {
+            const int64_t cur_sched = sess.scheduled_deadline_ns();
+            // Lazy timer deferral: if an active timer is already scheduled at or
+            // earlier than `next_dl` (within 0.5ms), the reactor will naturally
+            // wake by then and reschedule to any newer deadline if still pending.
+            if (cur_sched != INT64_MAX && *next_dl + 500'000 >= cur_sched) {
+                return;
+            }
+        }
         bool need_wake = false;
         {
             std::lock_guard<std::mutex> lock(sessions_mutex_);
             if (!is_alive()) return;
             const int64_t prev_top = timer_heap_.next_deadline_ns().value_or(INT64_MAX);
-            schedule_session_timer_locked(sess, steady_now_ns());
+            if (next_dl.has_value() && !sess.is_closed()) {
+                timer_heap_.schedule(sess.timer_token(), *next_dl);
+                sess.set_scheduled_deadline_ns(*next_dl);
+            } else {
+                timer_heap_.cancel(sess.timer_token());
+                sess.set_scheduled_deadline_ns(INT64_MAX);
+            }
             const int64_t new_top = timer_heap_.next_deadline_ns().value_or(INT64_MAX);
             if (new_top + 500'000 < prev_top) {
                 need_wake = true;
@@ -2086,13 +2118,16 @@ private:
     void schedule_session_timer_locked(MieruSession& sess, int64_t now_ns) {
         if (sess.is_closed()) {
             timer_heap_.cancel(sess.timer_token());
+            sess.set_scheduled_deadline_ns(INT64_MAX);
             return;
         }
         auto next_dl = sess.compute_next_deadline_ns(now_ns);
         if (next_dl.has_value()) {
             timer_heap_.schedule(sess.timer_token(), *next_dl);
+            sess.set_scheduled_deadline_ns(*next_dl);
         } else {
             timer_heap_.cancel(sess.timer_token());
+            sess.set_scheduled_deadline_ns(INT64_MAX);
         }
     }
 
@@ -2824,6 +2859,7 @@ private:
                 while (auto due_tok = timer_heap_.pop_due(now_ns)) {
                     if (auto* w = token_to_session_.find(*due_tok)) {
                         if (auto s = w->lock()) {
+                            s->set_scheduled_deadline_ns(INT64_MAX);
                             due_sessions.push_back(std::move(s));
                         } else {
                             token_to_session_.erase(*due_tok);
@@ -2844,16 +2880,19 @@ private:
                 for (auto& s : due_sessions) {
                     if (s->is_closed()) {
                         timer_heap_.cancel(s->timer_token());
+                        s->set_scheduled_deadline_ns(INT64_MAX);
                         continue;
                     }
                     if (auto next_dl = s->compute_next_deadline_ns(post_ns)) {
                         // Enforce >= 1ms monotonic timer progress after firing so
                         // `poll()` can never enter a 0ms busy-spin loop.
-                        timer_heap_.schedule(
-                            s->timer_token(),
-                            std::max(*next_dl, post_ns + 1'000'000LL));
+                        const int64_t clamped_dl =
+                            std::max(*next_dl, post_ns + 1'000'000LL);
+                        timer_heap_.schedule(s->timer_token(), clamped_dl);
+                        s->set_scheduled_deadline_ns(clamped_dl);
                     } else {
                         timer_heap_.cancel(s->timer_token());
+                        s->set_scheduled_deadline_ns(INT64_MAX);
                     }
                 }
             }
@@ -3007,8 +3046,10 @@ bool MieruSession::emit_segment(uint8_t proto, uint32_t seq, uint8_t fragment,
         }
     }
 
+    bool need_timer_refresh = false;
     if (track_flight && !is_tcp_) {
         std::lock_guard<std::mutex> lock(tx_mu_);
+        const bool was_empty = flights_.empty();
         const size_t wire_bytes =
             m::NONCE_LEN + m::METADATA_LEN + m::TAG_LEN + pad.prefix_len +
             (payload_len > 0 ? (payload_len + m::TAG_LEN) : 0) + pad.suffix_len;
@@ -3028,11 +3069,17 @@ bool MieruSession::emit_segment(uint8_t proto, uint32_t seq, uint8_t fragment,
         inflight_bytes_ += wire_bytes;
         (void)flights_.insert(seq, std::move(f));
         rearm_tlp_tx_locked(now_ns);
+        const int64_t cur_sched = scheduled_deadline_ns();
+        const int64_t cand_dl =
+            (tlp_armed_ && tlp_deadline_ns_ > 0) ? tlp_deadline_ns_ : (now_ns + f.rto_ns);
+        if (was_empty || cur_sched == INT64_MAX || cand_dl + 500'000 < cur_sched) {
+            need_timer_refresh = true;
+        }
     }
 
     const auto st = link->send_wire_segment(*this, meta32, pad, payload, payload_len);
     if (st == MieruLink::SendStatus::Transient && !is_tcp_) {
-        refresh_timer_Registration();
+        if (need_timer_refresh) refresh_timer_Registration();
         return true;
     }
     if (st != MieruLink::SendStatus::Ok) {
@@ -3051,7 +3098,7 @@ bool MieruSession::emit_segment(uint8_t proto, uint32_t seq, uint8_t fragment,
         }
         return false;
     }
-    if (track_flight && !is_tcp_) {
+    if (need_timer_refresh) {
         refresh_timer_Registration();
     }
     return true;
