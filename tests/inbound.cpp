@@ -281,6 +281,36 @@ public:
         return write_all(fd_, out.data(), out.size());
     }
 
+    bool open_udp_associate_session(uint32_t session_id) {
+        nonce_.resize(m::NONCE_LEN);
+        ::getentropy(nonce_.data(), nonce_.size());
+        m::apply_user_hint(nonce_, username_);
+        first_nonce_ = nonce_;
+
+        std::vector<uint8_t> socks = {5, 3, 0, 1, 0, 0, 0, 0, 0, 0};
+
+        m::SessionMetadata metadata;
+        metadata.protocol = m::OpenSessionRequest;
+        metadata.timestamp_minutes = minutes_now();
+        metadata.session_id = session_id;
+        metadata.sequence = next_seq_++;
+        metadata.payload_length = uint16_t(socks.size());
+        metadata.suffix_length = 2;
+
+        auto encoded = m::encode_session_metadata(metadata);
+        std::vector<uint8_t> sealed_meta, sealed_payload;
+        if (!aead_->seal(nonce_.data(), encoded, sealed_meta)) return false;
+        m::increment_nonce(nonce_);
+        if (!aead_->seal(nonce_.data(), socks, sealed_payload)) return false;
+        m::increment_nonce(nonce_);
+
+        std::vector<uint8_t> out = first_nonce_;
+        out.insert(out.end(), sealed_meta.begin(), sealed_meta.end());
+        out.insert(out.end(), sealed_payload.begin(), sealed_payload.end());
+        out.insert(out.end(), 2, 0xbb);
+        return write_all(fd_, out.data(), out.size());
+    }
+
     bool send_ack(uint32_t session_id, uint32_t unack_seq) {
         m::DataMetadata meta{};
         meta.protocol = m::AckClientToServer;
@@ -1581,6 +1611,104 @@ int main() {
             ::close(fake_sfd);
             assert(ack_sent.load());
             assert(dial_failed);
+        }
+    }
+
+    // 8. Idle timeout & thread/FD leak regression tests:
+    //    8a. Unauthenticated silent TCP connection (e.g. half-open relay) is closed promptly.
+    //    8b. Authenticated TCP MieruLink with 0 remaining open sessions is reaped promptly.
+    //    8c. Abandoned inner UDP ASSOCIATE (0x03) session without CloseSessionRequest is reaped.
+    {
+        MieruInbound idle_inbound("mieru-idle", server_outbound, server_stats);
+        assert(idle_inbound.add_user({"alice@kerlico", "alice", "secret-pass"}));
+        idle_inbound.set_idle_timeouts(std::chrono::milliseconds(100),
+                                       std::chrono::milliseconds(140),
+                                       std::chrono::milliseconds(450),
+                                       std::chrono::milliseconds(140));
+        uint16_t idle_tcp_port = free_tcp_port(AF_INET);
+        assert(idle_inbound.listen("127.0.0.1", idle_tcp_port, Transport::Tcp));
+
+        // 8a. Raw TCP client connects and sends zero bytes -> server closes within ~100ms.
+        {
+            int raw_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+            assert(raw_fd >= 0);
+            sockaddr_in addr{};
+            addr.sin_family = AF_INET;
+            addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            addr.sin_port = htons(idle_tcp_port);
+            assert(::connect(raw_fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+            struct timeval tv{1, 0};
+            ::setsockopt(raw_fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+            auto t0 = std::chrono::steady_clock::now();
+            uint8_t byte = 0;
+            ssize_t n = ::recv(raw_fd, &byte, 1, 0);
+            auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                  std::chrono::steady_clock::now() - t0)
+                                  .count();
+            ::close(raw_fd);
+            assert(n == 0);
+            assert(elapsed_ms < 600);
+        }
+
+        // 8b. Authenticated TCP link closes all sessions -> empty link reaped within ~140ms.
+        {
+            RawMieruTcpClient cli(idle_tcp_port, "alice", "secret-pass");
+            assert(cli.open_session(101, echo_port, {'k'}));
+            uint8_t proto = 0;
+            std::vector<uint8_t> seg;
+            std::vector<uint8_t> rx_app;
+            while (rx_app.size() < 11) {
+                assert(cli.read_next_segment(proto, seg));
+                if (!seg.empty()) rx_app.insert(rx_app.end(), seg.begin(), seg.end());
+            }
+            assert(rx_app.size() == 11 && rx_app[10] == 'k');
+            assert(cli.send_close_session(101));
+            // Drain CloseSessionResponse / CloseSessionRequest so session 101 is retired.
+            while (cli.read_next_segment(proto, seg)) {
+                if (proto == m::CloseSessionResponse) break;
+            }
+            struct timeval tv{2, 0};
+            ::setsockopt(cli.fd(), SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+            auto t0 = std::chrono::steady_clock::now();
+            uint8_t drain[256];
+            ssize_t n = 0;
+            while ((n = ::recv(cli.fd(), drain, sizeof(drain), 0)) > 0) {
+            }
+            auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                  std::chrono::steady_clock::now() - t0)
+                                  .count();
+            assert(n == 0);
+            assert(elapsed_ms < 800);
+        }
+
+        // 8c. Abandoned inner UDP ASSOCIATE (0x03) session with no CloseSessionRequest
+        //     times out via `udp_session_idle` (140ms < tcp_active_idle 450ms) and sends
+        //     CloseSessionRequest, releasing the fanout worker thread!
+        {
+            RawMieruTcpClient cli(idle_tcp_port, "alice", "secret-pass");
+            assert(cli.open_udp_associate_session(202));
+            uint8_t proto = 0;
+            std::vector<uint8_t> seg;
+            std::vector<uint8_t> rx_app;
+            while (rx_app.size() < 10) {
+                assert(cli.read_next_segment(proto, seg));
+                if (!seg.empty()) rx_app.insert(rx_app.end(), seg.begin(), seg.end());
+            }
+            assert(rx_app[0] == 5 && rx_app[1] == 0);
+            // Send nothing; wait for server's udp_session_idle (140ms) to emit CloseSessionRequest!
+            auto t0 = std::chrono::steady_clock::now();
+            bool got_server_close = false;
+            while (cli.read_next_segment(proto, seg)) {
+                if (proto == m::CloseSessionRequest) {
+                    got_server_close = true;
+                    break;
+                }
+            }
+            auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                  std::chrono::steady_clock::now() - t0)
+                                  .count();
+            assert(got_server_close);
+            assert(elapsed_ms < 600);
         }
     }
 

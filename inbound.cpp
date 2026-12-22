@@ -36,9 +36,26 @@ constexpr uint16_t kDefaultWindow = 4096;
 constexpr size_t kMaxPipeBytes = 2 * 1024 * 1024;
 constexpr size_t kReplayGenCapacity = 65536;
 constexpr auto kHandshakeTimeout = std::chrono::seconds(8);
+constexpr auto kTcpFirstSegmentTimeout = std::chrono::seconds(15);
+constexpr auto kTcpEmptyLinkIdleTimeout = std::chrono::seconds(60);
+constexpr auto kTcpActiveLinkIdleTimeout = std::chrono::seconds(300);
 constexpr auto kUdpLandingIdleTimeout = std::chrono::seconds(5);
 constexpr auto kUdpTargetIdleTimeout = std::chrono::seconds(30);
 constexpr auto kUdpSessionIdleTimeout = std::chrono::seconds(300);
+constexpr size_t kMaxRetiredSessions = 4096;
+
+struct MieruIdleConfig {
+    std::chrono::milliseconds tcp_handshake{kTcpFirstSegmentTimeout};
+    std::chrono::milliseconds tcp_empty_idle{kTcpEmptyLinkIdleTimeout};
+    std::chrono::milliseconds tcp_active_idle{kTcpActiveLinkIdleTimeout};
+    std::chrono::milliseconds udp_session_idle{kUdpSessionIdleTimeout};
+};
+
+int64_t steady_now_ns() noexcept {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
 
 // Upstream enfein/mieru UDP closing & retransmission constants (bc0d46c5, 44524e35).
 constexpr uint8_t kStatusQuotaExhausted = 1;
@@ -284,11 +301,17 @@ public:
         size_ -= n;
     }
 
+    void clear_and_release() noexcept {
+        std::vector<uint8_t>().swap(buf_);
+        head_ = 0;
+        size_ = 0;
+    }
+
 private:
     void reserve_extra(size_t extra) {
         const size_t needed = size_ + extra;
         if (needed <= buf_.size()) return;
-        size_t new_cap = buf_.empty() ? (32 * 1024) : buf_.size();
+        size_t new_cap = buf_.empty() ? (4 * 1024) : buf_.size();
         while (new_cap < needed) {
             new_cap <<= 1;
         }
@@ -724,7 +747,8 @@ public:
     MieruSession(std::weak_ptr<MieruLink> link, Role role, bool is_tcp, uint16_t mtu,
                  uint32_t session_id, PeerKey peer, std::string username,
                  std::string user_email, std::weak_ptr<void> user_gen,
-                 std::vector<uint8_t> key)
+                 std::vector<uint8_t> key,
+                 std::chrono::milliseconds udp_session_idle = kUdpSessionIdleTimeout)
         : link_(std::move(link)),
           role_(role),
           is_tcp_(is_tcp),
@@ -736,7 +760,8 @@ public:
           user_gen_(std::move(user_gen)),
           key_(std::move(key)),
           aead_(key_),
-          bbr_(max_fragment_payload(is_tcp, mtu)) {}
+          bbr_(max_fragment_payload(is_tcp, mtu)),
+          udp_session_idle_(udp_session_idle) {}
 
     uint32_t id() const { return session_id_; }
     const PeerKey& peer() const { return peer_; }
@@ -888,11 +913,10 @@ public:
     }
 
     // Reads one PacketOverStreamTunnel UDP frame: 0x00 | BE16(len) | socks_pkt | 0xff.
+    // `idle_timeout` is measured against bidirectional `last_activity_` (updated on
+    // both received segments and transmitted reply segments).
     std::optional<ParsedUdpDatagram> read_udp_frame(
         std::optional<std::chrono::milliseconds> idle_timeout = std::nullopt) {
-        auto deadline = idle_timeout.has_value()
-                            ? std::optional{std::chrono::steady_clock::now() + *idle_timeout}
-                            : std::nullopt;
         bool send_win_update = false;
         std::optional<ParsedUdpDatagram> result;
         {
@@ -931,10 +955,11 @@ public:
                     }
                 }
                 if (remote_eof_ || aborted_) return std::nullopt;
-                if (deadline.has_value()) {
+                if (idle_timeout.has_value()) {
+                    auto deadline = last_activity_ + *idle_timeout;
                     auto now = std::chrono::steady_clock::now();
-                    if (now >= *deadline) return std::nullopt;
-                    cv_.wait_until(lock, *deadline);
+                    if (now >= deadline) return std::nullopt;
+                    cv_.wait_until(lock, deadline);
                 } else {
                     cv_.wait(lock);
                 }
@@ -1153,6 +1178,7 @@ private:
     bool zero_window_advertised_{false};
     std::chrono::steady_clock::time_point last_zw_probe_{};
     std::chrono::steady_clock::time_point last_activity_{std::chrono::steady_clock::now()};
+    std::chrono::milliseconds udp_session_idle_{kUdpSessionIdleTimeout};
 
     bool open_resp_received_{false};
     uint8_t open_status_{0};
@@ -1187,7 +1213,7 @@ public:
     MieruLink(Role role, bool is_tcp, int fd, uint16_t mtu, PeerKey default_peer,
               std::shared_ptr<NonceReplayFilter> replay,
               std::function<std::shared_ptr<const UserSnapshot>()> get_users,
-              SessionHandlerFn on_new_session)
+              SessionHandlerFn on_new_session, MieruIdleConfig idle_cfg = {})
         : role_(role),
           is_tcp_(is_tcp),
           fd_(fd),
@@ -1195,24 +1221,21 @@ public:
           default_peer_(default_peer),
           replay_(std::move(replay)),
           get_users_(std::move(get_users)),
-          on_new_session_(std::move(on_new_session)) {
-        if (is_tcp_) {
-            tcp_tx_buf_.reserve(m::NONCE_LEN + m::METADATA_LEN + m::TAG_LEN + 16 +
-                                m::DATA_FRAGMENT_MAX + m::TAG_LEN + 16);
-        }
-    }
+          on_new_session_(std::move(on_new_session)),
+          idle_cfg_(idle_cfg),
+          last_wire_activity_ns_(steady_now_ns()) {}
 
     ~MieruLink() {
         close_link();
         if (reader_thread_.joinable()) {
-            if (reader_thread_.get_id() == std::this_thread::get_id()) {
+            if (reader_thread_.is_current_thread()) {
                 reader_thread_.detach();
             } else {
                 reader_thread_.join();
             }
         }
         if (timer_thread_.joinable()) {
-            if (timer_thread_.get_id() == std::this_thread::get_id()) {
+            if (timer_thread_.is_current_thread()) {
                 timer_thread_.detach();
             } else {
                 timer_thread_.join();
@@ -1236,10 +1259,10 @@ public:
     void start() {
         auto self = shared_from_this();
         if (is_tcp_) {
-            reader_thread_ = std::thread([self]() { self->tcp_reader_loop(); });
+            reader_thread_ = CompactThread([self]() { self->tcp_reader_loop(); });
         } else {
-            reader_thread_ = std::thread([self]() { self->udp_reader_loop(); });
-            timer_thread_ = std::thread([self]() { self->udp_timer_loop(); });
+            reader_thread_ = CompactThread([self]() { self->udp_reader_loop(); });
+            timer_thread_ = CompactThread([self]() { self->udp_timer_loop(); });
         }
     }
 
@@ -1248,6 +1271,19 @@ public:
     uint16_t mtu() const { return mtu_; }
     Role role() const { return role_; }
     const PeerKey& default_peer() const { return default_peer_; }
+
+    bool has_open_sessions() {
+        std::lock_guard<std::mutex> lock(sessions_mutex_);
+        for (auto it = sessions_.begin(); it != sessions_.end();) {
+            auto s = it->second.lock();
+            if (!s || s->is_closed()) {
+                it = sessions_.erase(it);
+            } else {
+                return true;
+            }
+        }
+        return !closing_sessions_.empty();
+    }
 
     size_t active_session_count() {
         std::lock_guard<std::mutex> lock(sessions_mutex_);
@@ -1282,7 +1318,8 @@ public:
             if (sid == 0) return nullptr;
             auto sess = std::make_shared<MieruSession>(
                 weak_from_this(), Role::Client, is_tcp_, mtu_, sid, default_peer_,
-                bound_username_, "", std::weak_ptr<void>{}, client_key_);
+                bound_username_, "", std::weak_ptr<void>{}, client_key_,
+                idle_cfg_.udp_session_idle);
             sessions_[{default_peer_, sid}] = sess;
             return sess;
         }
@@ -1298,6 +1335,23 @@ public:
         closing_sessions_[{peer, sid}] = std::move(sess);
     }
 
+    void prune_retired_locked(std::chrono::steady_clock::time_point now) {
+        for (auto it = retired_.begin(); it != retired_.end();) {
+            if (now - it->second > std::chrono::seconds(60)) {
+                it = retired_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        while (retired_.size() > kMaxRetiredSessions) {
+            auto oldest = retired_.begin();
+            for (auto it = std::next(oldest); it != retired_.end(); ++it) {
+                if (it->second < oldest->second) oldest = it;
+            }
+            retired_.erase(oldest);
+        }
+    }
+
     void remove_session(const PeerKey& peer, uint32_t sid) {
         std::shared_ptr<MieruSession> dropped;
         {
@@ -1308,7 +1362,9 @@ public:
                 dropped = std::move(cit->second);
                 closing_sessions_.erase(cit);
             }
-            retired_[{peer, sid}] = std::chrono::steady_clock::now();
+            auto now = std::chrono::steady_clock::now();
+            prune_retired_locked(now);
+            retired_[{peer, sid}] = now;
         }
         (void)dropped;
     }
@@ -1349,6 +1405,11 @@ public:
             if (fd < 0 || !write_all_fd(fd, tcp_tx_buf_.data(), total)) {
                 close_link_locked_fd();
                 return SendStatus::Fatal;
+            }
+            last_wire_activity_ns_.store(steady_now_ns(), std::memory_order_relaxed);
+            if (tcp_tx_buf_.capacity() > 65536) {
+                tcp_tx_buf_.clear();
+                tcp_tx_buf_.shrink_to_fit();
             }
             return SendStatus::Ok;
         } else {
@@ -1440,28 +1501,43 @@ private:
 
     struct BufferedTcpInput {
         int fd{-1};
-        std::vector<uint8_t> buf{std::vector<uint8_t>(128 * 1024)};
+        std::vector<uint8_t> buf{std::vector<uint8_t>(4 * 1024)};
         size_t head{0};
         size_t tail{0};
 
-        bool fill(size_t need) {
+        template <typename WaitFn>
+        bool fill(size_t need, WaitFn&& wait_readable, std::atomic<int64_t>& last_wire_ns) {
             if (tail - head >= need) return true;
             if (head == tail) {
                 head = 0;
                 tail = 0;
+                if (need <= 4 * 1024 && buf.capacity() > 16 * 1024) {
+                    std::vector<uint8_t>(4 * 1024).swap(buf);
+                }
             } else if (buf.size() - head < need) {
                 std::memmove(buf.data(), buf.data() + head, tail - head);
                 tail -= head;
                 head = 0;
             }
-            if (need > buf.size()) buf.resize(need);
+            if (need > buf.size()) {
+                size_t new_cap = std::max<size_t>(buf.size(), 4 * 1024);
+                while (new_cap < need) new_cap = std::min<size_t>(new_cap * 2, 128 * 1024);
+                if (new_cap < need) new_cap = need;
+                buf.resize(new_cap);
+            }
             while (tail - head < need) {
+                if (!wait_readable(fd)) return false;
                 ssize_t n = ::recv(fd, buf.data() + tail, buf.size() - tail, 0);
                 if (n > 0) {
                     tail += static_cast<size_t>(n);
+                    last_wire_ns.store(steady_now_ns(), std::memory_order_relaxed);
+                    if (tail == buf.size() && buf.size() < 32 * 1024) {
+                        buf.resize(std::min<size_t>(buf.size() * 2, 32 * 1024));
+                    }
                     continue;
                 }
                 if (n < 0 && errno == EINTR) continue;
+                if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) continue;
                 return false;
             }
             return true;
@@ -1560,7 +1636,7 @@ private:
 
             auto sess = std::make_shared<MieruSession>(
                 weak_from_this(), Role::Server, is_tcp_, mtu_, meta.session_id, peer,
-                username, email, gen, key);
+                username, email, gen, key, idle_cfg_.udp_session_idle);
             {
                 std::lock_guard<std::mutex> lock(sessions_mutex_);
                 if (!is_alive()) return;
@@ -1593,13 +1669,52 @@ private:
         std::string bound_email;
         std::weak_ptr<void> bound_gen;
         std::vector<uint8_t> payload_plain;
-        payload_plain.reserve(m::DATA_FRAGMENT_MAX);
+
+        const auto first_deadline =
+            std::chrono::steady_clock::now() + idle_cfg_.tcp_handshake;
+        last_wire_activity_ns_.store(steady_now_ns(), std::memory_order_relaxed);
+
+        auto wait_readable = [&](int sock_fd) -> bool {
+            for (;;) {
+                if (!is_alive()) return false;
+                int slice_ms = 200;
+                if (!recv_dir) {
+                    auto now = std::chrono::steady_clock::now();
+                    if (now >= first_deadline) return false;
+                    auto rem_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                      first_deadline - now)
+                                      .count();
+                    slice_ms = static_cast<int>(std::clamp<int64_t>(rem_ms, 1, 200));
+                } else {
+                    const auto limit =
+                        has_open_sessions() ? idle_cfg_.tcp_active_idle
+                                            : idle_cfg_.tcp_empty_idle;
+                    const int64_t limit_ns =
+                        std::chrono::duration_cast<std::chrono::nanoseconds>(limit).count();
+                    const int64_t idle_ns =
+                        steady_now_ns() -
+                        last_wire_activity_ns_.load(std::memory_order_relaxed);
+                    if (idle_ns >= limit_ns) return false;
+                    const int64_t rem_ms = std::max<int64_t>(1, (limit_ns - idle_ns) / 1'000'000);
+                    slice_ms = static_cast<int>(std::min<int64_t>(rem_ms, 200));
+                }
+                struct pollfd pfd{sock_fd, POLLIN, 0};
+                int pr = ::poll(&pfd, 1, slice_ms);
+                if (pr < 0) {
+                    if (errno == EINTR) continue;
+                    return false;
+                }
+                if (pr == 0) continue;
+                if ((pfd.revents & POLLNVAL) != 0) return false;
+                return true;
+            }
+        };
 
         while (is_alive()) {
             bool first = (recv_dir == nullptr);
             size_t hdr_len = first ? (m::NONCE_LEN + m::METADATA_LEN + m::TAG_LEN)
                                    : (m::METADATA_LEN + m::TAG_LEN);
-            if (!in.fill(hdr_len)) break;
+            if (!in.fill(hdr_len, wait_readable, last_wire_activity_ns_)) break;
             const uint8_t* hdr = in.take(hdr_len);
 
             UnifiedMeta meta{};
@@ -1629,14 +1744,14 @@ private:
             }
 
             if (meta.prefix_length > 0) {
-                if (!in.fill(meta.prefix_length)) break;
+                if (!in.fill(meta.prefix_length, wait_readable, last_wire_activity_ns_)) break;
                 in.take(meta.prefix_length);
             }
 
             size_t plain_len = 0;
             if (meta.payload_length > 0) {
                 size_t wire_len = static_cast<size_t>(meta.payload_length) + m::TAG_LEN;
-                if (!in.fill(wire_len)) break;
+                if (!in.fill(wire_len, wait_readable, last_wire_activity_ns_)) break;
                 const uint8_t* wire_payload = in.take(wire_len);
                 if (m::is_low_entropy_protocol(meta.protocol)) {
                     auto decoded = m::low_entropy_decode(
@@ -1666,7 +1781,7 @@ private:
             }
 
             if (meta.suffix_length > 0) {
-                if (!in.fill(meta.suffix_length)) break;
+                if (!in.fill(meta.suffix_length, wait_readable, last_wire_activity_ns_)) break;
                 in.take(meta.suffix_length);
             }
 
@@ -1849,14 +1964,7 @@ private:
             std::vector<std::shared_ptr<MieruSession>> live;
             {
                 std::lock_guard<std::mutex> lock(sessions_mutex_);
-                auto now = std::chrono::steady_clock::now();
-                for (auto it = retired_.begin(); it != retired_.end();) {
-                    if (now - it->second > std::chrono::seconds(60)) {
-                        it = retired_.erase(it);
-                    } else {
-                        ++it;
-                    }
-                }
+                prune_retired_locked(std::chrono::steady_clock::now());
                 for (auto it = sessions_.begin(); it != sessions_.end();) {
                     if (auto s = it->second.lock()) {
                         live.push_back(std::move(s));
@@ -1880,6 +1988,8 @@ private:
     std::shared_ptr<NonceReplayFilter> replay_;
     std::function<std::shared_ptr<const UserSnapshot>()> get_users_;
     SessionHandlerFn on_new_session_;
+    MieruIdleConfig idle_cfg_{};
+    std::atomic<int64_t> last_wire_activity_ns_{0};
 
     std::atomic<bool> alive_{true};
     std::mutex send_mutex_;
@@ -1894,8 +2004,8 @@ private:
     std::map<std::pair<PeerKey, uint32_t>, std::shared_ptr<MieruSession>> closing_sessions_;
     std::map<std::pair<PeerKey, uint32_t>, std::chrono::steady_clock::time_point> retired_;
 
-    std::thread reader_thread_;
-    std::thread timer_thread_;
+    CompactThread reader_thread_;
+    CompactThread timer_thread_;
 };
 
 bool MieruSession::emit_segment(uint8_t proto, uint32_t seq, uint8_t fragment,
@@ -2108,6 +2218,9 @@ void MieruSession::finalize_close_session() {
         closing_ = false;
         flights_.clear();
         inflight_bytes_ = 0;
+        held_.clear();
+        held_bytes_ = 0;
+        pipe_.clear_and_release();
     }
     cv_.notify_all();
     send_cv_.notify_all();
@@ -2198,6 +2311,9 @@ void MieruSession::mark_link_dead() {
         closing_ = false;
         flights_.clear();
         inflight_bytes_ = 0;
+        held_.clear();
+        held_bytes_ = 0;
+        pipe_.clear_and_release();
     }
     cv_.notify_all();
     send_cv_.notify_all();
@@ -2403,7 +2519,7 @@ void MieruSession::tick_udp() {
 
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (!closing_ && now - last_activity_ >= kUdpSessionIdleTimeout) {
+        if (!closing_ && now - last_activity_ >= udp_session_idle_) {
             aborted_ = true;
             expired_idle = true;
         } else {
@@ -2525,6 +2641,7 @@ public:
     // Preserve TCP half-close semantics: mark local write side closed without
     // killing the uplink while the client is still uploading.
     void close_write() override { sess_->close_session(true); }
+    void abort() override { sess_->close_session(true); }
 
     void report_connect(bool ok) override {
         if (replied_.exchange(true, std::memory_order_acq_rel)) return;
@@ -2618,8 +2735,16 @@ struct InboundSharedState {
     std::condition_variable workers_cv;
     size_t active_tcp_workers{0};
 
+    std::mutex idle_mutex;
+    MieruIdleConfig idle_cfg{};
+
     InboundSharedState(std::string t, Outbound& ob, Stats& st)
         : tag(std::move(t)), outbound(ob), stats(st) {}
+
+    MieruIdleConfig snapshot_idle_cfg() {
+        std::lock_guard<std::mutex> lock(idle_mutex);
+        return idle_cfg;
+    }
 
     void enter_tcp() {
         std::lock_guard<std::mutex> lock(workers_mutex);
@@ -2681,9 +2806,10 @@ void run_server_udp_fanout(const std::shared_ptr<InboundSharedState>& state,
     auto targets_mutex = std::make_shared<std::mutex>();
     auto targets = std::make_shared<
         std::map<std::string, std::shared_ptr<MieruInboundUdpTargetStream>>>();
+    const auto udp_idle = state->snapshot_idle_cfg().udp_session_idle;
 
     while (!state->stopping.load(std::memory_order_acquire) && !sess->is_closed()) {
-        auto frame = sess->read_udp_frame();
+        auto frame = sess->read_udp_frame(udp_idle);
         if (!frame.has_value()) break;
 
         std::string key = dns_wire::normalize_host(frame->host) + ":" +
@@ -2721,8 +2847,8 @@ void run_server_udp_fanout(const std::shared_ptr<InboundSharedState>& state,
             Handoff flow{state->tag, sess->user_email(),
                          Destination{frame->host, frame->port, Transport::Udp},
                          target_stream};
-            std::thread([state, flow = std::move(flow), targets_mutex, targets, key,
-                         target_stream]() mutable {
+            spawn_detached_worker([state, flow = std::move(flow), targets_mutex, targets, key,
+                                   target_stream]() mutable {
                 state->outbound.dispatch_node(std::move(flow), state->stats);
                 target_stream->close_input();
                 {
@@ -2733,7 +2859,7 @@ void run_server_udp_fanout(const std::shared_ptr<InboundSharedState>& state,
                     }
                 }
                 state->leave_tcp();
-            }).detach();
+            });
         }
     }
 
@@ -2771,7 +2897,9 @@ void handle_server_session(const std::shared_ptr<InboundSharedState>& state,
             sess->close_session(false);
             return;
         }
+        state->enter_tcp();
         run_server_udp_fanout(state, link, sess);
+        state->leave_tcp();
     } else {
         auto reply = build_inner_socks_reply(0x07);
         (void)sess->write_app(reply.data(), reply.size());
@@ -2859,6 +2987,21 @@ bool MieruInbound::remove_user(const std::string& email) {
     return removed;
 }
 
+void MieruInbound::set_idle_timeouts(std::chrono::milliseconds tcp_handshake,
+                                     std::chrono::milliseconds tcp_empty_idle,
+                                     std::chrono::milliseconds tcp_active_idle,
+                                     std::chrono::milliseconds udp_session_idle) {
+    std::lock_guard<std::mutex> lock(impl_->state->idle_mutex);
+    impl_->state->idle_cfg.tcp_handshake =
+        std::max(std::chrono::milliseconds(20), tcp_handshake);
+    impl_->state->idle_cfg.tcp_empty_idle =
+        std::max(std::chrono::milliseconds(20), tcp_empty_idle);
+    impl_->state->idle_cfg.tcp_active_idle =
+        std::max(std::chrono::milliseconds(20), tcp_active_idle);
+    impl_->state->idle_cfg.udp_session_idle =
+        std::max(std::chrono::milliseconds(20), udp_session_idle);
+}
+
 bool MieruInbound::listen(const std::string& address, uint16_t port) {
     return listen(address, port, Transport::Tcp, 1400);
 }
@@ -2927,11 +3070,12 @@ bool MieruInbound::listen(const std::string& address, uint16_t port, Transport t
                     [state]() { return state->snapshot_users(); },
                     [state](std::shared_ptr<MieruLink> owner,
                             std::shared_ptr<MieruSession> sess) {
-                        std::thread([state, owner = std::move(owner),
-                                     sess = std::move(sess)]() {
+                        spawn_detached_worker([state, owner = std::move(owner),
+                                               sess = std::move(sess)]() {
                             handle_server_session(state, owner, sess);
-                        }).detach();
-                    });
+                        });
+                    },
+                    state->snapshot_idle_cfg());
                 state->register_link(full_link);
                 full_link->start();
             }
@@ -2949,11 +3093,12 @@ bool MieruInbound::listen(const std::string& address, uint16_t port, Transport t
             [state]() { return state->snapshot_users(); },
             [state](std::shared_ptr<MieruLink> owner,
                     std::shared_ptr<MieruSession> sess) {
-                std::thread([state, owner = std::move(owner),
-                             sess = std::move(sess)]() {
+                spawn_detached_worker([state, owner = std::move(owner),
+                                       sess = std::move(sess)]() {
                     handle_server_session(state, owner, sess);
-                }).detach();
-            });
+                });
+            },
+            state->snapshot_idle_cfg());
         {
             std::lock_guard<std::mutex> lock(impl_->listeners_mutex);
             impl_->udp_links.push_back(ulink);

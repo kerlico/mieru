@@ -20,6 +20,7 @@
 #include "../../outbound/outbound.hpp"
 #include "mieru.hpp"
 
+#include <chrono>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -43,6 +44,13 @@ public:
     bool listen_udp(const std::string& address, uint16_t port, uint16_t mtu = 1400);
     bool add_user(const MieruAccount& account);
     bool remove_user(const std::string& email);
+
+    // Configures TCP handshake, empty/active TCP carrier idle, and UDP session
+    // idle timeouts (defaults: 15s / 60s / 300s / 300s).
+    void set_idle_timeouts(std::chrono::milliseconds tcp_handshake,
+                           std::chrono::milliseconds tcp_empty_idle,
+                           std::chrono::milliseconds tcp_active_idle,
+                           std::chrono::milliseconds udp_session_idle);
 
 private:
     struct Impl;
