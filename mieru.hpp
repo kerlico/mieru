@@ -54,8 +54,14 @@ void csprng_bytes(uint8_t* out, size_t len) noexcept;
 void hchacha20_subkey(uint8_t out_subkey[KEY_LEN], const uint8_t key[KEY_LEN],
                       const uint8_t nonce16[16]) noexcept;
 
+// Derives 4 independent HChaCha20 subkeys in parallel (4-way transposed NEON on
+// ARM64, 4x SSE2 on x86_64).
+void hchacha20_subkey_batch4(const uint8_t key[KEY_LEN],
+                             const uint8_t nonces16[4][16],
+                             uint8_t out_subkeys[4][KEY_LEN]) noexcept;
+
 // Derives 8 independent HChaCha20 subkeys from one 32-byte key and 8 x 16-byte
-// nonce prefixes (uses 8-way vertical AVX2 on x86_64 when supported).
+// nonce prefixes (8-way vertical AVX2 on x86_64, 2x 4-way NEON on ARM64).
 void hchacha20_subkey_batch8(const uint8_t key[KEY_LEN],
                              const uint8_t nonces16[8][16],
                              uint8_t out_subkeys[8][KEY_LEN]) noexcept;
@@ -124,11 +130,17 @@ private:
 
 // Per-packet inline AEAD context sharing a single HChaCha20 subkey across
 // metadata and payload operations that use the same 24-byte nonce.
+// Directly invokes BoringSSL's fused ChaCha20-Poly1305 assembly without 584B
+// EVP_AEAD_CTX allocation/cleanse overhead.
 class PacketSubkeyAead {
 public:
+    struct PrecomputedSubkeyTag {};
+
     PacketSubkeyAead(const uint8_t master_key[KEY_LEN],
                      const uint8_t nonce[NONCE_LEN]) noexcept;
-    ~PacketSubkeyAead() noexcept;
+    PacketSubkeyAead(PrecomputedSubkeyTag, const uint8_t subkey[KEY_LEN],
+                     const uint8_t nonce[NONCE_LEN]) noexcept;
+    ~PacketSubkeyAead() noexcept = default;
     PacketSubkeyAead(const PacketSubkeyAead&) = delete;
     PacketSubkeyAead& operator=(const PacketSubkeyAead&) = delete;
 
@@ -142,21 +154,21 @@ public:
                      const uint8_t tag[TAG_LEN], uint8_t* out) const noexcept;
 
 private:
-    EVP_AEAD_CTX ctx_{};
+    alignas(16) uint8_t subkey_[KEY_LEN]{};
     uint8_t ietf_nonce_[IETF_NONCE_LEN]{};
     bool ok_{false};
 };
 
 // Implicit-nonce stream AEAD for one direction of a TCP carrier. Caches the
-// HChaCha20 subkey in an inline 12-byte ChaCha20-Poly1305 context across 2^64
-// increments, re-deriving only if the low 64-bit big-endian counter wraps.
+// 32-byte HChaCha20 subkey across 2^64 increments and calls BoringSSL's fused
+// ChaCha20-Poly1305 assembly directly, re-deriving only on 64-bit counter wrap.
 class StreamAead {
 public:
     StreamAead() noexcept = default;
     explicit StreamAead(const uint8_t master_key[KEY_LEN]) noexcept;
     StreamAead(const uint8_t master_key[KEY_LEN],
                const uint8_t first_nonce[NONCE_LEN]) noexcept;
-    ~StreamAead() noexcept;
+    ~StreamAead() noexcept = default;
     StreamAead(const StreamAead&) = delete;
     StreamAead& operator=(const StreamAead&) = delete;
 
@@ -173,6 +185,15 @@ public:
     bool seal_into(const UserHintHasher& hint, const uint8_t* plain, size_t len,
                    uint8_t*& dst) noexcept;
 
+    // Fused TCP segment sealer: seals 32B metadata + optional prefix padding +
+    // optional payload + optional suffix padding directly into `dst`.
+    bool seal_frame_into(const UserHintHasher& hint,
+                         const uint8_t meta32[METADATA_LEN],
+                         const uint8_t* prefix, size_t prefix_len,
+                         const uint8_t* payload, size_t payload_len,
+                         const uint8_t* suffix, size_t suffix_len,
+                         uint8_t*& dst) noexcept;
+
     // Increments the implicit nonce and decrypts `sealed_len` (ciphertext + 16B
     // tag) into `plain_out` (supports in-place `plain_out == sealed`).
     bool open_next_to(const uint8_t* sealed, size_t sealed_len,
@@ -187,10 +208,11 @@ private:
     void advance_nonce() noexcept;
     void refresh_subkey() noexcept;
 
+    alignas(16) uint8_t subkey_[KEY_LEN]{};
     uint8_t master_key_[KEY_LEN]{};
     uint8_t nonce_[NONCE_LEN]{};
     uint8_t ietf_nonce_[IETF_NONCE_LEN]{};
-    EVP_AEAD_CTX sub_ctx_{};
+    uint64_t nonce_lo64_{0};
     bool key_valid_{false};
     bool has_nonce_{false};
     bool sub_ok_{false};

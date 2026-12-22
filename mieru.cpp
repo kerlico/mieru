@@ -1,7 +1,10 @@
 #include "mieru.hpp"
 
 #include <openssl/aead.h>
+#include <openssl/chacha.h>
 #include <openssl/hmac.h>
+#include <openssl/mem.h>
+#include <openssl/poly1305.h>
 #include <openssl/rand.h>
 #include <openssl/sha.h>
 
@@ -247,6 +250,24 @@ bool cpu_has_avx2() noexcept {
         unsigned eax = 0, ebx = 0, ecx = 0, edx = 0;
         if (!__get_cpuid_count(7, 0, &eax, &ebx, &ecx, &edx)) return false;
         return (ebx & (1u << 5)) != 0;  // AVX2
+    }();
+    return supported;
+}
+
+bool cpu_has_sse41() noexcept {
+    static const bool supported = []() noexcept {
+        unsigned eax = 0, ebx = 0, ecx = 0, edx = 0;
+        if (!__get_cpuid(1, &eax, &ebx, &ecx, &edx)) return false;
+        return (ecx & (1u << 19)) != 0;  // SSE4.1
+    }();
+    return supported;
+}
+
+bool cpu_has_avx2_bmi2() noexcept {
+    static const bool supported = []() noexcept {
+        unsigned eax = 0, ebx = 0, ecx = 0, edx = 0;
+        if (!__get_cpuid_count(7, 0, &eax, &ebx, &ecx, &edx)) return false;
+        return ((ebx & (1u << 5)) != 0) && ((ebx & (1u << 8)) != 0);
     }();
     return supported;
 }
@@ -524,6 +545,271 @@ bool low_decode_full_bmi2(const uint8_t* encoded, uint8_t* out, size_t full_chun
 
 #endif  // x86_64
 
+// -------- Direct Fused-ASM IETF ChaCha20-Poly1305 (Zero EVP_AEAD_CTX) -------
+//
+// Invokes BoringSSL's vendored fused assembly (`chacha20_poly1305_seal` /
+// `chacha20_poly1305_open`) directly with 48B/64B stack parameter unions,
+// bypassing the 584B `EVP_AEAD_CTX` init/cleanse and `CRYPTO_IOVEC` wrappers.
+
+union BsslChachaPolyOpenData {
+    struct {
+        alignas(16) uint8_t key[32];
+        uint32_t counter;
+        uint8_t nonce[12];
+    } in;
+    struct {
+        uint8_t tag[16];
+    } out;
+};
+static_assert(sizeof(BsslChachaPolyOpenData) == 48,
+              "BsslChachaPolyOpenData must match BoringSSL ABI");
+
+union BsslChachaPolySealData {
+    struct {
+        alignas(16) uint8_t key[32];
+        uint32_t counter;
+        uint8_t nonce[12];
+        const uint8_t* extra_ciphertext;
+        size_t extra_ciphertext_len;
+    } in;
+    struct {
+        uint8_t tag[16];
+    } out;
+};
+static_assert(sizeof(BsslChachaPolySealData) == 64,
+              "BsslChachaPolySealData must match BoringSSL ABI");
+
+#if !defined(OPENSSL_NO_ASM) && (defined(__aarch64__) || defined(_M_ARM64))
+extern "C" void chacha20_poly1305_open(uint8_t* out_plaintext,
+                                       const uint8_t* ciphertext,
+                                       size_t plaintext_len, const uint8_t* ad,
+                                       size_t ad_len,
+                                       BsslChachaPolyOpenData* data);
+extern "C" void chacha20_poly1305_seal(uint8_t* out_ciphertext,
+                                       const uint8_t* plaintext,
+                                       size_t plaintext_len, const uint8_t* ad,
+                                       size_t ad_len,
+                                       BsslChachaPolySealData* data);
+#elif !defined(OPENSSL_NO_ASM) && (defined(__x86_64__) || defined(_M_X64))
+extern "C" void chacha20_poly1305_open_sse41(uint8_t* out_plaintext,
+                                             const uint8_t* ciphertext,
+                                             size_t plaintext_len,
+                                             const uint8_t* ad, size_t ad_len,
+                                             BsslChachaPolyOpenData* data);
+extern "C" void chacha20_poly1305_open_avx2(uint8_t* out_plaintext,
+                                            const uint8_t* ciphertext,
+                                            size_t plaintext_len,
+                                            const uint8_t* ad, size_t ad_len,
+                                            BsslChachaPolyOpenData* data);
+extern "C" void chacha20_poly1305_seal_sse41(uint8_t* out_ciphertext,
+                                             const uint8_t* plaintext,
+                                             size_t plaintext_len,
+                                             const uint8_t* ad, size_t ad_len,
+                                             BsslChachaPolySealData* data);
+extern "C" void chacha20_poly1305_seal_avx2(uint8_t* out_ciphertext,
+                                            const uint8_t* plaintext,
+                                            size_t plaintext_len,
+                                            const uint8_t* ad, size_t ad_len,
+                                            BsslChachaPolySealData* data);
+#endif
+
+[[maybe_unused]] void chacha20_poly1305_calc_tag_portable(
+    const uint8_t key[KEY_LEN], const uint8_t nonce[IETF_NONCE_LEN],
+    const uint8_t* ciphertext, size_t ciphertext_len,
+    uint8_t out_tag[TAG_LEN]) noexcept {
+    alignas(16) uint8_t poly_key[32]{};
+    CRYPTO_chacha_20(poly_key, poly_key, sizeof(poly_key), key, nonce, 0);
+    poly1305_state st;
+    CRYPTO_poly1305_init(&st, poly_key);
+    if (ciphertext_len > 0) {
+        CRYPTO_poly1305_update(&st, ciphertext, ciphertext_len);
+        const size_t rem = ciphertext_len & 15u;
+        if (rem != 0) {
+            static constexpr uint8_t kPad[16]{};
+            CRYPTO_poly1305_update(&st, kPad, 16 - rem);
+        }
+    }
+    uint8_t lengths[16]{};  // 8B LE aad_len (0) + 8B LE ciphertext_len
+    uint64_t clen = static_cast<uint64_t>(ciphertext_len);
+    for (int i = 0; i < 8; ++i) {
+        lengths[8 + i] = static_cast<uint8_t>(clen >> (8 * i));
+    }
+    CRYPTO_poly1305_update(&st, lengths, sizeof(lengths));
+    CRYPTO_poly1305_finish(&st, out_tag);
+}
+
+inline void direct_ietf_seal_scatter(const uint8_t subkey[KEY_LEN],
+                                     const uint8_t ietf_nonce[IETF_NONCE_LEN],
+                                     const uint8_t* plaintext, size_t len,
+                                     uint8_t* out_cipher,
+                                     uint8_t out_tag[TAG_LEN]) noexcept {
+#if !defined(OPENSSL_NO_ASM) && (defined(__aarch64__) || defined(_M_ARM64))
+    BsslChachaPolySealData data;
+    std::memcpy(data.in.key, subkey, KEY_LEN);
+    data.in.counter = 0;
+    std::memcpy(data.in.nonce, ietf_nonce, IETF_NONCE_LEN);
+    data.in.extra_ciphertext = nullptr;
+    data.in.extra_ciphertext_len = 0;
+    chacha20_poly1305_seal(len > 0 ? out_cipher : nullptr,
+                           len > 0 ? plaintext : nullptr, len, nullptr, 0,
+                           &data);
+    std::memcpy(out_tag, data.out.tag, TAG_LEN);
+    return;
+#elif !defined(OPENSSL_NO_ASM) && (defined(__x86_64__) || defined(_M_X64))
+    using SealFn = void (*)(uint8_t*, const uint8_t*, size_t, const uint8_t*,
+                            size_t, BsslChachaPolySealData*);
+    static const SealFn seal_fn = cpu_has_avx2_bmi2()
+                                      ? &chacha20_poly1305_seal_avx2
+                                      : (cpu_has_sse41()
+                                             ? &chacha20_poly1305_seal_sse41
+                                             : nullptr);
+    if (seal_fn != nullptr) [[likely]] {
+        BsslChachaPolySealData data;
+        std::memcpy(data.in.key, subkey, KEY_LEN);
+        data.in.counter = 0;
+        std::memcpy(data.in.nonce, ietf_nonce, IETF_NONCE_LEN);
+        data.in.extra_ciphertext = nullptr;
+        data.in.extra_ciphertext_len = 0;
+        seal_fn(len > 0 ? out_cipher : nullptr, len > 0 ? plaintext : nullptr,
+                len, nullptr, 0, &data);
+        std::memcpy(out_tag, data.out.tag, TAG_LEN);
+        return;
+    }
+#endif
+    if (len > 0) {
+        CRYPTO_chacha_20(out_cipher, plaintext, len, subkey, ietf_nonce, 1);
+    }
+    chacha20_poly1305_calc_tag_portable(subkey, ietf_nonce, out_cipher, len,
+                                        out_tag);
+}
+
+inline bool direct_ietf_open_gather(const uint8_t subkey[KEY_LEN],
+                                    const uint8_t ietf_nonce[IETF_NONCE_LEN],
+                                    const uint8_t* ciphertext,
+                                    size_t cipher_len,
+                                    const uint8_t expected_tag[TAG_LEN],
+                                    uint8_t* out_plain) noexcept {
+#if !defined(OPENSSL_NO_ASM) && (defined(__aarch64__) || defined(_M_ARM64))
+    BsslChachaPolyOpenData data;
+    std::memcpy(data.in.key, subkey, KEY_LEN);
+    data.in.counter = 0;
+    std::memcpy(data.in.nonce, ietf_nonce, IETF_NONCE_LEN);
+    chacha20_poly1305_open(cipher_len > 0 ? out_plain : nullptr,
+                           cipher_len > 0 ? ciphertext : nullptr, cipher_len,
+                           nullptr, 0, &data);
+    if (CRYPTO_memcmp(data.out.tag, expected_tag, TAG_LEN) != 0) [[unlikely]] {
+        if (cipher_len > 0) std::memset(out_plain, 0, cipher_len);
+        return false;
+    }
+    return true;
+#elif !defined(OPENSSL_NO_ASM) && (defined(__x86_64__) || defined(_M_X64))
+    using OpenFn = void (*)(uint8_t*, const uint8_t*, size_t, const uint8_t*,
+                            size_t, BsslChachaPolyOpenData*);
+    static const OpenFn open_fn = cpu_has_avx2_bmi2()
+                                      ? &chacha20_poly1305_open_avx2
+                                      : (cpu_has_sse41()
+                                             ? &chacha20_poly1305_open_sse41
+                                             : nullptr);
+    if (open_fn != nullptr) [[likely]] {
+        BsslChachaPolyOpenData data;
+        std::memcpy(data.in.key, subkey, KEY_LEN);
+        data.in.counter = 0;
+        std::memcpy(data.in.nonce, ietf_nonce, IETF_NONCE_LEN);
+        open_fn(cipher_len > 0 ? out_plain : nullptr,
+                cipher_len > 0 ? ciphertext : nullptr, cipher_len, nullptr, 0,
+                &data);
+        if (CRYPTO_memcmp(data.out.tag, expected_tag, TAG_LEN) != 0) [[unlikely]] {
+            if (cipher_len > 0) std::memset(out_plain, 0, cipher_len);
+            return false;
+        }
+        return true;
+    }
+#endif
+    uint8_t computed_tag[TAG_LEN];
+    chacha20_poly1305_calc_tag_portable(subkey, ietf_nonce, ciphertext,
+                                        cipher_len, computed_tag);
+    if (CRYPTO_memcmp(computed_tag, expected_tag, TAG_LEN) != 0) [[unlikely]] {
+        if (cipher_len > 0 && out_plain != ciphertext) {
+            std::memset(out_plain, 0, cipher_len);
+        }
+        return false;
+    }
+    if (cipher_len > 0) {
+        CRYPTO_chacha_20(out_plain, ciphertext, cipher_len, subkey, ietf_nonce, 1);
+    }
+    return true;
+}
+
+#if (defined(__aarch64__) || defined(_M_ARM64)) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+// 4-way transposed ARM64 NEON HChaCha20: processes 4 independent packets in
+// parallel across all 4 NEON SIMD execution pipes with ZERO diagonal row
+// shuffles (`vextq_u32`), 1-cycle `REV32`/`TBL` byte rotations, and 2-instruction
+// `USHR + SLI` bit rotations.
+void hchacha20_neon_x4(const uint8_t key[KEY_LEN],
+                       const uint8_t nonces16[4][16],
+                       uint8_t out_subkeys[4][KEY_LEN]) noexcept {
+    uint32x4_t x[16];
+    x[0] = vdupq_n_u32(kChaChaSigma[0]);
+    x[1] = vdupq_n_u32(kChaChaSigma[1]);
+    x[2] = vdupq_n_u32(kChaChaSigma[2]);
+    x[3] = vdupq_n_u32(kChaChaSigma[3]);
+    for (int w = 0; w < 8; ++w) {
+        x[4 + w] = vdupq_n_u32(load_le32(key + 4 * w));
+    }
+    alignas(16) uint32_t nbuf[16];
+    std::memcpy(nbuf, nonces16, sizeof(nbuf));
+    const uint32x4x4_t nv = vld4q_u32(nbuf);
+    x[12] = nv.val[0];
+    x[13] = nv.val[1];
+    x[14] = nv.val[2];
+    x[15] = nv.val[3];
+
+    alignas(16) static constexpr uint8_t kRot8Idx[16] = {
+        3, 0, 1, 2, 7, 4, 5, 6, 11, 8, 9, 10, 15, 12, 13, 14};
+    const uint8x16_t rot8_tbl = vld1q_u8(kRot8Idx);
+
+    auto qr = [&](int a, int b, int c, int d) noexcept {
+        x[a] = vaddq_u32(x[a], x[b]);
+        x[d] = vreinterpretq_u32_u16(
+            vrev32q_u16(vreinterpretq_u16_u32(veorq_u32(x[d], x[a]))));
+
+        x[c] = vaddq_u32(x[c], x[d]);
+        const uint32x4_t t12 = veorq_u32(x[b], x[c]);
+        x[b] = vsliq_n_u32(vshrq_n_u32(t12, 20), t12, 12);
+
+        x[a] = vaddq_u32(x[a], x[b]);
+        x[d] = vreinterpretq_u32_u8(
+            vqtbl1q_u8(vreinterpretq_u8_u32(veorq_u32(x[d], x[a])), rot8_tbl));
+
+        x[c] = vaddq_u32(x[c], x[d]);
+        const uint32x4_t t7 = veorq_u32(x[b], x[c]);
+        x[b] = vsliq_n_u32(vshrq_n_u32(t7, 25), t7, 7);
+    };
+
+    for (int i = 0; i < 10; ++i) {
+        qr(0, 4, 8, 12);
+        qr(1, 5, 9, 13);
+        qr(2, 6, 10, 14);
+        qr(3, 7, 11, 15);
+        qr(0, 5, 10, 15);
+        qr(1, 6, 11, 12);
+        qr(2, 7, 8, 13);
+        qr(3, 4, 9, 14);
+    }
+
+    const uint32x4x4_t lo{{x[0], x[1], x[2], x[3]}};
+    const uint32x4x4_t hi{{x[12], x[13], x[14], x[15]}};
+    alignas(16) uint32_t out_lo[4][4];
+    alignas(16) uint32_t out_hi[4][4];
+    vst4q_u32(&out_lo[0][0], lo);
+    vst4q_u32(&out_hi[0][0], hi);
+    for (int p = 0; p < 4; ++p) {
+        std::memcpy(out_subkeys[p], out_lo[p], 16);
+        std::memcpy(out_subkeys[p] + 16, out_hi[p], 16);
+    }
+}
+#endif
+
 }  // namespace
 
 void csprng_bytes(uint8_t* out, size_t len) noexcept {
@@ -539,6 +825,9 @@ void hchacha20_subkey(uint8_t out_subkey[KEY_LEN], const uint8_t key[KEY_LEN],
     uint32x4_t r1 = vreinterpretq_u32_u8(vld1q_u8(key));
     uint32x4_t r2 = vreinterpretq_u32_u8(vld1q_u8(key + 16));
     uint32x4_t r3 = vreinterpretq_u32_u8(vld1q_u8(nonce16));
+    alignas(16) static constexpr uint8_t kRot8Idx[16] = {
+        3, 0, 1, 2, 7, 4, 5, 6, 11, 8, 9, 10, 15, 12, 13, 14};
+    const uint8x16_t rot8_tbl = vld1q_u8(kRot8Idx);
 
     auto round4 = [&]() noexcept {
         r0 = vaddq_u32(r0, r1);
@@ -546,16 +835,16 @@ void hchacha20_subkey(uint8_t out_subkey[KEY_LEN], const uint8_t key[KEY_LEN],
             vrev32q_u16(vreinterpretq_u16_u32(veorq_u32(r3, r0))));
 
         r2 = vaddq_u32(r2, r3);
-        uint32x4_t t12 = veorq_u32(r1, r2);
-        r1 = vorrq_u32(vshlq_n_u32(t12, 12), vshrq_n_u32(t12, 20));
+        const uint32x4_t t12 = veorq_u32(r1, r2);
+        r1 = vsliq_n_u32(vshrq_n_u32(t12, 20), t12, 12);
 
         r0 = vaddq_u32(r0, r1);
-        uint32x4_t t8 = veorq_u32(r3, r0);
-        r3 = vorrq_u32(vshlq_n_u32(t8, 8), vshrq_n_u32(t8, 24));
+        r3 = vreinterpretq_u32_u8(
+            vqtbl1q_u8(vreinterpretq_u8_u32(veorq_u32(r3, r0)), rot8_tbl));
 
         r2 = vaddq_u32(r2, r3);
-        uint32x4_t t7 = veorq_u32(r1, r2);
-        r1 = vorrq_u32(vshlq_n_u32(t7, 7), vshrq_n_u32(t7, 25));
+        const uint32x4_t t7 = veorq_u32(r1, r2);
+        r1 = vsliq_n_u32(vshrq_n_u32(t7, 25), t7, 7);
     };
 
     for (int i = 0; i < 10; ++i) {
@@ -613,6 +902,18 @@ void hchacha20_subkey(uint8_t out_subkey[KEY_LEN], const uint8_t key[KEY_LEN],
 #endif
 }
 
+void hchacha20_subkey_batch4(const uint8_t key[KEY_LEN],
+                             const uint8_t nonces16[4][16],
+                             uint8_t out_subkeys[4][KEY_LEN]) noexcept {
+#if (defined(__aarch64__) || defined(_M_ARM64)) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+    hchacha20_neon_x4(key, nonces16, out_subkeys);
+#else
+    for (int i = 0; i < 4; ++i) {
+        hchacha20_subkey(out_subkeys[i], key, nonces16[i]);
+    }
+#endif
+}
+
 void hchacha20_subkey_batch8(const uint8_t key[KEY_LEN],
                              const uint8_t nonces16[8][16],
                              uint8_t out_subkeys[8][KEY_LEN]) noexcept {
@@ -621,6 +922,10 @@ void hchacha20_subkey_batch8(const uint8_t key[KEY_LEN],
         hchacha20_avx2_x8(key, nonces16, out_subkeys);
         return;
     }
+#elif (defined(__aarch64__) || defined(_M_ARM64)) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+    hchacha20_neon_x4(key, nonces16, out_subkeys);
+    hchacha20_neon_x4(key, nonces16 + 4, out_subkeys + 4);
+    return;
 #endif
     for (int i = 0; i < 8; ++i) {
         hchacha20_subkey(out_subkeys[i], key, nonces16[i]);
@@ -816,106 +1121,95 @@ bool UserHintHasher::check(const uint8_t nonce[NONCE_LEN]) const noexcept {
 
 PacketSubkeyAead::PacketSubkeyAead(const uint8_t master_key[KEY_LEN],
                                    const uint8_t nonce[NONCE_LEN]) noexcept {
-    uint8_t subkey[KEY_LEN];
-    hchacha20_subkey(subkey, master_key, nonce);
+    if (master_key == nullptr || nonce == nullptr) return;
+    hchacha20_subkey(subkey_, master_key, nonce);
     std::memset(ietf_nonce_, 0, 4);
     std::memcpy(ietf_nonce_ + 4, nonce + 16, 8);
-    EVP_AEAD_CTX_zero(&ctx_);
-    ok_ = EVP_AEAD_CTX_init(&ctx_, EVP_aead_chacha20_poly1305(), subkey, KEY_LEN,
-                            TAG_LEN, nullptr) == 1;
+    ok_ = true;
 }
 
-PacketSubkeyAead::~PacketSubkeyAead() noexcept {
-    if (ok_) EVP_AEAD_CTX_cleanup(&ctx_);
+PacketSubkeyAead::PacketSubkeyAead(PrecomputedSubkeyTag,
+                                   const uint8_t subkey[KEY_LEN],
+                                   const uint8_t nonce[NONCE_LEN]) noexcept {
+    if (subkey == nullptr || nonce == nullptr) return;
+    std::memcpy(subkey_, subkey, KEY_LEN);
+    std::memset(ietf_nonce_, 0, 4);
+    std::memcpy(ietf_nonce_ + 4, nonce + 16, 8);
+    ok_ = true;
 }
 
 bool PacketSubkeyAead::seal_to(const uint8_t* plaintext, size_t length,
                                uint8_t* out) const noexcept {
-    if (!ok_ || out == nullptr) return false;
-    static constexpr uint8_t kEmpty = 0;
-    const uint8_t* in_ptr = (length > 0) ? plaintext : &kEmpty;
-    size_t out_len = 0;
-    return EVP_AEAD_CTX_seal(&ctx_, out, &out_len, length + TAG_LEN, ietf_nonce_,
-                             IETF_NONCE_LEN, in_ptr, length, nullptr, 0) == 1 &&
-           out_len == length + TAG_LEN;
+    if (!ok_ || out == nullptr || (length > 0 && plaintext == nullptr)) {
+        return false;
+    }
+    direct_ietf_seal_scatter(subkey_, ietf_nonce_, plaintext, length, out,
+                             out + length);
+    return true;
 }
 
 bool PacketSubkeyAead::seal_scatter(const uint8_t* plaintext, size_t length,
                                     uint8_t* out_cipher,
                                     uint8_t out_tag[TAG_LEN]) const noexcept {
-    if (!ok_ || out_tag == nullptr || (length > 0 && out_cipher == nullptr)) {
+    if (!ok_ || out_tag == nullptr ||
+        (length > 0 && (plaintext == nullptr || out_cipher == nullptr))) {
         return false;
     }
-    static constexpr uint8_t kEmpty = 0;
-    uint8_t dummy_out = 0;
-    const uint8_t* in_ptr = (length > 0) ? plaintext : &kEmpty;
-    uint8_t* out_ptr = (length > 0) ? out_cipher : &dummy_out;
-    size_t tag_len = 0;
-    return EVP_AEAD_CTX_seal_scatter(&ctx_, out_ptr, out_tag, &tag_len, TAG_LEN,
-                                     ietf_nonce_, IETF_NONCE_LEN, in_ptr, length,
-                                     nullptr, 0, nullptr, 0) == 1 &&
-           tag_len == TAG_LEN;
+    direct_ietf_seal_scatter(subkey_, ietf_nonce_, plaintext, length,
+                             out_cipher, out_tag);
+    return true;
 }
 
 bool PacketSubkeyAead::open_to(const uint8_t* ciphertext, size_t length_with_tag,
                                uint8_t* out) const noexcept {
     if (!ok_ || length_with_tag < TAG_LEN || ciphertext == nullptr) return false;
-    uint8_t dummy = 0;
-    uint8_t* out_ptr = (length_with_tag > TAG_LEN) ? out : &dummy;
-    if (length_with_tag > TAG_LEN && out_ptr == nullptr) return false;
-    size_t out_len = 0;
-    return EVP_AEAD_CTX_open(&ctx_, out_ptr, &out_len, length_with_tag - TAG_LEN,
-                             ietf_nonce_, IETF_NONCE_LEN, ciphertext,
-                             length_with_tag, nullptr, 0) == 1 &&
-           out_len == length_with_tag - TAG_LEN;
+    const size_t cipher_len = length_with_tag - TAG_LEN;
+    if (cipher_len > 0 && out == nullptr) return false;
+    uint8_t expected_tag[TAG_LEN];
+    std::memcpy(expected_tag, ciphertext + cipher_len, TAG_LEN);
+    return direct_ietf_open_gather(subkey_, ietf_nonce_, ciphertext, cipher_len,
+                                   expected_tag, out);
 }
 
 bool PacketSubkeyAead::open_gather(const uint8_t* ciphertext, size_t cipher_len,
                                    const uint8_t tag[TAG_LEN],
                                    uint8_t* out) const noexcept {
-    if (!ok_ || tag == nullptr || (cipher_len > 0 && (ciphertext == nullptr || out == nullptr))) {
+    if (!ok_ || tag == nullptr ||
+        (cipher_len > 0 && (ciphertext == nullptr || out == nullptr))) {
         return false;
     }
-    static constexpr uint8_t kEmpty = 0;
-    uint8_t dummy = 0;
-    const uint8_t* in_ptr = (cipher_len > 0) ? ciphertext : &kEmpty;
-    uint8_t* out_ptr = (cipher_len > 0) ? out : &dummy;
-    return EVP_AEAD_CTX_open_gather(&ctx_, out_ptr, ietf_nonce_, IETF_NONCE_LEN,
-                                    in_ptr, cipher_len, tag, TAG_LEN,
-                                    nullptr, 0) == 1;
+    uint8_t expected_tag[TAG_LEN];
+    std::memcpy(expected_tag, tag, TAG_LEN);
+    return direct_ietf_open_gather(subkey_, ietf_nonce_, ciphertext, cipher_len,
+                                   expected_tag, out);
 }
 
 // ------------------------------ StreamAead ----------------------------------
 
 StreamAead::StreamAead(const uint8_t master_key[KEY_LEN]) noexcept {
-    EVP_AEAD_CTX_zero(&sub_ctx_);
     reset_key(master_key);
 }
 
 StreamAead::StreamAead(const uint8_t master_key[KEY_LEN],
                        const uint8_t first_nonce[NONCE_LEN]) noexcept {
-    EVP_AEAD_CTX_zero(&sub_ctx_);
     reset_key(master_key);
     bind_first_nonce(first_nonce);
 }
 
-StreamAead::~StreamAead() noexcept {
-    if (sub_ok_) EVP_AEAD_CTX_cleanup(&sub_ctx_);
-}
-
 void StreamAead::reset_key(const uint8_t master_key[KEY_LEN]) noexcept {
-    if (sub_ok_) {
-        EVP_AEAD_CTX_cleanup(&sub_ctx_);
-        EVP_AEAD_CTX_zero(&sub_ctx_);
-        sub_ok_ = false;
+    sub_ok_ = false;
+    has_nonce_ = false;
+    if (master_key == nullptr) {
+        key_valid_ = false;
+        return;
     }
     std::memcpy(master_key_, master_key, KEY_LEN);
     key_valid_ = true;
-    has_nonce_ = false;
 }
 
 void StreamAead::bind_first_nonce(const uint8_t first_nonce[NONCE_LEN]) noexcept {
     std::memcpy(nonce_, first_nonce, NONCE_LEN);
+    nonce_lo64_ = load_be64(nonce_ + 16);
     std::memset(ietf_nonce_, 0, 4);
     std::memcpy(ietf_nonce_ + 4, nonce_ + 16, 8);
     has_nonce_ = true;
@@ -923,22 +1217,18 @@ void StreamAead::bind_first_nonce(const uint8_t first_nonce[NONCE_LEN]) noexcept
 }
 
 void StreamAead::refresh_subkey() noexcept {
-    if (sub_ok_) {
-        EVP_AEAD_CTX_cleanup(&sub_ctx_);
-        EVP_AEAD_CTX_zero(&sub_ctx_);
+    if (!key_valid_) {
         sub_ok_ = false;
+        return;
     }
-    if (!key_valid_) return;
-    uint8_t subkey[KEY_LEN];
-    hchacha20_subkey(subkey, master_key_, nonce_);
-    sub_ok_ = EVP_AEAD_CTX_init(&sub_ctx_, EVP_aead_chacha20_poly1305(), subkey,
-                                KEY_LEN, TAG_LEN, nullptr) == 1;
+    hchacha20_subkey(subkey_, master_key_, nonce_);
+    sub_ok_ = true;
 }
 
 void StreamAead::advance_nonce() noexcept {
-    const uint64_t next_lo = load_be64(nonce_ + 16) + 1ULL;
+    const uint64_t next_lo = ++nonce_lo64_;
     store_be64(nonce_ + 16, next_lo);
-    std::memcpy(ietf_nonce_ + 4, nonce_ + 16, 8);
+    store_be64(ietf_nonce_ + 4, next_lo);
     if (next_lo == 0) [[unlikely]] {
         uint64_t hi_lo = load_be64(nonce_ + 8) + 1ULL;
         store_be64(nonce_ + 8, hi_lo);
@@ -951,8 +1241,10 @@ void StreamAead::advance_nonce() noexcept {
 
 bool StreamAead::seal_into(const UserHintHasher& hint, const uint8_t* plain,
                            size_t len, uint8_t*& dst) noexcept {
-    if (!key_valid_ || dst == nullptr) return false;
-    if (!has_nonce_) {
+    if (!key_valid_ || dst == nullptr || (len > 0 && plain == nullptr)) {
+        return false;
+    }
+    if (!has_nonce_) [[unlikely]] {
         uint8_t fresh[NONCE_LEN];
         csprng_bytes(fresh, NONCE_LEN);
         hint.apply(fresh);
@@ -963,31 +1255,63 @@ bool StreamAead::seal_into(const UserHintHasher& hint, const uint8_t* plain,
         advance_nonce();
     }
     if (!sub_ok_) return false;
-    static constexpr uint8_t kEmpty = 0;
-    const uint8_t* in_ptr = (len > 0) ? plain : &kEmpty;
-    size_t out_len = 0;
-    if (EVP_AEAD_CTX_seal(&sub_ctx_, dst, &out_len, len + TAG_LEN, ietf_nonce_,
-                          IETF_NONCE_LEN, in_ptr, len, nullptr, 0) != 1 ||
-        out_len != len + TAG_LEN) {
+    direct_ietf_seal_scatter(subkey_, ietf_nonce_, plain, len, dst, dst + len);
+    dst += len + TAG_LEN;
+    return true;
+}
+
+bool StreamAead::seal_frame_into(const UserHintHasher& hint,
+                                 const uint8_t meta32[METADATA_LEN],
+                                 const uint8_t* prefix, size_t prefix_len,
+                                 const uint8_t* payload, size_t payload_len,
+                                 const uint8_t* suffix, size_t suffix_len,
+                                 uint8_t*& dst) noexcept {
+    if (!key_valid_ || dst == nullptr || meta32 == nullptr ||
+        (payload_len > 0 && payload == nullptr)) {
         return false;
     }
-    dst += len + TAG_LEN;
+    if (!has_nonce_) [[unlikely]] {
+        uint8_t fresh[NONCE_LEN];
+        csprng_bytes(fresh, NONCE_LEN);
+        hint.apply(fresh);
+        bind_first_nonce(fresh);
+        std::memcpy(dst, nonce_, NONCE_LEN);
+        dst += NONCE_LEN;
+    } else {
+        advance_nonce();
+    }
+    if (!sub_ok_) return false;
+    direct_ietf_seal_scatter(subkey_, ietf_nonce_, meta32, METADATA_LEN, dst,
+                             dst + METADATA_LEN);
+    dst += METADATA_LEN + TAG_LEN;
+    if (prefix_len > 0) {
+        std::memcpy(dst, prefix, prefix_len);
+        dst += prefix_len;
+    }
+    if (payload_len > 0) {
+        advance_nonce();
+        direct_ietf_seal_scatter(subkey_, ietf_nonce_, payload, payload_len,
+                                 dst, dst + payload_len);
+        dst += payload_len + TAG_LEN;
+    }
+    if (suffix_len > 0) {
+        std::memcpy(dst, suffix, suffix_len);
+        dst += suffix_len;
+    }
     return true;
 }
 
 bool StreamAead::open_next_to(const uint8_t* sealed, size_t sealed_len,
                               uint8_t* plain_out) noexcept {
     if (!has_nonce_ || sealed_len < TAG_LEN || sealed == nullptr) return false;
+    const size_t cipher_len = sealed_len - TAG_LEN;
+    if (cipher_len > 0 && plain_out == nullptr) return false;
     advance_nonce();
     if (!sub_ok_) return false;
-    uint8_t dummy = 0;
-    uint8_t* out_ptr = (sealed_len > TAG_LEN) ? plain_out : &dummy;
-    if (sealed_len > TAG_LEN && out_ptr == nullptr) return false;
-    size_t out_len = 0;
-    return EVP_AEAD_CTX_open(&sub_ctx_, out_ptr, &out_len, sealed_len - TAG_LEN,
-                             ietf_nonce_, IETF_NONCE_LEN, sealed, sealed_len,
-                             nullptr, 0) == 1 &&
-           out_len == sealed_len - TAG_LEN;
+    uint8_t expected_tag[TAG_LEN];
+    std::memcpy(expected_tag, sealed + cipher_len, TAG_LEN);
+    return direct_ietf_open_gather(subkey_, ietf_nonce_, sealed, cipher_len,
+                                   expected_tag, plain_out);
 }
 
 bool StreamAead::open_next_gather(const uint8_t* cipher, size_t cipher_len,
@@ -999,13 +1323,10 @@ bool StreamAead::open_next_gather(const uint8_t* cipher, size_t cipher_len,
     }
     advance_nonce();
     if (!sub_ok_) return false;
-    static constexpr uint8_t kEmpty = 0;
-    uint8_t dummy = 0;
-    const uint8_t* in_ptr = (cipher_len > 0) ? cipher : &kEmpty;
-    uint8_t* out_ptr = (cipher_len > 0) ? plain_out : &dummy;
-    return EVP_AEAD_CTX_open_gather(&sub_ctx_, out_ptr, ietf_nonce_,
-                                    IETF_NONCE_LEN, in_ptr, cipher_len, tag,
-                                    TAG_LEN, nullptr, 0) == 1;
+    uint8_t expected_tag[TAG_LEN];
+    std::memcpy(expected_tag, tag, TAG_LEN);
+    return direct_ietf_open_gather(subkey_, ietf_nonce_, cipher, cipher_len,
+                                   expected_tag, plain_out);
 }
 
 // --------------------------------- Aead -------------------------------------

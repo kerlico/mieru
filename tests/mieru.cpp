@@ -570,6 +570,71 @@ int main() {
             wpool.shutdown();
         }
         assert(done_tasks.load() == 64);
+
+        // 7. 4-way NEON / 8-way AVX2 batch HChaCha20 + PrecomputedSubkeyTag + seal_frame_into parity.
+        uint8_t mkey[KEY_LEN];
+        for (size_t i = 0; i < KEY_LEN; ++i) mkey[i] = uint8_t(i * 19 + 7);
+        uint8_t nonces8[8][16];
+        for (int p = 0; p < 8; ++p) {
+            for (int j = 0; j < 16; ++j) nonces8[p][j] = uint8_t(p * 37 + j * 13 + 3);
+        }
+        uint8_t batch4_lo[4][KEY_LEN]{};
+        uint8_t batch4_hi[4][KEY_LEN]{};
+        uint8_t batch8_all[8][KEY_LEN]{};
+        hchacha20_subkey_batch4(mkey, nonces8, batch4_lo);
+        hchacha20_subkey_batch4(mkey, nonces8 + 4, batch4_hi);
+        hchacha20_subkey_batch8(mkey, nonces8, batch8_all);
+        for (int p = 0; p < 8; ++p) {
+            uint8_t single[KEY_LEN]{};
+            hchacha20_subkey(single, mkey, nonces8[p]);
+            assert(std::memcmp(single, batch8_all[p], KEY_LEN) == 0);
+            const uint8_t* b4 = (p < 4) ? batch4_lo[p] : batch4_hi[p - 4];
+            assert(std::memcmp(single, b4, KEY_LEN) == 0);
+
+            uint8_t full_nonce[NONCE_LEN]{};
+            std::memcpy(full_nonce, nonces8[p], 16);
+            full_nonce[19] = uint8_t(p);
+            PacketSubkeyAead a1(mkey, full_nonce);
+            PacketSubkeyAead a2(PacketSubkeyAead::PrecomputedSubkeyTag{}, single, full_nonce);
+            uint8_t msg[73];
+            for (size_t k = 0; k < sizeof(msg); ++k) msg[k] = uint8_t(k ^ p);
+            uint8_t ct1[73 + TAG_LEN], ct2[73 + TAG_LEN], dec[73];
+            assert(a1.seal_to(msg, sizeof(msg), ct1));
+            assert(a2.seal_to(msg, sizeof(msg), ct2));
+            assert(std::memcmp(ct1, ct2, sizeof(ct1)) == 0);
+            assert(a2.open_to(ct1, sizeof(ct1), dec));
+            assert(std::memcmp(dec, msg, sizeof(msg)) == 0);
+            // Tamper check + empty payload check:
+            ct1[10] ^= 0x01;
+            assert(!a2.open_to(ct1, sizeof(ct1), dec));
+            uint8_t empty_ct[TAG_LEN]{};
+            assert(a2.seal_to(nullptr, 0, empty_ct));
+            assert(a2.open_to(empty_ct, TAG_LEN, nullptr));
+            empty_ct[0] ^= 0x80;
+            assert(!a2.open_to(empty_ct, TAG_LEN, nullptr));
+        }
+
+        UserHintHasher fhint("frame-user");
+        StreamAead fsend(mkey), frecv(mkey);
+        uint8_t meta32[METADATA_LEN]{1, 2, 3, 4};
+        uint8_t pre[5]{9, 9, 9, 9, 9};
+        uint8_t pay[128];
+        for (size_t k = 0; k < sizeof(pay); ++k) pay[k] = uint8_t(k * 5);
+        uint8_t suf[3]{7, 7, 7};
+        uint8_t wire[512]{};
+        uint8_t* wp = wire;
+        assert(fsend.seal_frame_into(fhint, meta32, pre, 5, pay, sizeof(pay), suf, 3, wp));
+        frecv.bind_first_nonce(wire);
+        uint8_t out_meta[METADATA_LEN]{}, out_pay[128]{};
+        // Note: first frame consumes initial nonce for meta32 -> open_to via PacketSubkeyAead, then advance for payload!
+        {
+            PacketSubkeyAead first_pkt(mkey, wire);
+            assert(first_pkt.open_to(wire + NONCE_LEN, METADATA_LEN + TAG_LEN, out_meta));
+            assert(std::memcmp(out_meta, meta32, METADATA_LEN) == 0);
+            assert(frecv.open_next_to(wire + NONCE_LEN + METADATA_LEN + TAG_LEN + 5,
+                                      sizeof(pay) + TAG_LEN, out_pay));
+            assert(std::memcmp(out_pay, pay, sizeof(pay)) == 0);
+        }
     }
 
     std::printf("mieru crypto tests ok\n");
