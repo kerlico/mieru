@@ -2752,9 +2752,14 @@ private:
             if (nfds == 2 && (pfds[1].revents & POLLIN) != 0) {
                 drain_wake_pipe();
             }
+            if (pr > 0 && (pfds[0].revents & POLLNVAL) != 0) {
+                break;
+            }
 
-            // 1. Batch-drain up to 64 incoming UDP packets per wakeup.
-            if (pr > 0 && (pfds[0].revents & POLLIN) != 0) {
+            // 1. Batch-drain up to 64 incoming UDP packets (or socket errors via
+            //    POLLERR/POLLHUP on connected UDP sockets!) per wakeup.
+            if (pr > 0 &&
+                (pfds[0].revents & (POLLIN | POLLERR | POLLHUP)) != 0) {
                 batch_dirty.clear();
 #ifdef __linux__
                 for (size_t i = 0; i < kUdpIoBatchSize; ++i) {
@@ -2837,7 +2842,19 @@ private:
                 const int64_t post_ns = steady_now_ns();
                 std::lock_guard<std::mutex> lock(sessions_mutex_);
                 for (auto& s : due_sessions) {
-                    schedule_session_timer_locked(*s, post_ns);
+                    if (s->is_closed()) {
+                        timer_heap_.cancel(s->timer_token());
+                        continue;
+                    }
+                    if (auto next_dl = s->compute_next_deadline_ns(post_ns)) {
+                        // Enforce >= 1ms monotonic timer progress after firing so
+                        // `poll()` can never enter a 0ms busy-spin loop.
+                        timer_heap_.schedule(
+                            s->timer_token(),
+                            std::max(*next_dl, post_ns + 1'000'000LL));
+                    } else {
+                        timer_heap_.cancel(s->timer_token());
+                    }
                 }
             }
             flush_reactor_tx_queue();
@@ -2923,8 +2940,11 @@ std::optional<int64_t> MieruSession::compute_next_deadline_ns(int64_t now_ns) {
     }
     {
         std::lock_guard<std::mutex> lock(tx_mu_);
-        if (closing_) {
-            best = std::min(best, last_close_progress_ns_ + kCloseDrainStallNs);
+        if (closing_ && !close_req_sent_ && pending_close_req_seq_.has_value() &&
+            flights_.empty() && pending_tx_ == 0) {
+            best = std::min(best, now_ns);
+        } else if (closing_ && close_req_sent_ && flights_.empty()) {
+            best = std::min(best, now_ns);
         }
         if (tlp_armed_ && tlp_deadline_ns_ > 0) {
             best = std::min(best, tlp_deadline_ns_);
@@ -3050,6 +3070,9 @@ bool MieruSession::send_open(uint8_t proto, const uint8_t* payload,
 }
 
 bool MieruSession::send_ack() {
+    unacked_rx_pkts_.store(0, std::memory_order_relaxed);
+    delayed_ack_deadline_ns_.store(0, std::memory_order_relaxed);
+    force_immediate_ack_.store(false, std::memory_order_relaxed);
     if (is_tcp_ || is_closed()) return true;
     if (role_ == Role::Client &&
         !open_resp_received_.load(std::memory_order_acquire)) {
@@ -4062,14 +4085,16 @@ MieruInbound::~MieruInbound() {
             (void)::close(lfd);
         }
     }
+    // Join accept threads BEFORE closing active links so an in-flight `accept()`
+    // can never register a new link after `close_all_links()` has swept.
+    for (auto& t : threads) {
+        if (t.joinable()) t.join();
+    }
     for (auto& ulink : ulinks) {
         if (ulink) ulink->close_link();
     }
     ulinks.clear();
     impl_->state->close_all_links();
-    for (auto& t : threads) {
-        if (t.joinable()) t.join();
-    }
     impl_->state->worker_pool.shutdown();
 }
 
@@ -4167,15 +4192,32 @@ bool MieruInbound::listen(const std::string& address, uint16_t port,
             return false;
         }
 
+        set_nonblocking(fd, true);
         CompactThread acceptor([state, fd, mtu]() {
             while (!state->stopping.load(std::memory_order_acquire)) {
+                struct pollfd lpfd{fd, POLLIN, 0};
+                const int pr = ::poll(&lpfd, 1, 50);
+                if (pr < 0) {
+                    if (errno == EINTR) continue;
+                    break;
+                }
+                if (pr == 0) continue;
+                if ((lpfd.revents & POLLNVAL) != 0) break;
+
                 sockaddr_storage peer_ss{};
                 socklen_t peer_len = sizeof(peer_ss);
                 const int cfd =
                     ::accept(fd, reinterpret_cast<sockaddr*>(&peer_ss), &peer_len);
                 if (cfd < 0) {
                     if (state->stopping.load(std::memory_order_acquire)) break;
-                    if (errno == EINTR) continue;
+                    if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
+                        continue;
+                    }
+                    break;
+                }
+                set_nonblocking(cfd, false);
+                if (state->stopping.load(std::memory_order_acquire)) {
+                    ::close(cfd);
                     break;
                 }
                 set_socket_common(cfd, true);
