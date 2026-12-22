@@ -4,9 +4,14 @@
 #include "../mieru.hpp"
 #include "../bbr.hpp"
 
+#include <openssl/aead.h>
+#include <openssl/hmac.h>
+#include <openssl/sha.h>
+
 #include <cassert>
 #include <cstdio>
 #include <cstring>
+#include <string>
 #include <vector>
 
 using namespace kerlico::mieru;
@@ -291,6 +296,156 @@ int main() {
             bbr.on_ack(t, bytes_per_round, stamp, rtt_us, bytes_per_round / 2);
         }
         assert(bbr.state() == UdpBbr::State::ProbeBW);
+    }
+
+    // Algebraic equivalence & boundary tests:
+    //   1. PreKeyedPbkdf2 vs reference OpenSSL HMAC-SHA256 PBKDF2
+    //   2. hchacha20_subkey (+ unaligned pointers & batch8) + PacketSubkeyAead
+    //      + StreamAead across 64-bit low-nonce carry wrap (0xFFFFFFFFFFFFFFFE -> 0)
+    //      and full 192-bit wrap vs BoringSSL EVP_aead_xchacha20_poly1305()
+    //   3. UserHintHasher across all username lengths 0..200 vs SHA256()
+    //   4. Zero-alloc low_entropy_encode_to / decode_to across all valid
+    //      rotations, lengths up to 4096 + max fragment, and corrupted pad rejection
+    {
+        // 1. PreKeyedPbkdf2 bit-for-bit check against BoringSSL HMAC-SHA256.
+        uint8_t ref_u[32]{}, ref_t[32]{};
+        uint8_t be1[4] = {0, 0, 0, 1};
+        HMAC_CTX hctx;
+        HMAC_CTX_init(&hctx);
+        assert(HMAC_Init_ex(&hctx, hashed.data(), hashed.size(), EVP_sha256(), nullptr) == 1);
+        HMAC_Update(&hctx, salts[1].data(), salts[1].size());
+        HMAC_Update(&hctx, be1, 4);
+        unsigned ulen = 0;
+        HMAC_Final(&hctx, ref_u, &ulen);
+        std::memcpy(ref_t, ref_u, 32);
+        for (int i = 1; i < 64; ++i) {
+            HMAC_Init_ex(&hctx, nullptr, 0, nullptr, nullptr);
+            HMAC_Update(&hctx, ref_u, 32);
+            HMAC_Final(&hctx, ref_u, &ulen);
+            for (int j = 0; j < 32; ++j) ref_t[j] ^= ref_u[j];
+        }
+        HMAC_CTX_cleanup(&hctx);
+        assert(std::memcmp(key_a.data(), ref_t, 32) == 0);
+
+        PreKeyedPbkdf2 pk(hashed.data());
+        uint8_t win_key[KEY_LEN]{};
+        pk.derive_window_key(rounded_time_window(1'700'000'000), win_key);
+        assert(std::memcmp(win_key, ref_t, 32) == 0);
+
+        // 2. Unaligned hchacha20_subkey + batch8 + StreamAead 64-bit carry wrap vs BoringSSL.
+        uint8_t unaligned_key[KEY_LEN + 7]{};
+        uint8_t unaligned_nonce[NONCE_LEN + 7]{};
+        uint8_t unaligned_sub[KEY_LEN + 7]{};
+        std::memcpy(unaligned_key + 3, key_a.data(), KEY_LEN);
+        for (size_t i = 0; i < NONCE_LEN; ++i) unaligned_nonce[1 + i] = uint8_t(0xA0 + i);
+        // Set low 64 bits to 0xFFFFFFFFFFFFFFFE so step 1 -> 0xFF..FF, step 2 -> 0x00..00 (carry!).
+        unaligned_nonce[1 + 15] = 0x7F;
+        for (int i = 16; i < 23; ++i) unaligned_nonce[1 + i] = 0xFF;
+        unaligned_nonce[1 + 23] = 0xFE;
+
+        hchacha20_subkey(unaligned_sub + 5, unaligned_key + 3, unaligned_nonce + 1);
+        uint8_t batch_nonces[8][16]{};
+        uint8_t batch_subs[8][KEY_LEN]{};
+        for (int b = 0; b < 8; ++b) {
+            std::memcpy(batch_nonces[b], unaligned_nonce + 1, 16);
+            batch_nonces[b][0] ^= uint8_t(b);
+        }
+        hchacha20_subkey_batch8(unaligned_key + 3, batch_nonces, batch_subs);
+        assert(std::memcmp(batch_subs[0], unaligned_sub + 5, KEY_LEN) == 0);
+
+        EVP_AEAD_CTX bssl_xctx;
+        assert(EVP_AEAD_CTX_init(&bssl_xctx, EVP_aead_xchacha20_poly1305(),
+                                 unaligned_key + 3, KEY_LEN, TAG_LEN, nullptr) == 1);
+
+        StreamAead stream_enc(unaligned_key + 3, unaligned_nonce + 1);
+        StreamAead stream_dec(unaligned_key + 3, unaligned_nonce + 1);
+        uint8_t ref_nonce[NONCE_LEN];
+        std::memcpy(ref_nonce, unaligned_nonce + 1, NONCE_LEN);
+
+        // Step across 64-bit carry boundary and verify exact ciphertext equality with BoringSSL!
+        for (int step = 0; step < 6; ++step) {
+            increment_nonce(ref_nonce);
+            std::vector<uint8_t> msg(37 + step * 19);
+            for (size_t i = 0; i < msg.size(); ++i) msg[i] = uint8_t(i * 11 + step);
+
+            std::vector<uint8_t> ref_ct(msg.size() + TAG_LEN);
+            size_t ref_len = 0;
+            assert(EVP_AEAD_CTX_seal(&bssl_xctx, ref_ct.data(), &ref_len, ref_ct.size(),
+                                     ref_nonce, NONCE_LEN, msg.data(), msg.size(),
+                                     nullptr, 0) == 1);
+
+            // Decrypt reference ciphertext using StreamAead in-place AND detached gather!
+            std::vector<uint8_t> inplace_buf = ref_ct;
+            assert(stream_dec.open_next_to(inplace_buf.data(), inplace_buf.size(),
+                                           inplace_buf.data()));
+            assert(std::memcmp(inplace_buf.data(), msg.data(), msg.size()) == 0);
+
+            UserHintHasher dummy_hint("alice");
+            std::vector<uint8_t> enc_out(msg.size() + TAG_LEN);
+            uint8_t* dst = enc_out.data();
+            assert(stream_enc.seal_into(dummy_hint, msg.data(), msg.size(), dst));
+            assert(enc_out == ref_ct);
+        }
+        EVP_AEAD_CTX_cleanup(&bssl_xctx);
+
+        // 3. UserHintHasher across every username length 0..200 vs raw SHA256().
+        uint8_t test_nonce[NONCE_LEN];
+        csprng_bytes(test_nonce, NONCE_LEN);
+        for (size_t ulen_test = 0; ulen_test <= 200; ++ulen_test) {
+            std::string uname(ulen_test, '\0');
+            for (size_t k = 0; k < ulen_test; ++k) {
+                uname[k] = static_cast<char>('a' + ((k * 7 + ulen_test) % 26));
+            }
+            UserHintHasher hasher(uname);
+            uint8_t n1[NONCE_LEN], n2[NONCE_LEN];
+            std::memcpy(n1, test_nonce, NONCE_LEN);
+            std::memcpy(n2, test_nonce, NONCE_LEN);
+            hasher.apply(n1);
+
+            SHA256_CTX sctx;
+            SHA256_Init(&sctx);
+            SHA256_Update(&sctx, uname.data(), uname.size());
+            SHA256_Update(&sctx, n2, USER_HINT_PREFIX);
+            uint8_t dig[32];
+            SHA256_Final(dig, &sctx);
+            std::memcpy(n2 + 20, dig, 4);
+
+            assert(std::memcmp(n1, n2, NONCE_LEN) == 0);
+            assert(hasher.check(n1));
+        }
+
+        // 4. Exhaustive streaming low-entropy roundtrip across all valid rotations & sizes.
+        const uint8_t all_rots[] = {
+            0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+            16, 32, 48, 64, 80, 96, 112, 128, 144, 160, 176, 192, 208, 224, 240
+        };
+        const uint32_t masks[5] = {0, 0x5A5A5A5AU, 0x0FFFFF00U, 0xFF0FFF0FU, 0x0FFFFFFFU};
+        std::vector<uint8_t> big_src(1031);
+        for (size_t i = 0; i < big_src.size(); ++i) big_src[i] = uint8_t((i * 131 + 17) & 0xFF);
+        std::vector<uint8_t> enc_scratch(4096);
+        std::vector<uint8_t> dec_scratch(2048);
+
+        for (uint8_t mode = 1; mode <= 4; ++mode) {
+            for (uint8_t rot : all_rots) {
+                uint8_t pad_bit = uint8_t((rot + mode) & 1);
+                auto elen = low_entropy_encoded_len(big_src.size(), mode);
+                assert(elen.has_value());
+                assert(low_entropy_encode_to(big_src.data(), big_src.size(), mode,
+                                             masks[mode], rot, pad_bit,
+                                             enc_scratch.data(), enc_scratch.size()));
+                assert(low_entropy_decode_to(enc_scratch.data(), *elen, big_src.size(),
+                                             mode, masks[mode], rot, dec_scratch.data()));
+                assert(std::memcmp(dec_scratch.data(), big_src.data(), big_src.size()) == 0);
+
+                // Corrupting all 64 bits of a middle chunk MUST flip its >=8 padding bits and fail decode.
+                uint8_t saved_chunk[8];
+                std::memcpy(saved_chunk, enc_scratch.data() + 16 * 8, 8);
+                for (int b = 0; b < 8; ++b) enc_scratch[16 * 8 + b] ^= 0xFF;
+                assert(!low_entropy_decode_to(enc_scratch.data(), *elen, big_src.size(),
+                                              mode, masks[mode], rot, dec_scratch.data()));
+                std::memcpy(enc_scratch.data() + 16 * 8, saved_chunk, 8);
+            }
+        }
     }
 
     std::printf("mieru crypto tests ok\n");

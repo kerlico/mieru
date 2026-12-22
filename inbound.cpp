@@ -778,8 +778,8 @@ public:
     bool send_ack();
     bool write_app(const uint8_t* data, size_t len);
     void close_write_local();
-    void close_session(bool send_request);
-    void finalize_close_session();
+    void close_session(bool send_request, bool discard_unread = true);
+    void finalize_close_session(bool discard_unread = true);
     void mark_link_dead();
 
     void on_segment(const UnifiedMeta& meta, const uint8_t* payload, size_t payload_len);
@@ -2210,7 +2210,7 @@ void MieruSession::close_write_local() {
     }
 }
 
-void MieruSession::finalize_close_session() {
+void MieruSession::finalize_close_session(bool discard_unread) {
     {
         std::lock_guard<std::mutex> lock(mutex_);
         remote_eof_ = true;
@@ -2220,7 +2220,9 @@ void MieruSession::finalize_close_session() {
         inflight_bytes_ = 0;
         held_.clear();
         held_bytes_ = 0;
-        pipe_.clear_and_release();
+        if (discard_unread || aborted_) {
+            pipe_.clear_and_release();
+        }
     }
     cv_.notify_all();
     send_cv_.notify_all();
@@ -2232,7 +2234,7 @@ void MieruSession::finalize_close_session() {
     }
 }
 
-void MieruSession::close_session(bool send_request) {
+void MieruSession::close_session(bool send_request, bool discard_unread) {
     if (!is_tcp_ && send_request) {
         // UDP graceful close (enfein/mieru#332 / bc0d46c5):
         // Keep the session in CLOSING state so all unacknowledged in-flight data
@@ -2299,7 +2301,7 @@ void MieruSession::close_session(bool send_request) {
     if (do_send) {
         emit_segment(m::CloseSessionRequest, seq, 0, nullptr, 0, false);
     }
-    finalize_close_session();
+    finalize_close_session(discard_unread);
 }
 
 void MieruSession::mark_link_dead() {
@@ -2377,7 +2379,7 @@ void MieruSession::on_segment(const UnifiedMeta& meta, const uint8_t* payload,
             send_cv_.notify_all();
             pipe_space_cv_.notify_all();
             if (both_closed) {
-                close_session(true);
+                close_session(true, /*discard_unread=*/false);
             }
         } else if (need_gap_ack) {
             send_ack();
@@ -2392,7 +2394,7 @@ void MieruSession::on_segment(const UnifiedMeta& meta, const uint8_t* payload,
             should_finalize = close_req_sent_;
         }
         if (should_finalize) {
-            finalize_close_session();
+            finalize_close_session(/*discard_unread=*/false);
         }
         return;
     }
@@ -2495,7 +2497,7 @@ void MieruSession::on_segment(const UnifiedMeta& meta, const uint8_t* payload,
             cv_.notify_all();
             pipe_space_cv_.notify_all();
             if (both_closed) {
-                close_session(true);
+                close_session(true, /*discard_unread=*/false);
             }
         } else if (trigger_ack) {
             send_ack();

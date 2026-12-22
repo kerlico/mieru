@@ -2,25 +2,92 @@
 
 #include <openssl/aead.h>
 #include <openssl/hmac.h>
+#include <openssl/rand.h>
 #include <openssl/sha.h>
 
-#if defined(__BMI2__) && (defined(__x86_64__) || defined(_M_X64))
+#if defined(__aarch64__) || defined(_M_ARM64)
+#include <arm_neon.h>
+#elif defined(__x86_64__) || defined(_M_X64)
+#include <cpuid.h>
 #include <immintrin.h>
 #endif
 
 #include <algorithm>
+#include <array>
 
 namespace kerlico::mieru {
 
 namespace {
 
-// Standard PBKDF2-HMAC-SHA256: U1 = HMAC(P, salt || BE32(block)),
-// Ui = HMAC(P, U(i-1)); T = U1 ^ U2 ^ ... ^ U(iterations).
-// Reuses a single keyed HMAC_CTX across all 64 iterations so ipad/opad SHA-256
-// states are computed once instead of 64 times.
-void pbkdf2_hmac_sha256(const uint8_t* password, size_t password_len,
-                        const uint8_t* salt, size_t salt_len, uint64_t iterations,
-                        size_t out_len, uint8_t* out) {
+constexpr uint32_t kSha256Iv[8] = {
+    0x6a09e667UL, 0xbb67ae85UL, 0x3c6ef372UL, 0xa54ff53aUL,
+    0x510e527fUL, 0x9b05688cUL, 0x1f83d9abUL, 0x5be0cd19UL,
+};
+
+constexpr uint32_t kChaChaSigma[4] = {
+    0x61707865U, 0x3320646eU, 0x79622d32U, 0x6b206574U,
+};
+
+inline uint32_t load_le32(const uint8_t* p) noexcept {
+    uint32_t v = 0;
+    std::memcpy(&v, p, sizeof(v));
+#if __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+    v = __builtin_bswap32(v);
+#endif
+    return v;
+}
+
+inline void store_le32(uint8_t* p, uint32_t v) noexcept {
+#if __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+    v = __builtin_bswap32(v);
+#endif
+    std::memcpy(p, &v, sizeof(v));
+}
+
+inline uint32_t load_be32(const uint8_t* p) noexcept {
+    uint32_t v = 0;
+    std::memcpy(&v, p, sizeof(v));
+#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    v = __builtin_bswap32(v);
+#endif
+    return v;
+}
+
+inline void store_be32(uint8_t* p, uint32_t v) noexcept {
+#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    v = __builtin_bswap32(v);
+#endif
+    std::memcpy(p, &v, sizeof(v));
+}
+
+inline uint64_t load_be64(const uint8_t* p) noexcept {
+    uint64_t v = 0;
+    std::memcpy(&v, p, sizeof(v));
+#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    v = __builtin_bswap64(v);
+#endif
+    return v;
+}
+
+inline void store_be64(uint8_t* p, uint64_t v) noexcept {
+#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    v = __builtin_bswap64(v);
+#endif
+    std::memcpy(p, &v, sizeof(v));
+}
+
+inline uint32_t rotl32(uint32_t v, unsigned s) noexcept {
+    return (s == 0) ? v : ((v << s) | (v >> (32 - s)));
+}
+
+inline uint32_t rotr32(uint32_t v, unsigned s) noexcept {
+    return (s == 0) ? v : ((v >> s) | (v << (32 - s)));
+}
+
+// Generic fallback PBKDF2-HMAC-SHA256 for non-32-byte inputs.
+void pbkdf2_hmac_sha256_generic(const uint8_t* password, size_t password_len,
+                                const uint8_t* salt, size_t salt_len,
+                                uint64_t iterations, size_t out_len, uint8_t* out) {
     if (out_len == 0) return;
     static constexpr uint8_t kEmptyKey = 0;
     const uint8_t* key_ptr = (password != nullptr) ? password : &kEmptyKey;
@@ -43,12 +110,8 @@ void pbkdf2_hmac_sha256(const uint8_t* password, size_t password_len,
         if (block_index > 1) {
             HMAC_Init_ex(&ctx, nullptr, 0, nullptr, nullptr);
         }
-        const uint8_t be_block[4] = {
-            static_cast<uint8_t>(block_index >> 24),
-            static_cast<uint8_t>(block_index >> 16),
-            static_cast<uint8_t>(block_index >> 8),
-            static_cast<uint8_t>(block_index),
-        };
+        uint8_t be_block[4];
+        store_be32(be_block, block_index);
         if (salt_len > 0 && salt != nullptr) {
             HMAC_Update(&ctx, salt, salt_len);
         }
@@ -80,9 +143,167 @@ void pbkdf2_hmac_sha256(const uint8_t* password, size_t password_len,
     }
 }
 
+[[maybe_unused]] void hchacha20_scalar(uint8_t out[KEY_LEN],
+                                       const uint8_t key[KEY_LEN],
+                                       const uint8_t nonce16[16]) noexcept {
+    uint32_t x[16] = {
+        kChaChaSigma[0], kChaChaSigma[1], kChaChaSigma[2], kChaChaSigma[3],
+        load_le32(key + 0), load_le32(key + 4), load_le32(key + 8), load_le32(key + 12),
+        load_le32(key + 16), load_le32(key + 20), load_le32(key + 24), load_le32(key + 28),
+        load_le32(nonce16 + 0), load_le32(nonce16 + 4), load_le32(nonce16 + 8), load_le32(nonce16 + 12),
+    };
+    auto qr = [&](int a, int b, int c, int d) noexcept {
+        x[a] += x[b]; x[d] = rotl32(x[d] ^ x[a], 16);
+        x[c] += x[d]; x[b] = rotl32(x[b] ^ x[c], 12);
+        x[a] += x[b]; x[d] = rotl32(x[d] ^ x[a], 8);
+        x[c] += x[d]; x[b] = rotl32(x[b] ^ x[c], 7);
+    };
+    for (int i = 0; i < 10; ++i) {
+        qr(0, 4, 8, 12);
+        qr(1, 5, 9, 13);
+        qr(2, 6, 10, 14);
+        qr(3, 7, 11, 15);
+        qr(0, 5, 10, 15);
+        qr(1, 6, 11, 12);
+        qr(2, 7, 8, 13);
+        qr(3, 4, 9, 14);
+    }
+    for (int i = 0; i < 4; ++i) store_le32(out + 4 * i, x[i]);
+    for (int i = 0; i < 4; ++i) store_le32(out + 16 + 4 * i, x[12 + i]);
+}
+
+#if defined(__x86_64__) || defined(_M_X64)
+
+__attribute__((target("avx2")))
+void hchacha20_avx2_x8(const uint8_t key[KEY_LEN], const uint8_t nonces16[8][16],
+                       uint8_t out_subkeys[8][KEY_LEN]) noexcept {
+    __m256i x[16];
+    x[0] = _mm256_set1_epi32(static_cast<int>(kChaChaSigma[0]));
+    x[1] = _mm256_set1_epi32(static_cast<int>(kChaChaSigma[1]));
+    x[2] = _mm256_set1_epi32(static_cast<int>(kChaChaSigma[2]));
+    x[3] = _mm256_set1_epi32(static_cast<int>(kChaChaSigma[3]));
+    for (int w = 0; w < 8; ++w) {
+        x[4 + w] = _mm256_set1_epi32(static_cast<int>(load_le32(key + w * 4)));
+    }
+    for (int nw = 0; nw < 4; ++nw) {
+        alignas(32) int32_t lane[8];
+        for (int p = 0; p < 8; ++p) {
+            lane[p] = static_cast<int32_t>(load_le32(nonces16[p] + nw * 4));
+        }
+        x[12 + nw] = _mm256_load_si256(reinterpret_cast<const __m256i*>(lane));
+    }
+
+    const __m256i rot16_mask = _mm256_set_epi8(
+        13, 12, 15, 14, 9, 8, 11, 10, 5, 4, 7, 6, 1, 0, 3, 2,
+        13, 12, 15, 14, 9, 8, 11, 10, 5, 4, 7, 6, 1, 0, 3, 2);
+    const __m256i rot8_mask = _mm256_set_epi8(
+        14, 13, 12, 15, 10, 9, 8, 11, 6, 5, 4, 7, 2, 1, 0, 3,
+        14, 13, 12, 15, 10, 9, 8, 11, 6, 5, 4, 7, 2, 1, 0, 3);
+
+    auto qr = [&](int a, int b, int c, int d) noexcept {
+        x[a] = _mm256_add_epi32(x[a], x[b]);
+        x[d] = _mm256_shuffle_epi8(_mm256_xor_si256(x[d], x[a]), rot16_mask);
+
+        x[c] = _mm256_add_epi32(x[c], x[d]);
+        __m256i t12 = _mm256_xor_si256(x[b], x[c]);
+        x[b] = _mm256_or_si256(_mm256_slli_epi32(t12, 12), _mm256_srli_epi32(t12, 20));
+
+        x[a] = _mm256_add_epi32(x[a], x[b]);
+        x[d] = _mm256_shuffle_epi8(_mm256_xor_si256(x[d], x[a]), rot8_mask);
+
+        x[c] = _mm256_add_epi32(x[c], x[d]);
+        __m256i t7 = _mm256_xor_si256(x[b], x[c]);
+        x[b] = _mm256_or_si256(_mm256_slli_epi32(t7, 7), _mm256_srli_epi32(t7, 25));
+    };
+
+    for (int i = 0; i < 10; ++i) {
+        qr(0, 4, 8, 12);
+        qr(1, 5, 9, 13);
+        qr(2, 6, 10, 14);
+        qr(3, 7, 11, 15);
+        qr(0, 5, 10, 15);
+        qr(1, 6, 11, 12);
+        qr(2, 7, 8, 13);
+        qr(3, 4, 9, 14);
+    }
+
+    alignas(32) uint32_t words[8][8];
+    for (int w = 0; w < 4; ++w) {
+        alignas(32) uint32_t col0[8], col3[8];
+        _mm256_store_si256(reinterpret_cast<__m256i*>(col0), x[w]);
+        _mm256_store_si256(reinterpret_cast<__m256i*>(col3), x[12 + w]);
+        for (int p = 0; p < 8; ++p) {
+            words[p][w] = col0[p];
+            words[p][4 + w] = col3[p];
+        }
+    }
+    for (int p = 0; p < 8; ++p) {
+        std::memcpy(out_subkeys[p], words[p], KEY_LEN);
+    }
+}
+
+bool cpu_has_avx2() noexcept {
+    static const bool supported = []() noexcept {
+        unsigned eax = 0, ebx = 0, ecx = 0, edx = 0;
+        if (!__get_cpuid_count(7, 0, &eax, &ebx, &ecx, &edx)) return false;
+        return (ebx & (1u << 5)) != 0;  // AVX2
+    }();
+    return supported;
+}
+
+// Fast hardware BMI2 detection: returns true ONLY when BMI2 is present AND not
+// microcoded AMD Family 0x17 (Zen 1 / Zen 2 where PDEP/PEXT takes 18 cycles).
+bool cpu_has_fast_bmi2() noexcept {
+    static const bool supported = []() noexcept {
+        unsigned eax = 0, ebx = 0, ecx = 0, edx = 0;
+        if (!__get_cpuid_count(7, 0, &eax, &ebx, &ecx, &edx)) return false;
+        if ((ebx & (1u << 8)) == 0) return false;  // BMI2 bit
+
+        unsigned max_leaf = 0, v_ebx = 0, v_ecx = 0, v_edx = 0;
+        if (__get_cpuid(0, &max_leaf, &v_ebx, &v_ecx, &v_edx)) {
+            // "AuthenticAMD": ebx=0x68747541, edx=0x69746e65, ecx=0x444d4163
+            if (v_ebx == 0x68747541u && v_edx == 0x69746e65u && v_ecx == 0x444d4163u) {
+                unsigned f_eax = 0, f_ebx = 0, f_ecx = 0, f_edx = 0;
+                if (__get_cpuid(1, &f_eax, &f_ebx, &f_ecx, &f_edx)) {
+                    unsigned base_fam = (f_eax >> 8) & 0x0Fu;
+                    unsigned ext_fam = (f_eax >> 20) & 0xFFu;
+                    unsigned fam = (base_fam == 0x0Fu) ? (base_fam + ext_fam) : base_fam;
+                    if (fam <= 0x17u) return false;  // Pre-Zen3 microcoded BMI2
+                }
+            }
+        }
+        return true;
+    }();
+    return supported;
+}
+
+#endif  // x86_64
+
+// Thread-local 4 KiB CSPRNG cache refilled from BoringSSL RAND_bytes.
+struct ThreadCsprngPool {
+    static constexpr size_t kPoolBytes = 4096;
+    alignas(16) uint8_t buf[kPoolBytes]{};
+    size_t pos{kPoolBytes};
+
+    void next(uint8_t* out, size_t len) noexcept {
+        if (len > 256) {
+            RAND_bytes(out, len);
+            return;
+        }
+        if (kPoolBytes - pos < len) {
+            RAND_bytes(buf, kPoolBytes);
+            pos = 0;
+        }
+        std::memcpy(out, buf + pos, len);
+        pos += len;
+    }
+};
+
+// ---------------- Low-Entropy Period-32 Orbit & Parallel Prefix SIMD --------
+
 constexpr size_t kLowChunk = 8;
 
-std::optional<size_t> low_source_bytes(uint8_t mode) {
+std::optional<size_t> low_source_bytes(uint8_t mode) noexcept {
     switch (mode) {
         case 1: return 4;
         case 2: return 5;
@@ -92,7 +313,7 @@ std::optional<size_t> low_source_bytes(uint8_t mode) {
     }
 }
 
-std::optional<uint32_t> low_half_ones(uint8_t mode) {
+std::optional<uint32_t> low_half_ones(uint8_t mode) noexcept {
     switch (mode) {
         case 1: return 16;
         case 2: return 20;
@@ -102,7 +323,7 @@ std::optional<uint32_t> low_half_ones(uint8_t mode) {
     }
 }
 
-bool low_valid_rotation(uint8_t rotation) {
+bool low_valid_rotation(uint8_t rotation) noexcept {
     return rotation == 0 || (rotation >= 1 && rotation <= 15) ||
            (rotation >= 16 && rotation <= 240 && (rotation % 16) == 0);
 }
@@ -111,39 +332,107 @@ uint32_t popcount32(uint32_t x) noexcept {
     return static_cast<uint32_t>(__builtin_popcount(x));
 }
 
-uint64_t rotr64(uint64_t v, uint32_t s) {
-    s %= 64;
-    return s == 0 ? v : ((v >> s) | (v << (64 - s)));
-}
-
-uint64_t rotl64(uint64_t v, uint32_t s) {
-    s %= 64;
-    return s == 0 ? v : ((v << s) | (v >> (64 - s)));
-}
-
-std::optional<uint64_t> low_chunk_mask(uint64_t initial, uint8_t rotation, size_t index) {
-    if (!low_valid_rotation(rotation)) return std::nullopt;
-    if (rotation == 0 || index == 0) return initial;
-    uint32_t steps = static_cast<uint32_t>(index % 64);
-    if (rotation <= 15) {
-        return rotr64(initial, steps * static_cast<uint32_t>(rotation));
-    }
-    return rotl64(initial, steps * static_cast<uint32_t>(rotation / 16));
-}
-
-uint64_t repeat_u32(uint32_t v) {
+uint64_t repeat_u32(uint32_t v) noexcept {
     return (static_cast<uint64_t>(v) << 32) | static_cast<uint64_t>(v);
 }
 
-uint64_t low_bits(size_t n) {
+uint64_t low_bits64(size_t n) noexcept {
     if (n >= 64) return ~uint64_t(0);
     return (uint64_t(1) << n) - 1;
 }
 
-uint64_t pdep64(uint64_t source, uint64_t mask) noexcept {
-#if defined(__BMI2__) && (defined(__x86_64__) || defined(_M_X64))
-    return _pdep_u64(source, mask);
-#else
+// Computes the 32-bit half-mask for chunk `index` under the period-32 theorem:
+//   rot64(H || H, s) == rot32(H, s % 32) || rot32(H, s % 32).
+uint32_t low_half_mask_at(uint32_t initial_half, uint8_t rotation, size_t index) noexcept {
+    if (rotation == 0 || index == 0) return initial_half;
+    const unsigned steps = static_cast<unsigned>(index & 31u);
+    if (rotation <= 15) {
+        const unsigned r = (steps * static_cast<unsigned>(rotation)) & 31u;
+        return rotr32(initial_half, r);
+    }
+    const unsigned r = (steps * static_cast<unsigned>(rotation / 16)) & 31u;
+    return rotl32(initial_half, r);
+}
+
+// Power-of-2 orbit period P in {1, 2, 4, 8, 16, 32} for `rotation`.
+size_t low_orbit_period(uint8_t rotation) noexcept {
+    if (rotation == 0) return 1;
+    const unsigned delta =
+        (rotation <= 15) ? static_cast<unsigned>(rotation)
+                         : static_cast<unsigned>(rotation / 16);
+    const unsigned step_mod32 = delta & 31u;
+    if (step_mod32 == 0) return 1;
+    const unsigned gcd_pow2 = 1u << static_cast<unsigned>(__builtin_ctz(step_mod32));
+    return 32u / gcd_pow2;
+}
+
+// Hacker's Delight §7-4 5-stage parallel prefix plan for 32-bit compress/expand.
+// Since (A \ V) and (V >> s) are strictly disjoint at every stage, `emv[i] = mv[i] >> s`
+// gives the exact bijection inverse `u = x & emv[i]; x = (x ^ u) | (u << s)`.
+struct HalfMaskPlan {
+    uint32_t mask;
+    uint32_t mv[5];
+    uint32_t emv[5];
+};
+
+HalfMaskPlan make_half_mask_plan(uint32_t m) noexcept {
+    HalfMaskPlan p{};
+    p.mask = m;
+    uint32_t mk = (~m) << 1;
+    for (int i = 0; i < 5; ++i) {
+        uint32_t mp = mk ^ (mk << 1);
+        mp ^= (mp << 2);
+        mp ^= (mp << 4);
+        mp ^= (mp << 8);
+        mp ^= (mp << 16);
+        uint32_t mv = mp & m;
+        const unsigned shift = 1u << i;
+        p.mv[i] = mv;
+        p.emv[i] = mv >> shift;
+        m = (m ^ mv) | p.emv[i];
+        mk &= ~mp;
+    }
+    return p;
+}
+
+inline uint32_t pext32_plan(uint32_t x, const HalfMaskPlan& p) noexcept {
+    x &= p.mask;
+    uint32_t t;
+    t = x & p.mv[0]; x = (x ^ t) | (t >> 1);
+    t = x & p.mv[1]; x = (x ^ t) | (t >> 2);
+    t = x & p.mv[2]; x = (x ^ t) | (t >> 4);
+    t = x & p.mv[3]; x = (x ^ t) | (t >> 8);
+    t = x & p.mv[4]; x = (x ^ t) | (t >> 16);
+    return x;
+}
+
+inline uint32_t pdep32_plan(uint32_t x, const HalfMaskPlan& p) noexcept {
+    uint32_t u;
+    u = x & p.emv[4]; x = (x ^ u) | (u << 16);
+    u = x & p.emv[3]; x = (x ^ u) | (u << 8);
+    u = x & p.emv[2]; x = (x ^ u) | (u << 4);
+    u = x & p.emv[1]; x = (x ^ u) | (u << 2);
+    u = x & p.emv[0]; x = (x ^ u) | (u << 1);
+    return x & p.mask;
+}
+
+inline uint64_t pdep64_plan_pair(uint64_t source, const HalfMaskPlan& p,
+                                 unsigned w_half) noexcept {
+    const uint32_t half_mask = (1u << w_half) - 1u;
+    const uint32_t lo = pdep32_plan(static_cast<uint32_t>(source) & half_mask, p);
+    const uint32_t hi = pdep32_plan(static_cast<uint32_t>(source >> w_half) & half_mask, p);
+    return (static_cast<uint64_t>(hi) << 32) | static_cast<uint64_t>(lo);
+}
+
+inline uint64_t pext64_plan_pair(uint64_t value, const HalfMaskPlan& p,
+                                 unsigned w_half) noexcept {
+    const uint32_t lo = pext32_plan(static_cast<uint32_t>(value), p);
+    const uint32_t hi = pext32_plan(static_cast<uint32_t>(value >> 32), p);
+    return (static_cast<uint64_t>(hi) << w_half) | static_cast<uint64_t>(lo);
+}
+
+// Scalar 64-bit pdep used ONLY for the single partial tail chunk (`take < width`).
+uint64_t pdep64_tail(uint64_t source, uint64_t mask) noexcept {
     uint64_t result = 0;
     while (mask != 0 && source != 0) {
         unsigned bit = static_cast<unsigned>(__builtin_ctzll(mask));
@@ -152,36 +441,191 @@ uint64_t pdep64(uint64_t source, uint64_t mask) noexcept {
         mask &= (mask - 1ULL);
     }
     return result;
-#endif
 }
 
-uint64_t pext64(uint64_t value, uint64_t mask) noexcept {
-#if defined(__BMI2__) && (defined(__x86_64__) || defined(_M_X64))
-    return _pext_u64(value, mask);
-#else
-    uint64_t result = 0;
-    unsigned out_pos = 0;
-    while (mask != 0) {
-        unsigned bit = static_cast<unsigned>(__builtin_ctzll(mask));
-        result |= ((value >> bit) & 1ULL) << out_pos;
-        ++out_pos;
-        mask &= (mask - 1ULL);
+inline uint64_t load_source_width(const uint8_t* p, size_t width) noexcept {
+    switch (width) {
+        case 4:
+            return static_cast<uint64_t>(load_be32(p));
+        case 5:
+            return (static_cast<uint64_t>(load_be32(p)) << 8) | p[4];
+        case 6:
+            return (static_cast<uint64_t>(load_be32(p)) << 16) |
+                   (static_cast<uint64_t>(p[4]) << 8) | p[5];
+        case 7:
+            return (static_cast<uint64_t>(load_be32(p)) << 24) |
+                   (static_cast<uint64_t>(p[4]) << 16) |
+                   (static_cast<uint64_t>(p[5]) << 8) | p[6];
+        default: {
+            uint8_t scratch[kLowChunk]{};
+            std::memcpy(scratch + (kLowChunk - width), p, width);
+            return load_be64(scratch);
+        }
     }
-    return result;
-#endif
 }
 
-uint64_t load_be64(const uint8_t* p) {
-    return (uint64_t(p[0]) << 56) | (uint64_t(p[1]) << 48) | (uint64_t(p[2]) << 40) |
-           (uint64_t(p[3]) << 32) | (uint64_t(p[4]) << 24) | (uint64_t(p[5]) << 16) |
-           (uint64_t(p[6]) << 8) | uint64_t(p[7]);
+inline void store_source_width(uint8_t* p, uint64_t v, size_t width) noexcept {
+    switch (width) {
+        case 4:
+            store_be32(p, static_cast<uint32_t>(v));
+            return;
+        case 5:
+            store_be32(p, static_cast<uint32_t>(v >> 8));
+            p[4] = static_cast<uint8_t>(v);
+            return;
+        case 6:
+            store_be32(p, static_cast<uint32_t>(v >> 16));
+            p[4] = static_cast<uint8_t>(v >> 8);
+            p[5] = static_cast<uint8_t>(v);
+            return;
+        case 7:
+            store_be32(p, static_cast<uint32_t>(v >> 24));
+            p[4] = static_cast<uint8_t>(v >> 16);
+            p[5] = static_cast<uint8_t>(v >> 8);
+            p[6] = static_cast<uint8_t>(v);
+            return;
+        default: {
+            uint8_t scratch[kLowChunk];
+            store_be64(scratch, v);
+            std::memcpy(p, scratch + (kLowChunk - width), width);
+            return;
+        }
+    }
 }
 
-void store_be64(uint8_t* p, uint64_t v) {
-    for (int i = 0; i < 8; ++i) p[i] = static_cast<uint8_t>(v >> (56 - i * 8));
+#if defined(__x86_64__) || defined(_M_X64)
+
+__attribute__((target("bmi2")))
+void low_encode_full_bmi2(const uint8_t* src, uint8_t* out, size_t full_chunks,
+                          size_t width, uint32_t half_mask, uint8_t rotation,
+                          uint64_t pad_fill) noexcept {
+    for (size_t i = 0; i < full_chunks; ++i) {
+        const uint64_t mask = repeat_u32(low_half_mask_at(half_mask, rotation, i));
+        const uint64_t source = load_source_width(src + i * width, width);
+        uint64_t chunk = _pdep_u64(source, mask) | (pad_fill & ~mask);
+        store_be64(out + i * kLowChunk, chunk);
+    }
 }
+
+__attribute__((target("bmi2")))
+bool low_decode_full_bmi2(const uint8_t* encoded, uint8_t* out, size_t full_chunks,
+                          size_t width, uint32_t half_mask, uint8_t rotation,
+                          uint64_t pad_fill) noexcept {
+    uint64_t bad_pad = 0;
+    for (size_t i = 0; i < full_chunks; ++i) {
+        const uint64_t mask = repeat_u32(low_half_mask_at(half_mask, rotation, i));
+        const uint64_t chunk = load_be64(encoded + i * kLowChunk);
+        bad_pad |= ((chunk ^ pad_fill) & ~mask);
+        const uint64_t source = _pext_u64(chunk, mask);
+        store_source_width(out + i * width, source, width);
+    }
+    return bad_pad == 0;
+}
+
+#endif  // x86_64
 
 }  // namespace
+
+void csprng_bytes(uint8_t* out, size_t len) noexcept {
+    if (len == 0) return;
+    thread_local ThreadCsprngPool pool;
+    pool.next(out, len);
+}
+
+void hchacha20_subkey(uint8_t out_subkey[KEY_LEN], const uint8_t key[KEY_LEN],
+                      const uint8_t nonce16[16]) noexcept {
+#if (defined(__aarch64__) || defined(_M_ARM64)) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+    uint32x4_t r0 = vld1q_u32(kChaChaSigma);
+    uint32x4_t r1 = vreinterpretq_u32_u8(vld1q_u8(key));
+    uint32x4_t r2 = vreinterpretq_u32_u8(vld1q_u8(key + 16));
+    uint32x4_t r3 = vreinterpretq_u32_u8(vld1q_u8(nonce16));
+
+    auto round4 = [&]() noexcept {
+        r0 = vaddq_u32(r0, r1);
+        r3 = vreinterpretq_u32_u16(
+            vrev32q_u16(vreinterpretq_u16_u32(veorq_u32(r3, r0))));
+
+        r2 = vaddq_u32(r2, r3);
+        uint32x4_t t12 = veorq_u32(r1, r2);
+        r1 = vorrq_u32(vshlq_n_u32(t12, 12), vshrq_n_u32(t12, 20));
+
+        r0 = vaddq_u32(r0, r1);
+        uint32x4_t t8 = veorq_u32(r3, r0);
+        r3 = vorrq_u32(vshlq_n_u32(t8, 8), vshrq_n_u32(t8, 24));
+
+        r2 = vaddq_u32(r2, r3);
+        uint32x4_t t7 = veorq_u32(r1, r2);
+        r1 = vorrq_u32(vshlq_n_u32(t7, 7), vshrq_n_u32(t7, 25));
+    };
+
+    for (int i = 0; i < 10; ++i) {
+        round4();
+        r1 = vextq_u32(r1, r1, 1);
+        r2 = vextq_u32(r2, r2, 2);
+        r3 = vextq_u32(r3, r3, 3);
+        round4();
+        r1 = vextq_u32(r1, r1, 3);
+        r2 = vextq_u32(r2, r2, 2);
+        r3 = vextq_u32(r3, r3, 1);
+    }
+
+    vst1q_u8(out_subkey, vreinterpretq_u8_u32(r0));
+    vst1q_u8(out_subkey + 16, vreinterpretq_u8_u32(r3));
+#elif defined(__x86_64__) || defined(_M_X64)
+    __m128i r0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kChaChaSigma));
+    __m128i r1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(key));
+    __m128i r2 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(key + 16));
+    __m128i r3 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(nonce16));
+
+    auto round4 = [&]() noexcept {
+        r0 = _mm_add_epi32(r0, r1);
+        __m128i t16 = _mm_xor_si128(r3, r0);
+        r3 = _mm_or_si128(_mm_slli_epi32(t16, 16), _mm_srli_epi32(t16, 16));
+
+        r2 = _mm_add_epi32(r2, r3);
+        __m128i t12 = _mm_xor_si128(r1, r2);
+        r1 = _mm_or_si128(_mm_slli_epi32(t12, 12), _mm_srli_epi32(t12, 20));
+
+        r0 = _mm_add_epi32(r0, r1);
+        __m128i t8 = _mm_xor_si128(r3, r0);
+        r3 = _mm_or_si128(_mm_slli_epi32(t8, 8), _mm_srli_epi32(t8, 24));
+
+        r2 = _mm_add_epi32(r2, r3);
+        __m128i t7 = _mm_xor_si128(r1, r2);
+        r1 = _mm_or_si128(_mm_slli_epi32(t7, 7), _mm_srli_epi32(t7, 25));
+    };
+
+    for (int i = 0; i < 10; ++i) {
+        round4();
+        r1 = _mm_shuffle_epi32(r1, _MM_SHUFFLE(0, 3, 2, 1));
+        r2 = _mm_shuffle_epi32(r2, _MM_SHUFFLE(1, 0, 3, 2));
+        r3 = _mm_shuffle_epi32(r3, _MM_SHUFFLE(2, 1, 0, 3));
+        round4();
+        r1 = _mm_shuffle_epi32(r1, _MM_SHUFFLE(2, 1, 0, 3));
+        r2 = _mm_shuffle_epi32(r2, _MM_SHUFFLE(1, 0, 3, 2));
+        r3 = _mm_shuffle_epi32(r3, _MM_SHUFFLE(0, 3, 2, 1));
+    }
+
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(out_subkey), r0);
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(out_subkey + 16), r3);
+#else
+    hchacha20_scalar(out_subkey, key, nonce16);
+#endif
+}
+
+void hchacha20_subkey_batch8(const uint8_t key[KEY_LEN],
+                             const uint8_t nonces16[8][16],
+                             uint8_t out_subkeys[8][KEY_LEN]) noexcept {
+#if defined(__x86_64__) || defined(_M_X64)
+    if (cpu_has_avx2()) {
+        hchacha20_avx2_x8(key, nonces16, out_subkeys);
+        return;
+    }
+#endif
+    for (int i = 0; i < 8; ++i) {
+        hchacha20_subkey(out_subkeys[i], key, nonces16[i]);
+    }
+}
 
 std::vector<uint8_t> hash_password(const std::string& password,
                                    const std::string& username) {
@@ -197,16 +641,21 @@ std::vector<uint8_t> hash_password(const std::string& password,
 }
 
 uint64_t rounded_time_window(uint64_t unix_now) noexcept {
-    // Round to the nearest 2 minutes like Go's time.Round on an even
-    // interval: half-up rounding of seconds since the epoch.
     constexpr uint64_t kInterval = 120;
     return ((unix_now + kInterval / 2) / kInterval) * kInterval;
 }
 
 void time_salt_for_window(uint64_t window_sec, uint8_t out_salt[KEY_LEN]) noexcept {
-    uint8_t b[8];
-    store_be64(b, window_sec);
-    SHA256(b, sizeof(b), out_salt);
+    alignas(64) uint8_t blk[64]{};
+    store_be64(blk, window_sec);
+    blk[8] = 0x80;
+    store_be64(blk + 56, 64);  // 8 bytes = 64 bits
+    uint32_t st[8];
+    std::memcpy(st, kSha256Iv, sizeof(st));
+    SHA256_TransformBlocks(st, blk, 1);
+    for (int i = 0; i < 8; ++i) {
+        store_be32(out_salt + 4 * i, st[i]);
+    }
 }
 
 std::vector<std::vector<uint8_t>> time_salts(uint64_t unix_now) {
@@ -222,57 +671,386 @@ std::vector<std::vector<uint8_t>> time_salts(uint64_t unix_now) {
     return salts;
 }
 
+PreKeyedPbkdf2::PreKeyedPbkdf2(const uint8_t hashed_password[KEY_LEN]) noexcept {
+    alignas(64) uint8_t ipad[64];
+    alignas(64) uint8_t opad[64];
+    std::memset(ipad, 0x36, sizeof(ipad));
+    std::memset(opad, 0x5c, sizeof(opad));
+    for (size_t i = 0; i < KEY_LEN; ++i) {
+        ipad[i] ^= hashed_password[i];
+        opad[i] ^= hashed_password[i];
+    }
+    std::memcpy(ipad_state_, kSha256Iv, sizeof(kSha256Iv));
+    std::memcpy(opad_state_, kSha256Iv, sizeof(kSha256Iv));
+    SHA256_TransformBlocks(ipad_state_, ipad, 1);
+    SHA256_TransformBlocks(opad_state_, opad, 1);
+    valid_ = true;
+}
+
+void PreKeyedPbkdf2::derive_from_salt(const uint8_t salt[KEY_LEN],
+                                      uint8_t out_key[KEY_LEN]) const noexcept {
+    if (!valid_) {
+        std::memset(out_key, 0, KEY_LEN);
+        return;
+    }
+
+    // U1 = HMAC(P, salt[32] || BE32(1)):
+    //   inner message = 64B ipad + 36B = 100B = 800 bits (1 tail block)
+    //   outer message = 64B opad + 32B =  96B = 768 bits (1 tail block)
+    alignas(64) uint8_t blk[64]{};
+    std::memcpy(blk, salt, KEY_LEN);
+    store_be32(blk + 32, 1);
+    blk[36] = 0x80;
+    store_be64(blk + 56, 800);
+
+    uint32_t st[8];
+    std::memcpy(st, ipad_state_, sizeof(st));
+    SHA256_TransformBlocks(st, blk, 1);
+
+    std::memset(blk, 0, sizeof(blk));
+    for (int w = 0; w < 8; ++w) store_be32(blk + 4 * w, st[w]);
+    blk[32] = 0x80;
+    store_be64(blk + 56, 768);
+
+    uint32_t u[8];
+    std::memcpy(u, opad_state_, sizeof(u));
+    SHA256_TransformBlocks(u, blk, 1);
+
+    uint32_t acc[8];
+    std::memcpy(acc, u, sizeof(acc));
+
+    // Iterations 2..64: both inner and outer messages are 64B + 32B = 96B (768 bits),
+    // so `blk[32] = 0x80` and `blk[56..64] = BE64(768)` stay constant across all 63 rounds!
+    for (int iter = 1; iter < 64; ++iter) {
+        for (int w = 0; w < 8; ++w) store_be32(blk + 4 * w, u[w]);
+        std::memcpy(st, ipad_state_, sizeof(st));
+        SHA256_TransformBlocks(st, blk, 1);
+
+        for (int w = 0; w < 8; ++w) store_be32(blk + 4 * w, st[w]);
+        std::memcpy(u, opad_state_, sizeof(u));
+        SHA256_TransformBlocks(u, blk, 1);
+
+        for (int w = 0; w < 8; ++w) acc[w] ^= u[w];
+    }
+
+    for (int w = 0; w < 8; ++w) {
+        store_be32(out_key + 4 * w, acc[w]);
+    }
+}
+
+void PreKeyedPbkdf2::derive_window_key(uint64_t window_sec,
+                                       uint8_t out_key[KEY_LEN]) const noexcept {
+    uint8_t salt[KEY_LEN];
+    time_salt_for_window(window_sec, salt);
+    derive_from_salt(salt, out_key);
+}
+
+void derive_key_raw(const uint8_t hashed_password[KEY_LEN],
+                    const uint8_t salt[KEY_LEN],
+                    uint8_t out_key[KEY_LEN]) noexcept {
+    PreKeyedPbkdf2 pbkdf2(hashed_password);
+    pbkdf2.derive_from_salt(salt, out_key);
+}
+
 std::vector<uint8_t> derive_key(const std::vector<uint8_t>& hashed_password,
                                 const std::vector<uint8_t>& salt) {
     std::vector<uint8_t> key(KEY_LEN);
-    pbkdf2_hmac_sha256(hashed_password.data(), hashed_password.size(), salt.data(),
-                       salt.size(), 64, KEY_LEN, key.data());
+    if (hashed_password.size() == KEY_LEN && salt.size() == KEY_LEN) {
+        derive_key_raw(hashed_password.data(), salt.data(), key.data());
+        return key;
+    }
+    pbkdf2_hmac_sha256_generic(hashed_password.data(), hashed_password.size(),
+                               salt.data(), salt.size(), 64, KEY_LEN, key.data());
     return key;
 }
 
-struct Aead::Impl {
-    EVP_AEAD_CTX ctx{};
-    bool ok{false};
-    ~Impl() {
-        if (ok) EVP_AEAD_CTX_cleanup(&ctx);
+UserHintHasher::UserHintHasher(std::string_view username) noexcept {
+    std::memcpy(midstate_, kSha256Iv, sizeof(kSha256Iv));
+    const size_t len = username.size();
+    const size_t full_blocks = len / 64;
+    if (full_blocks > 0) {
+        SHA256_TransformBlocks(midstate_,
+                               reinterpret_cast<const uint8_t*>(username.data()),
+                               full_blocks);
     }
-};
-
-Aead::Aead(const std::vector<uint8_t>& key) : impl_(std::make_unique<Impl>()) {
-    impl_->ok =
-        key.size() == KEY_LEN &&
-        EVP_AEAD_CTX_init(&impl_->ctx, EVP_aead_xchacha20_poly1305(), key.data(), key.size(),
-                          TAG_LEN, nullptr);
+    const size_t rem = len % 64;
+    nonce_offset_ = static_cast<uint8_t>(rem);
+    std::memset(tpl_, 0, sizeof(tpl_));
+    if (rem > 0) {
+        std::memcpy(tpl_, username.data() + full_blocks * 64, rem);
+    }
+    const size_t after_nonce = rem + USER_HINT_PREFIX;
+    tpl_[after_nonce] = 0x80;
+    const uint64_t total_bits = static_cast<uint64_t>(len + USER_HINT_PREFIX) * 8ULL;
+    if (after_nonce + 1 + 8 <= 64) {
+        tail_blocks_ = 1;
+        store_be64(tpl_ + 56, total_bits);
+    } else {
+        tail_blocks_ = 2;
+        store_be64(tpl_ + 120, total_bits);
+    }
 }
 
-Aead::~Aead() = default;
+uint32_t UserHintHasher::compute_be32(
+    const uint8_t nonce16[USER_HINT_PREFIX]) const noexcept {
+    uint32_t st[8];
+    std::memcpy(st, midstate_, sizeof(st));
+    alignas(64) uint8_t blk[128];
+    const size_t copy_bytes = static_cast<size_t>(tail_blocks_) * 64;
+    std::memcpy(blk, tpl_, copy_bytes);
+    std::memcpy(blk + nonce_offset_, nonce16, USER_HINT_PREFIX);
+    SHA256_TransformBlocks(st, blk, tail_blocks_);
+    return st[0];
+}
 
-bool Aead::seal_to(const uint8_t nonce[NONCE_LEN], const uint8_t* plaintext,
-                   size_t length, uint8_t* out) const {
-    if (!impl_->ok || out == nullptr) return false;
+void UserHintHasher::apply(uint8_t nonce[NONCE_LEN]) const noexcept {
+    const uint32_t h0 = compute_be32(nonce);
+    store_be32(nonce + NONCE_LEN - USER_HINT_SUFFIX, h0);
+}
+
+bool UserHintHasher::check(const uint8_t nonce[NONCE_LEN]) const noexcept {
+    return compute_be32(nonce) == load_be32(nonce + NONCE_LEN - USER_HINT_SUFFIX);
+}
+
+// ------------------------- PacketSubkeyAead ---------------------------------
+
+PacketSubkeyAead::PacketSubkeyAead(const uint8_t master_key[KEY_LEN],
+                                   const uint8_t nonce[NONCE_LEN]) noexcept {
+    uint8_t subkey[KEY_LEN];
+    hchacha20_subkey(subkey, master_key, nonce);
+    std::memset(ietf_nonce_, 0, 4);
+    std::memcpy(ietf_nonce_ + 4, nonce + 16, 8);
+    EVP_AEAD_CTX_zero(&ctx_);
+    ok_ = EVP_AEAD_CTX_init(&ctx_, EVP_aead_chacha20_poly1305(), subkey, KEY_LEN,
+                            TAG_LEN, nullptr) == 1;
+}
+
+PacketSubkeyAead::~PacketSubkeyAead() noexcept {
+    if (ok_) EVP_AEAD_CTX_cleanup(&ctx_);
+}
+
+bool PacketSubkeyAead::seal_to(const uint8_t* plaintext, size_t length,
+                               uint8_t* out) const noexcept {
+    if (!ok_ || out == nullptr) return false;
     static constexpr uint8_t kEmpty = 0;
     const uint8_t* in_ptr = (length > 0) ? plaintext : &kEmpty;
     size_t out_len = 0;
-    return EVP_AEAD_CTX_seal(&impl_->ctx, out, &out_len, length + TAG_LEN, nonce,
-                             NONCE_LEN, in_ptr, length, nullptr, 0) == 1 &&
+    return EVP_AEAD_CTX_seal(&ctx_, out, &out_len, length + TAG_LEN, ietf_nonce_,
+                             IETF_NONCE_LEN, in_ptr, length, nullptr, 0) == 1 &&
            out_len == length + TAG_LEN;
 }
 
-bool Aead::open_to(const uint8_t nonce[NONCE_LEN], const uint8_t* ciphertext,
-                   size_t length, uint8_t* out) const {
-    if (!impl_->ok || length < TAG_LEN || ciphertext == nullptr) return false;
-    uint8_t dummy = 0;
-    uint8_t* out_ptr = (length > TAG_LEN) ? out : &dummy;
-    if (length > TAG_LEN && out_ptr == nullptr) return false;
-    size_t out_len = 0;
-    return EVP_AEAD_CTX_open(&impl_->ctx, out_ptr, &out_len, length - TAG_LEN, nonce,
-                             NONCE_LEN, ciphertext, length, nullptr, 0) == 1 &&
-           out_len == length - TAG_LEN;
+bool PacketSubkeyAead::seal_scatter(const uint8_t* plaintext, size_t length,
+                                    uint8_t* out_cipher,
+                                    uint8_t out_tag[TAG_LEN]) const noexcept {
+    if (!ok_ || out_tag == nullptr || (length > 0 && out_cipher == nullptr)) {
+        return false;
+    }
+    static constexpr uint8_t kEmpty = 0;
+    uint8_t dummy_out = 0;
+    const uint8_t* in_ptr = (length > 0) ? plaintext : &kEmpty;
+    uint8_t* out_ptr = (length > 0) ? out_cipher : &dummy_out;
+    size_t tag_len = 0;
+    return EVP_AEAD_CTX_seal_scatter(&ctx_, out_ptr, out_tag, &tag_len, TAG_LEN,
+                                     ietf_nonce_, IETF_NONCE_LEN, in_ptr, length,
+                                     nullptr, 0, nullptr, 0) == 1 &&
+           tag_len == TAG_LEN;
 }
 
-bool Aead::seal(const uint8_t nonce[NONCE_LEN], const uint8_t* plaintext, size_t length,
-                std::vector<uint8_t>& out) const {
-    if (!impl_->ok) return false;
+bool PacketSubkeyAead::open_to(const uint8_t* ciphertext, size_t length_with_tag,
+                               uint8_t* out) const noexcept {
+    if (!ok_ || length_with_tag < TAG_LEN || ciphertext == nullptr) return false;
+    uint8_t dummy = 0;
+    uint8_t* out_ptr = (length_with_tag > TAG_LEN) ? out : &dummy;
+    if (length_with_tag > TAG_LEN && out_ptr == nullptr) return false;
+    size_t out_len = 0;
+    return EVP_AEAD_CTX_open(&ctx_, out_ptr, &out_len, length_with_tag - TAG_LEN,
+                             ietf_nonce_, IETF_NONCE_LEN, ciphertext,
+                             length_with_tag, nullptr, 0) == 1 &&
+           out_len == length_with_tag - TAG_LEN;
+}
+
+bool PacketSubkeyAead::open_gather(const uint8_t* ciphertext, size_t cipher_len,
+                                   const uint8_t tag[TAG_LEN],
+                                   uint8_t* out) const noexcept {
+    if (!ok_ || tag == nullptr || (cipher_len > 0 && (ciphertext == nullptr || out == nullptr))) {
+        return false;
+    }
+    static constexpr uint8_t kEmpty = 0;
+    uint8_t dummy = 0;
+    const uint8_t* in_ptr = (cipher_len > 0) ? ciphertext : &kEmpty;
+    uint8_t* out_ptr = (cipher_len > 0) ? out : &dummy;
+    return EVP_AEAD_CTX_open_gather(&ctx_, out_ptr, ietf_nonce_, IETF_NONCE_LEN,
+                                    in_ptr, cipher_len, tag, TAG_LEN,
+                                    nullptr, 0) == 1;
+}
+
+// ------------------------------ StreamAead ----------------------------------
+
+StreamAead::StreamAead(const uint8_t master_key[KEY_LEN]) noexcept {
+    EVP_AEAD_CTX_zero(&sub_ctx_);
+    reset_key(master_key);
+}
+
+StreamAead::StreamAead(const uint8_t master_key[KEY_LEN],
+                       const uint8_t first_nonce[NONCE_LEN]) noexcept {
+    EVP_AEAD_CTX_zero(&sub_ctx_);
+    reset_key(master_key);
+    bind_first_nonce(first_nonce);
+}
+
+StreamAead::~StreamAead() noexcept {
+    if (sub_ok_) EVP_AEAD_CTX_cleanup(&sub_ctx_);
+}
+
+void StreamAead::reset_key(const uint8_t master_key[KEY_LEN]) noexcept {
+    if (sub_ok_) {
+        EVP_AEAD_CTX_cleanup(&sub_ctx_);
+        EVP_AEAD_CTX_zero(&sub_ctx_);
+        sub_ok_ = false;
+    }
+    std::memcpy(master_key_, master_key, KEY_LEN);
+    key_valid_ = true;
+    has_nonce_ = false;
+}
+
+void StreamAead::bind_first_nonce(const uint8_t first_nonce[NONCE_LEN]) noexcept {
+    std::memcpy(nonce_, first_nonce, NONCE_LEN);
+    std::memset(ietf_nonce_, 0, 4);
+    std::memcpy(ietf_nonce_ + 4, nonce_ + 16, 8);
+    has_nonce_ = true;
+    refresh_subkey();
+}
+
+void StreamAead::refresh_subkey() noexcept {
+    if (sub_ok_) {
+        EVP_AEAD_CTX_cleanup(&sub_ctx_);
+        EVP_AEAD_CTX_zero(&sub_ctx_);
+        sub_ok_ = false;
+    }
+    if (!key_valid_) return;
+    uint8_t subkey[KEY_LEN];
+    hchacha20_subkey(subkey, master_key_, nonce_);
+    sub_ok_ = EVP_AEAD_CTX_init(&sub_ctx_, EVP_aead_chacha20_poly1305(), subkey,
+                                KEY_LEN, TAG_LEN, nullptr) == 1;
+}
+
+void StreamAead::advance_nonce() noexcept {
+    const uint64_t next_lo = load_be64(nonce_ + 16) + 1ULL;
+    store_be64(nonce_ + 16, next_lo);
+    std::memcpy(ietf_nonce_ + 4, nonce_ + 16, 8);
+    if (next_lo == 0) [[unlikely]] {
+        uint64_t hi_lo = load_be64(nonce_ + 8) + 1ULL;
+        store_be64(nonce_ + 8, hi_lo);
+        if (hi_lo == 0) {
+            store_be64(nonce_, load_be64(nonce_) + 1ULL);
+        }
+        refresh_subkey();
+    }
+}
+
+bool StreamAead::seal_into(const UserHintHasher& hint, const uint8_t* plain,
+                           size_t len, uint8_t*& dst) noexcept {
+    if (!key_valid_ || dst == nullptr) return false;
+    if (!has_nonce_) {
+        uint8_t fresh[NONCE_LEN];
+        csprng_bytes(fresh, NONCE_LEN);
+        hint.apply(fresh);
+        bind_first_nonce(fresh);
+        std::memcpy(dst, nonce_, NONCE_LEN);
+        dst += NONCE_LEN;
+    } else {
+        advance_nonce();
+    }
+    if (!sub_ok_) return false;
+    static constexpr uint8_t kEmpty = 0;
+    const uint8_t* in_ptr = (len > 0) ? plain : &kEmpty;
+    size_t out_len = 0;
+    if (EVP_AEAD_CTX_seal(&sub_ctx_, dst, &out_len, len + TAG_LEN, ietf_nonce_,
+                          IETF_NONCE_LEN, in_ptr, len, nullptr, 0) != 1 ||
+        out_len != len + TAG_LEN) {
+        return false;
+    }
+    dst += len + TAG_LEN;
+    return true;
+}
+
+bool StreamAead::open_next_to(const uint8_t* sealed, size_t sealed_len,
+                              uint8_t* plain_out) noexcept {
+    if (!has_nonce_ || sealed_len < TAG_LEN || sealed == nullptr) return false;
+    advance_nonce();
+    if (!sub_ok_) return false;
+    uint8_t dummy = 0;
+    uint8_t* out_ptr = (sealed_len > TAG_LEN) ? plain_out : &dummy;
+    if (sealed_len > TAG_LEN && out_ptr == nullptr) return false;
+    size_t out_len = 0;
+    return EVP_AEAD_CTX_open(&sub_ctx_, out_ptr, &out_len, sealed_len - TAG_LEN,
+                             ietf_nonce_, IETF_NONCE_LEN, sealed, sealed_len,
+                             nullptr, 0) == 1 &&
+           out_len == sealed_len - TAG_LEN;
+}
+
+bool StreamAead::open_next_gather(const uint8_t* cipher, size_t cipher_len,
+                                  const uint8_t tag[TAG_LEN],
+                                  uint8_t* plain_out) noexcept {
+    if (!has_nonce_ || tag == nullptr ||
+        (cipher_len > 0 && (cipher == nullptr || plain_out == nullptr))) {
+        return false;
+    }
+    advance_nonce();
+    if (!sub_ok_) return false;
+    static constexpr uint8_t kEmpty = 0;
+    uint8_t dummy = 0;
+    const uint8_t* in_ptr = (cipher_len > 0) ? cipher : &kEmpty;
+    uint8_t* out_ptr = (cipher_len > 0) ? plain_out : &dummy;
+    return EVP_AEAD_CTX_open_gather(&sub_ctx_, out_ptr, ietf_nonce_,
+                                    IETF_NONCE_LEN, in_ptr, cipher_len, tag,
+                                    TAG_LEN, nullptr, 0) == 1;
+}
+
+// --------------------------------- Aead -------------------------------------
+
+Aead::Aead(const uint8_t key[KEY_LEN]) noexcept {
+    if (key != nullptr) {
+        std::memcpy(key_, key, KEY_LEN);
+        ok_ = true;
+    }
+}
+
+Aead::Aead(const std::vector<uint8_t>& key) noexcept {
+    if (key.size() == KEY_LEN) {
+        std::memcpy(key_, key.data(), KEY_LEN);
+        ok_ = true;
+    }
+}
+
+Aead::~Aead() noexcept = default;
+
+bool Aead::seal_to(const uint8_t nonce[NONCE_LEN], const uint8_t* plaintext,
+                   size_t length, uint8_t* out) const noexcept {
+    if (!ok_ || nonce == nullptr) return false;
+    PacketSubkeyAead pkt(key_, nonce);
+    return pkt.seal_to(plaintext, length, out);
+}
+
+bool Aead::open_to(const uint8_t nonce[NONCE_LEN], const uint8_t* ciphertext,
+                   size_t length, uint8_t* out) const noexcept {
+    if (!ok_ || nonce == nullptr) return false;
+    PacketSubkeyAead pkt(key_, nonce);
+    return pkt.open_to(ciphertext, length, out);
+}
+
+bool Aead::open_gather(const uint8_t nonce[NONCE_LEN], const uint8_t* ciphertext,
+                       size_t cipher_len, const uint8_t tag[TAG_LEN],
+                       uint8_t* out) const noexcept {
+    if (!ok_ || nonce == nullptr) return false;
+    PacketSubkeyAead pkt(key_, nonce);
+    return pkt.open_gather(ciphertext, cipher_len, tag, out);
+}
+
+bool Aead::seal(const uint8_t nonce[NONCE_LEN], const uint8_t* plaintext,
+                size_t length, std::vector<uint8_t>& out) const {
+    if (!ok_) return false;
     out.resize(length + TAG_LEN);
     if (!seal_to(nonce, plaintext, length, out.data())) {
         out.clear();
@@ -281,14 +1059,15 @@ bool Aead::seal(const uint8_t nonce[NONCE_LEN], const uint8_t* plaintext, size_t
     return true;
 }
 
-bool Aead::seal(const uint8_t nonce[NONCE_LEN], const std::vector<uint8_t>& plaintext,
+bool Aead::seal(const uint8_t nonce[NONCE_LEN],
+                const std::vector<uint8_t>& plaintext,
                 std::vector<uint8_t>& out) const {
     return seal(nonce, plaintext.data(), plaintext.size(), out);
 }
 
-bool Aead::open(const uint8_t nonce[NONCE_LEN], const uint8_t* ciphertext, size_t length,
-                std::vector<uint8_t>& out) const {
-    if (!impl_->ok || length < TAG_LEN) return false;
+bool Aead::open(const uint8_t nonce[NONCE_LEN], const uint8_t* ciphertext,
+                size_t length, std::vector<uint8_t>& out) const {
+    if (!ok_ || length < TAG_LEN) return false;
     out.resize(length - TAG_LEN);
     if (!open_to(nonce, ciphertext, length, out.data())) {
         out.clear();
@@ -297,19 +1076,14 @@ bool Aead::open(const uint8_t nonce[NONCE_LEN], const uint8_t* ciphertext, size_
     return true;
 }
 
-bool Aead::open(const uint8_t nonce[NONCE_LEN], const std::vector<uint8_t>& ciphertext,
+bool Aead::open(const uint8_t nonce[NONCE_LEN],
+                const std::vector<uint8_t>& ciphertext,
                 std::vector<uint8_t>& out) const {
     return open(nonce, ciphertext.data(), ciphertext.size(), out);
 }
 
 void apply_user_hint(uint8_t nonce[NONCE_LEN], const std::string& username) {
-    SHA256_CTX ctx;
-    SHA256_Init(&ctx);
-    SHA256_Update(&ctx, username.data(), username.size());
-    SHA256_Update(&ctx, nonce, USER_HINT_PREFIX);
-    uint8_t digest[SHA256_DIGEST_LENGTH];
-    SHA256_Final(digest, &ctx);
-    std::memcpy(nonce + NONCE_LEN - USER_HINT_SUFFIX, digest, USER_HINT_SUFFIX);
+    UserHintHasher(username).apply(nonce);
 }
 
 void apply_user_hint(std::vector<uint8_t>& nonce, const std::string& username) {
@@ -318,24 +1092,26 @@ void apply_user_hint(std::vector<uint8_t>& nonce, const std::string& username) {
 }
 
 bool check_user_hint(const uint8_t nonce[NONCE_LEN], const std::string& username) {
-    SHA256_CTX ctx;
-    SHA256_Init(&ctx);
-    SHA256_Update(&ctx, username.data(), username.size());
-    SHA256_Update(&ctx, nonce, USER_HINT_PREFIX);
-    uint8_t digest[SHA256_DIGEST_LENGTH];
-    SHA256_Final(digest, &ctx);
-    return std::memcmp(nonce + NONCE_LEN - USER_HINT_SUFFIX, digest, USER_HINT_SUFFIX) == 0;
+    return UserHintHasher(username).check(nonce);
 }
 
-void increment_nonce(uint8_t nonce[NONCE_LEN]) {
-    for (size_t i = 0; i < NONCE_LEN; ++i) {
-        size_t j = NONCE_LEN - 1 - i;
-        nonce[j] = static_cast<uint8_t>(nonce[j] + 1);
-        if (nonce[j] != 0) break;
+void increment_nonce(uint8_t nonce[NONCE_LEN]) noexcept {
+    uint64_t lo = load_be64(nonce + 16) + 1ULL;
+    store_be64(nonce + 16, lo);
+    if (lo == 0) [[unlikely]] {
+        uint64_t mid = load_be64(nonce + 8) + 1ULL;
+        store_be64(nonce + 8, mid);
+        if (mid == 0) {
+            store_be64(nonce, load_be64(nonce) + 1ULL);
+        }
     }
 }
 
-void increment_nonce(std::vector<uint8_t>& nonce) {
+void increment_nonce(std::vector<uint8_t>& nonce) noexcept {
+    if (nonce.size() == NONCE_LEN) {
+        increment_nonce(nonce.data());
+        return;
+    }
     for (size_t i = 0; i < nonce.size(); ++i) {
         size_t j = nonce.size() - 1 - i;
         nonce[j] = static_cast<uint8_t>(nonce[j] + 1);
@@ -343,7 +1119,10 @@ void increment_nonce(std::vector<uint8_t>& nonce) {
     }
 }
 
-std::optional<uint16_t> low_entropy_encoded_len(size_t extracted, uint8_t mode) {
+// --------------------------- Low-Entropy Codec ------------------------------
+
+std::optional<uint16_t> low_entropy_encoded_len(size_t extracted,
+                                                uint8_t mode) noexcept {
     auto width = low_source_bytes(mode);
     if (!width.has_value()) return std::nullopt;
     if (extracted == 0) return uint16_t(0);
@@ -354,112 +1133,301 @@ std::optional<uint16_t> low_entropy_encoded_len(size_t extracted, uint8_t mode) 
     return static_cast<uint16_t>(bytes);
 }
 
-bool low_entropy_valid_params(uint8_t mode, uint32_t half_mask, uint8_t rotation) {
+bool low_entropy_valid_params(uint8_t mode, uint32_t half_mask,
+                              uint8_t rotation) noexcept {
     auto ones = low_half_ones(mode);
     if (!ones.has_value()) return false;
     return popcount32(half_mask) == *ones && low_valid_rotation(rotation);
 }
 
-std::optional<std::vector<uint8_t>> low_entropy_encode(const uint8_t* src, size_t length,
-                                                       uint8_t mode, uint32_t half_mask,
-                                                       uint8_t rotation, uint8_t padding_bit) {
+bool low_entropy_encode_to(const uint8_t* src, size_t length, uint8_t mode,
+                           uint32_t half_mask, uint8_t rotation,
+                           uint8_t padding_bit, uint8_t* out,
+                           size_t out_capacity) noexcept {
     if (padding_bit > 1 || !low_entropy_valid_params(mode, half_mask, rotation)) {
-        return std::nullopt;
+        return false;
     }
-    auto width = low_source_bytes(mode);
-    auto out_len = low_entropy_encoded_len(length, mode);
-    if (!width.has_value() || !out_len.has_value()) return std::nullopt;
-    if (length == 0) return std::vector<uint8_t>{};
+    auto width_opt = low_source_bytes(mode);
+    auto out_len_opt = low_entropy_encoded_len(length, mode);
+    if (!width_opt.has_value() || !out_len_opt.has_value()) return false;
+    if (out_capacity < *out_len_opt) return false;
+    if (length == 0) return true;
+    if (src == nullptr || out == nullptr) return false;
 
-    std::vector<uint8_t> out(*out_len, 0);
-    uint64_t initial = repeat_u32(half_mask);
-    size_t offset = 0;
-    size_t chunk_index = 0;
-    while (offset < length) {
-        size_t take = std::min(*width, length - offset);
-        uint8_t scratch[kLowChunk] = {};
-        std::memcpy(scratch + (kLowChunk - take), src + offset, take);
-        uint64_t source = load_be64(scratch);
-        auto mask = low_chunk_mask(initial, rotation, chunk_index);
-        if (!mask.has_value()) return std::nullopt;
-        uint64_t data_mask =
-            (take == *width) ? *mask : pdep64(low_bits(take * 8), *mask);
-        uint64_t chunk = pdep64(source, *mask);
+    const size_t width = *width_opt;
+    const unsigned w_half = static_cast<unsigned>(width * 4);
+    const size_t full_chunks = length / width;
+    const size_t tail_bytes = length - full_chunks * width;
+    const uint64_t pad_fill = (padding_bit == 1) ? ~uint64_t(0) : uint64_t(0);
+
+    bool handled_full = false;
+#if defined(__x86_64__) || defined(_M_X64)
+    if (full_chunks > 0 && cpu_has_fast_bmi2()) {
+        low_encode_full_bmi2(src, out, full_chunks, width, half_mask, rotation,
+                             pad_fill);
+        handled_full = true;
+    }
+#endif
+
+    if (!handled_full && full_chunks > 0) {
+        const size_t period = std::min(low_orbit_period(rotation), full_chunks);
+        HalfMaskPlan orbit[32];
+        for (size_t k = 0; k < period; ++k) {
+            orbit[k] = make_half_mask_plan(low_half_mask_at(half_mask, rotation, k));
+        }
+        const size_t period_mask = low_orbit_period(rotation) - 1;
+        // Fill remaining power-of-2 orbit slots when full_chunks >= low_orbit_period
+        if (period < low_orbit_period(rotation)) {
+            for (size_t k = period; k < low_orbit_period(rotation); ++k) {
+                orbit[k] = make_half_mask_plan(low_half_mask_at(half_mask, rotation, k));
+            }
+        }
+
+        size_t i = 0;
+#if defined(__aarch64__) || defined(_M_ARM64)
+        const uint32_t half_val_mask = (1u << w_half) - 1u;
+        const uint32x4_t pad_vec = vdupq_n_u32(padding_bit == 1 ? ~0u : 0u);
+        for (; i + 2 <= full_chunks; i += 2) {
+            const HalfMaskPlan& p0 = orbit[i & period_mask];
+            const HalfMaskPlan& p1 = orbit[(i + 1) & period_mask];
+            const uint64_t s0 = load_source_width(src + i * width, width);
+            const uint64_t s1 = load_source_width(src + (i + 1) * width, width);
+
+            const uint32_t in_lanes[4] = {
+                static_cast<uint32_t>(s0 >> w_half) & half_val_mask,
+                static_cast<uint32_t>(s0) & half_val_mask,
+                static_cast<uint32_t>(s1 >> w_half) & half_val_mask,
+                static_cast<uint32_t>(s1) & half_val_mask,
+            };
+            const uint32_t m_lanes[4] = {p0.mask, p0.mask, p1.mask, p1.mask};
+            const uint32_t emv4_l[4] = {p0.emv[4], p0.emv[4], p1.emv[4], p1.emv[4]};
+            const uint32_t emv3_l[4] = {p0.emv[3], p0.emv[3], p1.emv[3], p1.emv[3]};
+            const uint32_t emv2_l[4] = {p0.emv[2], p0.emv[2], p1.emv[2], p1.emv[2]};
+            const uint32_t emv1_l[4] = {p0.emv[1], p0.emv[1], p1.emv[1], p1.emv[1]};
+            const uint32_t emv0_l[4] = {p0.emv[0], p0.emv[0], p1.emv[0], p1.emv[0]};
+
+            uint32x4_t v = vld1q_u32(in_lanes);
+            uint32x4_t u;
+            u = vandq_u32(v, vld1q_u32(emv4_l));
+            v = vorrq_u32(veorq_u32(v, u), vshlq_n_u32(u, 16));
+            u = vandq_u32(v, vld1q_u32(emv3_l));
+            v = vorrq_u32(veorq_u32(v, u), vshlq_n_u32(u, 8));
+            u = vandq_u32(v, vld1q_u32(emv2_l));
+            v = vorrq_u32(veorq_u32(v, u), vshlq_n_u32(u, 4));
+            u = vandq_u32(v, vld1q_u32(emv1_l));
+            v = vorrq_u32(veorq_u32(v, u), vshlq_n_u32(u, 2));
+            u = vandq_u32(v, vld1q_u32(emv0_l));
+            v = vorrq_u32(veorq_u32(v, u), vshlq_n_u32(u, 1));
+
+            const uint32x4_t mv = vld1q_u32(m_lanes);
+            v = vorrq_u32(vandq_u32(v, mv), vandq_u32(pad_vec, vmvnq_u32(mv)));
+
+            uint32_t out_l[4];
+            vst1q_u32(out_l, v);
+            store_be64(out + i * kLowChunk,
+                       (static_cast<uint64_t>(out_l[0]) << 32) | out_l[1]);
+            store_be64(out + (i + 1) * kLowChunk,
+                       (static_cast<uint64_t>(out_l[2]) << 32) | out_l[3]);
+        }
+#endif
+        for (; i < full_chunks; ++i) {
+            const HalfMaskPlan& p = orbit[i & period_mask];
+            const uint64_t mask = repeat_u32(p.mask);
+            const uint64_t source = load_source_width(src + i * width, width);
+            uint64_t chunk = pdep64_plan_pair(source, p, w_half) | (pad_fill & ~mask);
+            store_be64(out + i * kLowChunk, chunk);
+        }
+    }
+
+    if (tail_bytes > 0) {
+        uint8_t scratch[kLowChunk]{};
+        std::memcpy(scratch + (kLowChunk - tail_bytes), src + full_chunks * width,
+                    tail_bytes);
+        const uint64_t source = load_be64(scratch);
+        const uint64_t mask =
+            repeat_u32(low_half_mask_at(half_mask, rotation, full_chunks));
+        const uint64_t data_mask = pdep64_tail(low_bits64(tail_bytes * 8), mask);
+        uint64_t chunk = pdep64_tail(source, mask);
         if (padding_bit == 1) chunk |= ~data_mask;
-        store_be64(out.data() + chunk_index * kLowChunk, chunk);
-        offset += take;
-        ++chunk_index;
+        store_be64(out + full_chunks * kLowChunk, chunk);
+    }
+    return true;
+}
+
+bool low_entropy_decode_to(const uint8_t* encoded, size_t encoded_length,
+                           size_t extracted, uint8_t mode, uint32_t half_mask,
+                           uint8_t rotation, uint8_t* out) noexcept {
+    if (!low_entropy_valid_params(mode, half_mask, rotation)) return false;
+    auto expect = low_entropy_encoded_len(extracted, mode);
+    if (!expect.has_value() || encoded_length != *expect) return false;
+    if (extracted == 0) return true;
+    if (encoded == nullptr || out == nullptr) return false;
+
+    auto width_opt = low_source_bytes(mode);
+    if (!width_opt.has_value()) return false;
+    const size_t width = *width_opt;
+    const unsigned w_half = static_cast<unsigned>(width * 4);
+    const size_t full_chunks = extracted / width;
+    const size_t tail_bytes = extracted - full_chunks * width;
+
+    // Determine expected padding bit from chunk 0 (exact same rule as official spec).
+    uint64_t pad_fill = 0;
+    {
+        const uint64_t chunk0 = load_be64(encoded);
+        const uint64_t mask0 = repeat_u32(half_mask);
+        const size_t take0 = std::min(width, extracted);
+        const uint64_t data_mask0 =
+            (take0 == width) ? mask0 : pdep64_tail(low_bits64(take0 * 8), mask0);
+        const uint64_t pad_mask0 = ~data_mask0;
+        const uint64_t pad0 = chunk0 & pad_mask0;
+        if (pad0 == 0) {
+            pad_fill = 0;
+        } else if (pad0 == pad_mask0) {
+            pad_fill = ~uint64_t(0);
+        } else {
+            return false;
+        }
+    }
+
+    bool handled_full = false;
+#if defined(__x86_64__) || defined(_M_X64)
+    if (full_chunks > 0 && cpu_has_fast_bmi2()) {
+        if (!low_decode_full_bmi2(encoded, out, full_chunks, width, half_mask,
+                                  rotation, pad_fill)) {
+            return false;
+        }
+        handled_full = true;
+    }
+#endif
+
+    if (!handled_full && full_chunks > 0) {
+        const size_t orbit_len = low_orbit_period(rotation);
+        const size_t period_mask = orbit_len - 1;
+        HalfMaskPlan orbit[32];
+        for (size_t k = 0; k < orbit_len; ++k) {
+            orbit[k] = make_half_mask_plan(low_half_mask_at(half_mask, rotation, k));
+        }
+
+        uint64_t bad_pad = 0;
+        size_t i = 0;
+#if defined(__aarch64__) || defined(_M_ARM64)
+        const uint32x4_t pad_vec = vdupq_n_u32(static_cast<uint32_t>(pad_fill));
+        uint32x4_t bad_vec = vdupq_n_u32(0);
+        for (; i + 2 <= full_chunks; i += 2) {
+            const HalfMaskPlan& p0 = orbit[i & period_mask];
+            const HalfMaskPlan& p1 = orbit[(i + 1) & period_mask];
+            const uint64_t c0 = load_be64(encoded + i * kLowChunk);
+            const uint64_t c1 = load_be64(encoded + (i + 1) * kLowChunk);
+
+            const uint32_t in_lanes[4] = {
+                static_cast<uint32_t>(c0 >> 32),
+                static_cast<uint32_t>(c0),
+                static_cast<uint32_t>(c1 >> 32),
+                static_cast<uint32_t>(c1),
+            };
+            const uint32_t m_lanes[4] = {p0.mask, p0.mask, p1.mask, p1.mask};
+            const uint32_t mv0_l[4] = {p0.mv[0], p0.mv[0], p1.mv[0], p1.mv[0]};
+            const uint32_t mv1_l[4] = {p0.mv[1], p0.mv[1], p1.mv[1], p1.mv[1]};
+            const uint32_t mv2_l[4] = {p0.mv[2], p0.mv[2], p1.mv[2], p1.mv[2]};
+            const uint32_t mv3_l[4] = {p0.mv[3], p0.mv[3], p1.mv[3], p1.mv[3]};
+            const uint32_t mv4_l[4] = {p0.mv[4], p0.mv[4], p1.mv[4], p1.mv[4]};
+
+            uint32x4_t v = vld1q_u32(in_lanes);
+            const uint32x4_t mv = vld1q_u32(m_lanes);
+            bad_vec = vorrq_u32(bad_vec, vandq_u32(veorq_u32(v, pad_vec), vmvnq_u32(mv)));
+
+            v = vandq_u32(v, mv);
+            uint32x4_t t;
+            t = vandq_u32(v, vld1q_u32(mv0_l));
+            v = vorrq_u32(veorq_u32(v, t), vshrq_n_u32(t, 1));
+            t = vandq_u32(v, vld1q_u32(mv1_l));
+            v = vorrq_u32(veorq_u32(v, t), vshrq_n_u32(t, 2));
+            t = vandq_u32(v, vld1q_u32(mv2_l));
+            v = vorrq_u32(veorq_u32(v, t), vshrq_n_u32(t, 4));
+            t = vandq_u32(v, vld1q_u32(mv3_l));
+            v = vorrq_u32(veorq_u32(v, t), vshrq_n_u32(t, 8));
+            t = vandq_u32(v, vld1q_u32(mv4_l));
+            v = vorrq_u32(veorq_u32(v, t), vshrq_n_u32(t, 16));
+
+            uint32_t out_l[4];
+            vst1q_u32(out_l, v);
+            const uint64_t s0 =
+                (static_cast<uint64_t>(out_l[0]) << w_half) | out_l[1];
+            const uint64_t s1 =
+                (static_cast<uint64_t>(out_l[2]) << w_half) | out_l[3];
+            store_source_width(out + i * width, s0, width);
+            store_source_width(out + (i + 1) * width, s1, width);
+        }
+        if (vmaxvq_u32(bad_vec) != 0) return false;
+#endif
+        for (; i < full_chunks; ++i) {
+            const HalfMaskPlan& p = orbit[i & period_mask];
+            const uint64_t mask = repeat_u32(p.mask);
+            const uint64_t chunk = load_be64(encoded + i * kLowChunk);
+            bad_pad |= ((chunk ^ pad_fill) & ~mask);
+            const uint64_t source = pext64_plan_pair(chunk, p, w_half);
+            store_source_width(out + i * width, source, width);
+        }
+        if (bad_pad != 0) return false;
+    }
+
+    if (tail_bytes > 0) {
+        const uint64_t chunk = load_be64(encoded + full_chunks * kLowChunk);
+        const HalfMaskPlan tail_plan =
+            make_half_mask_plan(low_half_mask_at(half_mask, rotation, full_chunks));
+        const uint64_t mask = repeat_u32(tail_plan.mask);
+        const uint64_t data_mask = pdep64_tail(low_bits64(tail_bytes * 8), mask);
+        const uint64_t pad_mask = ~data_mask;
+        if (((chunk ^ pad_fill) & pad_mask) != 0) return false;
+        const uint64_t source = pext64_plan_pair(chunk, tail_plan, w_half);
+        uint8_t scratch[kLowChunk];
+        store_be64(scratch, source);
+        std::memcpy(out + full_chunks * width, scratch + (kLowChunk - tail_bytes),
+                    tail_bytes);
+    }
+    return true;
+}
+
+std::optional<std::vector<uint8_t>> low_entropy_encode(const uint8_t* src,
+                                                       size_t length, uint8_t mode,
+                                                       uint32_t half_mask,
+                                                       uint8_t rotation,
+                                                       uint8_t padding_bit) {
+    auto out_len = low_entropy_encoded_len(length, mode);
+    if (!out_len.has_value()) return std::nullopt;
+    std::vector<uint8_t> out(*out_len, 0);
+    if (!low_entropy_encode_to(src, length, mode, half_mask, rotation, padding_bit,
+                               out.data(), out.size())) {
+        return std::nullopt;
     }
     return out;
 }
 
 std::optional<std::vector<uint8_t>> low_entropy_decode(const uint8_t* encoded,
                                                        size_t encoded_length,
-                                                       size_t extracted, uint8_t mode,
-                                                       uint32_t half_mask, uint8_t rotation) {
-    if (!low_entropy_valid_params(mode, half_mask, rotation)) return std::nullopt;
+                                                       size_t extracted,
+                                                       uint8_t mode,
+                                                       uint32_t half_mask,
+                                                       uint8_t rotation) {
     auto expect = low_entropy_encoded_len(extracted, mode);
     if (!expect.has_value() || encoded_length != *expect) return std::nullopt;
-    if (extracted == 0) return std::vector<uint8_t>{};
-
-    auto width = low_source_bytes(mode);
-    if (!width.has_value()) return std::nullopt;
     std::vector<uint8_t> out(extracted, 0);
-    uint64_t initial = repeat_u32(half_mask);
-    size_t offset = 0;
-    size_t chunk_index = 0;
-    std::optional<uint8_t> padding_bit;
-    while (offset < extracted) {
-        size_t take = std::min(*width, extracted - offset);
-        uint64_t chunk = load_be64(encoded + chunk_index * kLowChunk);
-        auto mask = low_chunk_mask(initial, rotation, chunk_index);
-        if (!mask.has_value()) return std::nullopt;
-        uint64_t data_mask =
-            (take == *width) ? *mask : pdep64(low_bits(take * 8), *mask);
-        uint64_t padding_mask = ~data_mask;
-        uint64_t pad = chunk & padding_mask;
-        uint8_t bit = 0;
-        if (pad == 0) {
-            bit = 0;
-        } else if (pad == padding_mask) {
-            bit = 1;
-        } else {
-            return std::nullopt;
-        }
-        if (!padding_bit.has_value()) {
-            padding_bit = bit;
-        } else if (*padding_bit != bit) {
-            return std::nullopt;
-        }
-        uint64_t source = pext64(chunk, *mask);
-        uint8_t scratch[kLowChunk];
-        store_be64(scratch, source);
-        std::memcpy(out.data() + offset, scratch + (kLowChunk - take), take);
-        offset += take;
-        ++chunk_index;
+    if (!low_entropy_decode_to(encoded, encoded_length, extracted, mode, half_mask,
+                               rotation, out.data())) {
+        return std::nullopt;
     }
     return out;
 }
+
+// --------------------------- Metadata Wire Codec ----------------------------
 
 void encode_session_metadata_to(const SessionMetadata& metadata,
                                 uint8_t out[METADATA_LEN]) noexcept {
     std::memset(out, 0, METADATA_LEN);
     out[0] = metadata.protocol;
-    uint32_t ts = metadata.timestamp_minutes;
-    out[2] = uint8_t(ts >> 24);
-    out[3] = uint8_t(ts >> 16);
-    out[4] = uint8_t(ts >> 8);
-    out[5] = uint8_t(ts);
-    uint32_t session = metadata.session_id;
-    out[6] = uint8_t(session >> 24);
-    out[7] = uint8_t(session >> 16);
-    out[8] = uint8_t(session >> 8);
-    out[9] = uint8_t(session);
-    uint32_t seq = metadata.sequence;
-    out[10] = uint8_t(seq >> 24);
-    out[11] = uint8_t(seq >> 16);
-    out[12] = uint8_t(seq >> 8);
-    out[13] = uint8_t(seq);
+    store_be32(out + 2, metadata.timestamp_minutes);
+    store_be32(out + 6, metadata.session_id);
+    store_be32(out + 10, metadata.sequence);
     out[14] = metadata.status;
     out[15] = uint8_t(metadata.payload_length >> 8);
     out[16] = uint8_t(metadata.payload_length);
@@ -473,19 +1441,17 @@ std::vector<uint8_t> encode_session_metadata(const SessionMetadata& metadata) {
 }
 
 std::optional<SessionMetadata> decode_session_metadata(const uint8_t* data,
-                                                       size_t length) {
-    if (length != METADATA_LEN) return std::nullopt;
+                                                       size_t length) noexcept {
+    if (length != METADATA_LEN || data == nullptr) return std::nullopt;
     if (!is_session_protocol(data[0])) return std::nullopt;
     SessionMetadata metadata;
     metadata.protocol = data[0];
-    metadata.timestamp_minutes = (uint32_t(data[2]) << 24) | (uint32_t(data[3]) << 16) |
-                                 (uint32_t(data[4]) << 8) | data[5];
-    metadata.session_id = (uint32_t(data[6]) << 24) | (uint32_t(data[7]) << 16) |
-                          (uint32_t(data[8]) << 8) | data[9];
-    metadata.sequence = (uint32_t(data[10]) << 24) | (uint32_t(data[11]) << 16) |
-                        (uint32_t(data[12]) << 8) | data[13];
+    metadata.timestamp_minutes = load_be32(data + 2);
+    metadata.session_id = load_be32(data + 6);
+    metadata.sequence = load_be32(data + 10);
     metadata.status = data[14];
-    metadata.payload_length = static_cast<uint16_t>((uint16_t(data[15]) << 8) | data[16]);
+    metadata.payload_length =
+        static_cast<uint16_t>((uint16_t(data[15]) << 8) | data[16]);
     if (metadata.payload_length > SESSION_PAYLOAD_MAX) return std::nullopt;
     metadata.suffix_length = data[17];
     return metadata;
@@ -498,26 +1464,10 @@ void encode_data_metadata_to(const DataMetadata& metadata,
     if (is_low_entropy_protocol(metadata.protocol)) {
         out[1] = metadata.low_entropy_mode;
     }
-    uint32_t ts = metadata.timestamp_minutes;
-    out[2] = uint8_t(ts >> 24);
-    out[3] = uint8_t(ts >> 16);
-    out[4] = uint8_t(ts >> 8);
-    out[5] = uint8_t(ts);
-    uint32_t session = metadata.session_id;
-    out[6] = uint8_t(session >> 24);
-    out[7] = uint8_t(session >> 16);
-    out[8] = uint8_t(session >> 8);
-    out[9] = uint8_t(session);
-    uint32_t seq = metadata.sequence;
-    out[10] = uint8_t(seq >> 24);
-    out[11] = uint8_t(seq >> 16);
-    out[12] = uint8_t(seq >> 8);
-    out[13] = uint8_t(seq);
-    uint32_t unack = metadata.unack_sequence;
-    out[14] = uint8_t(unack >> 24);
-    out[15] = uint8_t(unack >> 16);
-    out[16] = uint8_t(unack >> 8);
-    out[17] = uint8_t(unack);
+    store_be32(out + 2, metadata.timestamp_minutes);
+    store_be32(out + 6, metadata.session_id);
+    store_be32(out + 10, metadata.sequence);
+    store_be32(out + 14, metadata.unack_sequence);
     out[18] = uint8_t(metadata.window_size >> 8);
     out[19] = uint8_t(metadata.window_size);
     out[20] = metadata.fragment_number;
@@ -526,11 +1476,7 @@ void encode_data_metadata_to(const DataMetadata& metadata,
     out[23] = uint8_t(metadata.payload_length);
     out[24] = metadata.suffix_length;
     if (is_low_entropy_protocol(metadata.protocol)) {
-        uint32_t mask = metadata.low_entropy_mask;
-        out[25] = uint8_t(mask >> 24);
-        out[26] = uint8_t(mask >> 16);
-        out[27] = uint8_t(mask >> 8);
-        out[28] = uint8_t(mask);
+        store_be32(out + 25, metadata.low_entropy_mask);
         out[29] = uint8_t(metadata.extracted_length >> 8);
         out[30] = uint8_t(metadata.extracted_length);
         out[31] = metadata.mask_rotation;
@@ -543,31 +1489,29 @@ std::vector<uint8_t> encode_data_metadata(const DataMetadata& metadata) {
     return out;
 }
 
-std::optional<DataMetadata> decode_data_metadata(const uint8_t* data, size_t length) {
-    if (length != METADATA_LEN) return std::nullopt;
+std::optional<DataMetadata> decode_data_metadata(const uint8_t* data,
+                                                 size_t length) noexcept {
+    if (length != METADATA_LEN || data == nullptr) return std::nullopt;
     uint8_t proto = data[0];
     if (!is_data_protocol(proto) && !is_ack_protocol(proto)) return std::nullopt;
 
     DataMetadata metadata;
     metadata.protocol = proto;
-    metadata.timestamp_minutes = (uint32_t(data[2]) << 24) | (uint32_t(data[3]) << 16) |
-                                 (uint32_t(data[4]) << 8) | data[5];
-    metadata.session_id = (uint32_t(data[6]) << 24) | (uint32_t(data[7]) << 16) |
-                          (uint32_t(data[8]) << 8) | data[9];
-    metadata.sequence = (uint32_t(data[10]) << 24) | (uint32_t(data[11]) << 16) |
-                        (uint32_t(data[12]) << 8) | data[13];
-    metadata.unack_sequence = (uint32_t(data[14]) << 24) | (uint32_t(data[15]) << 16) |
-                              (uint32_t(data[16]) << 8) | data[17];
-    metadata.window_size = static_cast<uint16_t>((uint16_t(data[18]) << 8) | data[19]);
+    metadata.timestamp_minutes = load_be32(data + 2);
+    metadata.session_id = load_be32(data + 6);
+    metadata.sequence = load_be32(data + 10);
+    metadata.unack_sequence = load_be32(data + 14);
+    metadata.window_size =
+        static_cast<uint16_t>((uint16_t(data[18]) << 8) | data[19]);
     metadata.fragment_number = data[20];
     metadata.prefix_length = data[21];
-    metadata.payload_length = static_cast<uint16_t>((uint16_t(data[22]) << 8) | data[23]);
+    metadata.payload_length =
+        static_cast<uint16_t>((uint16_t(data[22]) << 8) | data[23]);
     metadata.suffix_length = data[24];
 
     if (is_low_entropy_protocol(proto)) {
         metadata.low_entropy_mode = data[1];
-        metadata.low_entropy_mask = (uint32_t(data[25]) << 24) | (uint32_t(data[26]) << 16) |
-                                    (uint32_t(data[27]) << 8) | data[28];
+        metadata.low_entropy_mask = load_be32(data + 25);
         metadata.extracted_length =
             static_cast<uint16_t>((uint16_t(data[29]) << 8) | data[30]);
         metadata.mask_rotation = data[31];
@@ -575,7 +1519,8 @@ std::optional<DataMetadata> decode_data_metadata(const uint8_t* data, size_t len
         auto expect = low_entropy_encoded_len(metadata.extracted_length,
                                               metadata.low_entropy_mode);
         if (!expect.has_value() || metadata.payload_length != *expect ||
-            !low_entropy_valid_params(metadata.low_entropy_mode, metadata.low_entropy_mask,
+            !low_entropy_valid_params(metadata.low_entropy_mode,
+                                      metadata.low_entropy_mask,
                                       metadata.mask_rotation)) {
             return std::nullopt;
         }
