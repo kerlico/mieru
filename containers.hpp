@@ -930,6 +930,43 @@ public:
         size_ += len;
     }
 
+    void push_front(const uint8_t* data, size_t len) {
+        if (len == 0) return;
+        if (size_ == 0) {
+            push_back(data, len);
+            return;
+        }
+        reserve_extra(len);
+        head_ = (head_ + cap_ - len) & (cap_ - 1);
+        const size_t first = std::min(len, cap_ - head_);
+        std::memcpy(buf_.get() + head_, data, first);
+        if (len > first) {
+            std::memcpy(buf_.get(), data + first, len - first);
+        }
+        size_ += len;
+    }
+
+    // Exposes up to 2 contiguous readable spans directly inside `buf_` for
+    // zero-copy non-blocking `::writev(target_fd, iov, iovcnt)`.
+    size_t peek_read_spans(const uint8_t*& p0, size_t& n0,
+                           const uint8_t*& p1, size_t& n1) const noexcept {
+        if (size_ == 0) {
+            p0 = p1 = nullptr;
+            n0 = n1 = 0;
+            return 0;
+        }
+        p0 = buf_.get() + head_;
+        n0 = std::min(size_, cap_ - head_);
+        if (size_ > n0) {
+            p1 = buf_.get();
+            n1 = size_ - n0;
+            return 2;
+        }
+        p1 = nullptr;
+        n1 = 0;
+        return 1;
+    }
+
     size_t pop_front(uint8_t* out, size_t max_len) noexcept {
         const size_t take = std::min(max_len, size_);
         if (take == 0) return 0;

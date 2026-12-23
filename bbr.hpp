@@ -241,6 +241,10 @@ public:
         return stamp;
     }
 
+    std::chrono::steady_clock::time_point peek_next_send_time() const noexcept {
+        return next_send_time_;
+    }
+
     std::chrono::steady_clock::time_point reserve_pacing_slot(
         std::chrono::steady_clock::time_point now, size_t wire_bytes) noexcept {
         if (next_send_time_ < now) {

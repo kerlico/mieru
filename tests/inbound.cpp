@@ -1712,6 +1712,63 @@ int main() {
         }
     }
 
+    // 9. Sniffed-flow (`PrebufferedStream::try_adopt_native_tcp_fd`) + `NativeRelayReactor`
+    //    exact byte ordering & `Stats` uplink/downlink byte-accounting over TCP and UDP.
+    {
+        Stats sniff_stats;
+        Outbound sniff_ob;
+        NodeRoute nroute;
+        nroute.sniff = true;
+        nroute.default_choice = OutboundChoice::NativeV6;  // Would fail on IPv4 echo unless sniff rule hits!
+        nroute.rules.push_back(Rule{{"domain:sniff-adopt.test"}, OutboundChoice::NativeV4, std::nullopt});
+        sniff_ob.set_node_route("mieru-sniff-node", std::move(nroute));
+
+        const uint16_t sn_tcp = free_tcp_port(AF_INET);
+        const uint16_t sn_udp = free_udp_port(AF_INET);
+        MieruInbound sn_in("mieru-sniff-node", sniff_ob, sniff_stats);
+        assert(sn_in.add_user({"sn@test", "snuser", "snpass"}));
+        assert(sn_in.listen("127.0.0.1", sn_tcp, Transport::Tcp));
+        assert(sn_in.listen_udp("127.0.0.1", sn_udp, 1400));
+
+        const std::string hdr = "POST /upload HTTP/1.1\r\nHost: api.sniff-adopt.test\r\n\r\n";
+        std::vector<uint8_t> full_payload(hdr.begin(), hdr.end());
+        for (size_t i = 0; i < 65536; ++i) {
+            full_payload.push_back(static_cast<uint8_t>((i * 41 + 17) & 0xFF));
+        }
+
+        for (Transport outer : {Transport::Tcp, Transport::Udp}) {
+            auto land = make_mieru_landing(MieruLandingConfig{
+                "127.0.0.1", (outer == Transport::Tcp) ? sn_tcp : sn_udp, outer,
+                "snuser", "snpass", nullptr});
+            auto s = land(Destination{"127.0.0.1", echo_port, Transport::Tcp});
+            assert(s != nullptr);
+
+            std::vector<uint8_t> echoed(full_payload.size());
+            std::thread rth([&]() {
+                size_t got = 0;
+                while (got < echoed.size()) {
+                    size_t r = s->read(echoed.data() + got, echoed.size() - got);
+                    assert(r > 0);
+                    got += r;
+                }
+            });
+            size_t written = 0;
+            while (written < full_payload.size()) {
+                const size_t step = std::min<size_t>(16384, full_payload.size() - written);
+                assert(s->write(full_payload.data() + written, step) == step);
+                written += step;
+            }
+            rth.join();
+            assert(echoed == full_payload);
+        }
+
+        const uint64_t expected_bytes = static_cast<uint64_t>(full_payload.size()) * 2ULL;
+        assert(sniff_stats.get("inbound>>>mieru-sniff-node>>>traffic>>>uplink") == expected_bytes);
+        assert(sniff_stats.get("inbound>>>mieru-sniff-node>>>traffic>>>downlink") == expected_bytes);
+        assert(sniff_stats.get("user>>>sn@test>>>traffic>>>uplink") == expected_bytes);
+        assert(sniff_stats.get("user>>>sn@test>>>traffic>>>downlink") == expected_bytes);
+    }
+
     std::printf("mieru inbound + landing end-to-end tests ok\n");
     return 0;
 }
