@@ -62,3 +62,7 @@ ctest --test-dir build --output-on-failure
   ]
 }
 ```
+
+## License
+
+[MIT + NO CLAUDE License (MITNC-1.0)](LICENSE) (`SPDX-License-Identifier: LicenseRef-MITNC-1.0`)
