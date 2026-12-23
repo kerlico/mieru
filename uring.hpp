@@ -70,6 +70,9 @@ inline constexpr uint32_t kCqeFNotif = (1u << 3);
 
 inline constexpr uint32_t kSetupCoopTaskrun = (1u << 8);
 inline constexpr uint32_t kSetupSingleIssuer = (1u << 12);
+inline constexpr uint32_t kSetupDeferTaskrun = (1u << 13);
+
+inline constexpr uint32_t kPollAddMulti = (1u << 0);
 
 inline constexpr uint32_t kFeatSingleMmap = (1u << 0);
 inline constexpr uint32_t kFeatExtArg = (1u << 8);
@@ -291,14 +294,16 @@ public:
 
         struct io_uring_params p;
         int fd = -1;
-        const uint32_t flag_trials[3] = {
-            single_issuer
-                ? (uring_abi::kSetupSingleIssuer | uring_abi::kSetupCoopTaskrun)
-                : uring_abi::kSetupCoopTaskrun,
+        // Linux 6.1+ SINGLE_ISSUER | DEFER_TASKRUN defers all softirq task_work
+        // until this thread's io_uring_enter(GETEVENTS), eliminating cross-core
+        // IPIs and task_work cacheline bounce on dedicated reactor shards.
+        const uint32_t flag_trials[4] = {
+            uring_abi::kSetupSingleIssuer | uring_abi::kSetupDeferTaskrun,
+            uring_abi::kSetupSingleIssuer | uring_abi::kSetupCoopTaskrun,
             uring_abi::kSetupCoopTaskrun,
             0u,
         };
-        for (size_t ti = (single_issuer ? 0u : 1u); ti < 3u; ++ti) {
+        for (size_t ti = (single_issuer ? 0u : 2u); ti < 4u; ++ti) {
             std::memset(&p, 0, sizeof(p));
             p.flags = flag_trials[ti];
             fd = sys_io_uring_setup(entries, &p);
@@ -564,6 +569,7 @@ private:
         int fd{-1};
         short events{0};
         uint64_t user_data{0};
+        bool multi{false};
     };
 
     uint32_t cqe_ready_count() const noexcept {
@@ -591,7 +597,12 @@ private:
         size_t wi = 0;
         for (size_t i = 0; i < active_polls_.size(); ++i) {
             if (pfds[i].revents != 0) {
-                push_cqe(active_polls_[i].user_data, pfds[i].revents, 0);
+                const uint32_t cflags =
+                    active_polls_[i].multi ? uring_abi::kCqeFMore : 0u;
+                push_cqe(active_polls_[i].user_data, pfds[i].revents, cflags);
+                if (active_polls_[i].multi) {
+                    active_polls_[wi++] = active_polls_[i];
+                }
             } else {
                 active_polls_[wi++] = active_polls_[i];
             }
@@ -701,7 +712,8 @@ private:
             }
             case uring_abi::kOpPollAdd: {
                 active_polls_.push_back(PollReg{
-                    sqe.fd, static_cast<short>(sqe.op_flags), sqe.user_data});
+                    sqe.fd, static_cast<short>(sqe.op_flags), sqe.user_data,
+                    (sqe.len & uring_abi::kPollAddMulti) != 0});
                 break;
             }
             case uring_abi::kOpPollRemove: {
@@ -762,6 +774,7 @@ public:
         unflushed_head_ = __atomic_load_n(view_.sq_tail, __ATOMIC_RELAXED);
         unflushed_tail_ = unflushed_head_;
         zc_supported_ = true;
+        poll_multi_supported_ = true;
         ready_ = true;
         return true;
     }
@@ -779,6 +792,8 @@ public:
     bool available() const noexcept { return ready_; }
     bool sendmsg_zc_supported() const noexcept { return zc_supported_; }
     void disable_sendmsg_zc() noexcept { zc_supported_ = false; }
+    bool poll_multi_supported() const noexcept { return poll_multi_supported_; }
+    void disable_poll_multi() noexcept { poll_multi_supported_ = false; }
 
     uint32_t sq_capacity() const noexcept {
         return ready_ ? *view_.sq_entries : 0u;
@@ -887,12 +902,13 @@ public:
     }
 
     bool prep_poll_add(int fd, uint32_t poll_mask,
-                       uint64_t user_data) noexcept {
+                       uint64_t user_data, bool multishot = false) noexcept {
         uring_abi::Sqe* s = get_sqe();
         if (!s) return false;
         s->opcode = uring_abi::kOpPollAdd;
         s->fd = fd;
         s->op_flags = poll_mask;
+        s->len = (multishot && poll_multi_supported_) ? uring_abi::kPollAddMulti : 0u;
         s->user_data = user_data;
         return true;
     }
@@ -976,18 +992,14 @@ public:
         uint32_t to_sub = publish_sq_locked();
         size_t got = 0;
         while (got < expected) {
-            uring_abi::Cqe cqe;
-            while (pop_cqe(cqe)) {
-                if (cqe.user_data == uring_abi::kInternalTimeoutUserData) {
-                    continue;
-                }
+            for_each_cqe([&](const uring_abi::Cqe& cqe) noexcept {
                 if (is_target(cqe)) {
                     on_target(cqe);
                     ++got;
                 } else {
                     on_other(cqe);
                 }
-            }
+            });
             if (got >= expected) break;
             const uint32_t need = static_cast<uint32_t>(expected - got);
             const int rc = backend_.enter(to_sub, need,
@@ -1005,6 +1017,27 @@ public:
         if (!ready_) return false;
         return __atomic_load_n(view_.cq_tail, __ATOMIC_ACQUIRE) !=
                __atomic_load_n(view_.cq_head, __ATOMIC_RELAXED);
+    }
+
+    template <typename Fn>
+    size_t for_each_cqe(Fn&& fn) noexcept {
+        if (!ready_) return 0;
+        uint32_t head = __atomic_load_n(view_.cq_head, __ATOMIC_RELAXED);
+        const uint32_t tail = __atomic_load_n(view_.cq_tail, __ATOMIC_ACQUIRE);
+        if (head == tail) return 0;
+        const uint32_t mask = *view_.cq_mask;
+        size_t count = 0;
+        while (head != tail) {
+            const uring_abi::Cqe cqe = view_.cqes[head & mask];
+            ++head;
+            if (cqe.user_data == uring_abi::kInternalTimeoutUserData) {
+                continue;
+            }
+            ++count;
+            fn(cqe);
+        }
+        __atomic_store_n(view_.cq_head, head, __ATOMIC_RELEASE);
+        return count;
     }
 
     bool pop_cqe(uring_abi::Cqe& out) noexcept {
@@ -1045,6 +1078,7 @@ private:
     uint32_t unflushed_tail_{0};
     bool ready_{false};
     bool zc_supported_{true};
+    bool poll_multi_supported_{true};
 };
 
 #if KERLICO_HAS_LINUX_IO_URING
