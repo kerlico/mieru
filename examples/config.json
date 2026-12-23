@@ -1,0 +1,15 @@
+{
+  "listen": "0.0.0.0",
+  "mtu": 1400,
+  "outbound": "auto",
+  "portBindings": [
+    { "port": 2012, "protocol": "TCP" },
+    { "port": 2012, "protocol": "UDP" }
+  ],
+  "users": [
+    {
+      "name": "alice",
+      "password": "change-me-strong-password"
+    }
+  ]
+}
