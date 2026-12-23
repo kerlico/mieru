@@ -1769,6 +1769,78 @@ int main() {
         assert(sniff_stats.get("user>>>sn@test>>>traffic>>>downlink") == expected_bytes);
     }
 
+    // 10. Multi-stream high-volume zero-copy scatter/gather stress:
+    //     4 multiplexed streams x 333,337 bytes (crossing 256 KiB BufferedTcpInput
+    //     compactions, 4-way ::readv headroom seal_frame_inplace + partial tail,
+    //     in.buf zero-copy ::writev, UDP batch8 + tail-masked SIMD, and 250us/32KiB
+    //     UDP uplink micro-coalescing) with byte-exact Stats verification.
+    {
+        Stats zc_stats;
+        Outbound zc_ob;
+        NodeRoute zroute;
+        zroute.sniff = false;
+        zroute.default_choice = OutboundChoice::NativeV4;
+        zc_ob.set_node_route("mieru-zc-node", std::move(zroute));
+
+        const uint16_t zc_tcp = free_tcp_port(AF_INET);
+        const uint16_t zc_udp = free_udp_port(AF_INET);
+        MieruInbound zc_in("mieru-zc-node", zc_ob, zc_stats);
+        assert(zc_in.add_user({"zc@test", "zcuser", "zcpass"}));
+        assert(zc_in.listen("127.0.0.1", zc_tcp, Transport::Tcp));
+        assert(zc_in.listen_udp("127.0.0.1", zc_udp, 1400));
+
+        static constexpr size_t kStreams = 4;
+        static constexpr size_t kBytesPerStream = 333337;  // non-power-of-2 > 256 KiB
+
+        for (Transport outer : {Transport::Tcp, Transport::Udp}) {
+            auto land = make_mieru_landing(MieruLandingConfig{
+                "127.0.0.1", (outer == Transport::Tcp) ? zc_tcp : zc_udp, outer,
+                "zcuser", "zcpass", nullptr});
+
+            std::vector<std::thread> workers;
+            workers.reserve(kStreams);
+            for (size_t sid = 0; sid < kStreams; ++sid) {
+                workers.emplace_back([&, sid]() {
+                    std::vector<uint8_t> payload(kBytesPerStream);
+                    for (size_t i = 0; i < payload.size(); ++i) {
+                        payload[i] = static_cast<uint8_t>(
+                            ((i * 73) ^ (sid * 199) ^ (i >> 9)) & 0xFF);
+                    }
+                    auto s = land(
+                        Destination{"127.0.0.1", echo_port, Transport::Tcp});
+                    assert(s != nullptr);
+                    std::vector<uint8_t> echoed(payload.size());
+                    std::thread rth([&]() {
+                        read_stream_exact(*s, echoed.data(), echoed.size());
+                    });
+                    size_t off = 0;
+                    size_t chunk = 91003;  // prime write step exercises every partial boundary
+                    while (off < payload.size()) {
+                        const size_t step =
+                            std::min(chunk, payload.size() - off);
+                        write_stream_all(*s, payload.data() + off, step);
+                        off += step;
+                        chunk = (chunk == 91003) ? 4099 : 91003;
+                    }
+                    rth.join();
+                    assert(echoed == payload);
+                });
+            }
+            for (auto& w : workers) w.join();
+        }
+
+        const uint64_t expected_total =
+            static_cast<uint64_t>(kStreams) * kBytesPerStream * 2ULL;
+        assert(zc_stats.get("inbound>>>mieru-zc-node>>>traffic>>>uplink") ==
+               expected_total);
+        assert(zc_stats.get("inbound>>>mieru-zc-node>>>traffic>>>downlink") ==
+               expected_total);
+        assert(zc_stats.get("user>>>zc@test>>>traffic>>>uplink") ==
+               expected_total);
+        assert(zc_stats.get("user>>>zc@test>>>traffic>>>downlink") ==
+               expected_total);
+    }
+
     std::printf("mieru inbound + landing end-to-end tests ok\n");
     return 0;
 }

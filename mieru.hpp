@@ -181,6 +181,20 @@ uint32_t chacha20_poly1305_open_meta32_batch4(
     const uint8_t* const sealed_ptrs[4],
     uint8_t out_plain[4][METADATA_LEN]) noexcept;
 
+// 8-packet transposed SIMD ChaCha20-Poly1305 (8-way AVX2 YMM on x86_64,
+// 2x 4-way NEON on ARM64) for full 8-packet UDP TX/RX bursts.
+void chacha20_poly1305_seal_meta32_batch8(
+    const uint8_t subkeys[8][KEY_LEN],
+    const uint8_t nonces[8][NONCE_LEN],
+    const uint8_t plain_meta[8][METADATA_LEN],
+    uint8_t out_sealed[8][METADATA_LEN + TAG_LEN]) noexcept;
+
+uint32_t chacha20_poly1305_open_meta32_batch8(
+    const uint8_t subkeys[8][KEY_LEN],
+    const uint8_t* const nonce_ptrs[8],
+    const uint8_t* const sealed_ptrs[8],
+    uint8_t out_plain[8][METADATA_LEN]) noexcept;
+
 // Implicit-nonce stream AEAD for one direction of a TCP carrier. Caches the
 // 32-byte HChaCha20 subkey across 2^64 increments and calls BoringSSL's fused
 // ChaCha20-Poly1305 assembly directly, re-deriving only on 64-bit counter wrap.
@@ -215,6 +229,19 @@ public:
                          const uint8_t* payload, size_t payload_len,
                          const uint8_t* suffix, size_t suffix_len,
                          uint8_t*& dst) noexcept;
+
+    // Zero-copy in-place TCP segment sealer for `::readv` headroom buffers:
+    // assumes `payload_len` bytes of plaintext ALREADY sit inside `frame_start`
+    // at exact offset `(has_nonce() ? 0 : NONCE_LEN) + METADATA_LEN + TAG_LEN + prefix_len`,
+    // seals metadata + encrypts payload 100% in-place + appends tag & suffix,
+    // and sets `out_frame_end` to the byte immediately past the sealed frame.
+    bool seal_frame_inplace(const UserHintHasher& hint,
+                            const uint8_t meta32[METADATA_LEN],
+                            const uint8_t* prefix, size_t prefix_len,
+                            size_t payload_len,
+                            const uint8_t* suffix, size_t suffix_len,
+                            uint8_t* frame_start,
+                            uint8_t*& out_frame_end) noexcept;
 
     // Reserves `num_ops` consecutive implicit nonces in O(1) when the stream
     // subkey is already active and `[nonce_lo64_ + 1, nonce_lo64_ + num_ops]`

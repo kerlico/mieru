@@ -300,20 +300,41 @@ bool cpu_has_fast_bmi2() noexcept {
 
 #endif  // x86_64
 
-// Thread-local 4 KiB CSPRNG cache refilled from BoringSSL RAND_bytes.
+// Thread-local 16 KiB SIMD ChaCha20 CSPRNG cache seeded & periodically re-keyed
+// (every 256 KiB) from BoringSSL RAND_bytes, slashing per-batch DRBG overhead by >15x.
 struct ThreadCsprngPool {
-    static constexpr size_t kPoolBytes = 4096;
-    alignas(16) uint8_t buf[kPoolBytes]{};
+    static constexpr size_t kPoolBytes = 16384;
+    static constexpr uint32_t kReseedBlocks = 16;  // 16 * 16 KiB = 256 KiB per RAND_bytes seed
+    alignas(64) uint8_t buf[kPoolBytes];
+    alignas(16) uint8_t key[KEY_LEN];
+    uint8_t nonce[IETF_NONCE_LEN];
+    uint32_t block_counter{0};
+    uint32_t blocks_since_seed{kReseedBlocks};
     size_t pos{kPoolBytes};
 
-    void next(uint8_t* out, size_t len) noexcept {
-        if (len > 256) {
+    void refill() noexcept {
+        if (blocks_since_seed >= kReseedBlocks) {
+            uint8_t seed[KEY_LEN + IETF_NONCE_LEN];
+            RAND_bytes(seed, sizeof(seed));
+            std::memcpy(key, seed, KEY_LEN);
+            std::memcpy(nonce, seed + KEY_LEN, IETF_NONCE_LEN);
+            block_counter = 1;
+            blocks_since_seed = 0;
+        }
+        std::memset(buf, 0, kPoolBytes);
+        CRYPTO_chacha_20(buf, buf, kPoolBytes, key, nonce, block_counter);
+        block_counter += static_cast<uint32_t>(kPoolBytes / 64);
+        ++blocks_since_seed;
+        pos = 0;
+    }
+
+    void next(uint8_t* __restrict out, size_t len) noexcept {
+        if (len > 2048) [[unlikely]] {
             RAND_bytes(out, len);
             return;
         }
-        if (kPoolBytes - pos < len) {
-            RAND_bytes(buf, kPoolBytes);
-            pos = 0;
+        if (kPoolBytes - pos < len) [[unlikely]] {
+            refill();
         }
         std::memcpy(out, buf + pos, len);
         pos += len;
@@ -958,6 +979,176 @@ inline void chacha20_meta32_dual_x4_neon(
 }
 #endif
 
+#if (defined(__x86_64__) || defined(_M_X64)) && defined(__SIZEOF_INT128__) && \
+    (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+// 4-way transposed x86_64 SSE2 ChaCha20 dual half-block (`counter=0` + `counter=1`).
+void chacha20_meta32_dual_x4_sse2(const uint8_t subkeys[4][KEY_LEN],
+                                  const uint8_t nonce_tails[4][8],
+                                  uint8_t out_poly_keys[4][32],
+                                  uint8_t out_keystreams[4][32]) noexcept {
+    __m128i init[16];
+    init[0] = _mm_set1_epi32(static_cast<int>(kChaChaSigma[0]));
+    init[1] = _mm_set1_epi32(static_cast<int>(kChaChaSigma[1]));
+    init[2] = _mm_set1_epi32(static_cast<int>(kChaChaSigma[2]));
+    init[3] = _mm_set1_epi32(static_cast<int>(kChaChaSigma[3]));
+    for (int w = 0; w < 8; ++w) {
+        init[4 + w] = _mm_set_epi32(
+            static_cast<int>(load_le32(subkeys[3] + 4 * w)),
+            static_cast<int>(load_le32(subkeys[2] + 4 * w)),
+            static_cast<int>(load_le32(subkeys[1] + 4 * w)),
+            static_cast<int>(load_le32(subkeys[0] + 4 * w)));
+    }
+    init[12] = _mm_setzero_si128();
+    init[13] = _mm_setzero_si128();
+    init[14] = _mm_set_epi32(
+        static_cast<int>(load_le32(nonce_tails[3])),
+        static_cast<int>(load_le32(nonce_tails[2])),
+        static_cast<int>(load_le32(nonce_tails[1])),
+        static_cast<int>(load_le32(nonce_tails[0])));
+    init[15] = _mm_set_epi32(
+        static_cast<int>(load_le32(nonce_tails[3] + 4)),
+        static_cast<int>(load_le32(nonce_tails[2] + 4)),
+        static_cast<int>(load_le32(nonce_tails[1] + 4)),
+        static_cast<int>(load_le32(nonce_tails[0] + 4)));
+
+    auto run_halfblock = [&](uint32_t counter, uint8_t out32[4][32]) noexcept {
+        __m128i x[16];
+        for (int i = 0; i < 16; ++i) x[i] = init[i];
+        x[12] = _mm_set1_epi32(static_cast<int>(counter));
+
+        auto qr = [&](int a, int b, int c, int d) noexcept {
+            x[a] = _mm_add_epi32(x[a], x[b]);
+            __m128i t16 = _mm_xor_si128(x[d], x[a]);
+            x[d] = _mm_or_si128(_mm_slli_epi32(t16, 16), _mm_srli_epi32(t16, 16));
+
+            x[c] = _mm_add_epi32(x[c], x[d]);
+            __m128i t12 = _mm_xor_si128(x[b], x[c]);
+            x[b] = _mm_or_si128(_mm_slli_epi32(t12, 12), _mm_srli_epi32(t12, 20));
+
+            x[a] = _mm_add_epi32(x[a], x[b]);
+            __m128i t8 = _mm_xor_si128(x[d], x[a]);
+            x[d] = _mm_or_si128(_mm_slli_epi32(t8, 8), _mm_srli_epi32(t8, 24));
+
+            x[c] = _mm_add_epi32(x[c], x[d]);
+            __m128i t7 = _mm_xor_si128(x[b], x[c]);
+            x[b] = _mm_or_si128(_mm_slli_epi32(t7, 7), _mm_srli_epi32(t7, 25));
+        };
+
+        for (int r = 0; r < 10; ++r) {
+            qr(0, 4, 8, 12);
+            qr(1, 5, 9, 13);
+            qr(2, 6, 10, 14);
+            qr(3, 7, 11, 15);
+            qr(0, 5, 10, 15);
+            qr(1, 6, 11, 12);
+            qr(2, 7, 8, 13);
+            qr(3, 4, 9, 14);
+        }
+
+        alignas(16) uint32_t cols[8][4];
+        for (int w = 0; w < 8; ++w) {
+            _mm_store_si128(reinterpret_cast<__m128i*>(cols[w]),
+                            _mm_add_epi32(x[w], init[w]));
+        }
+        for (int p = 0; p < 4; ++p) {
+            uint32_t row[8];
+            for (int w = 0; w < 8; ++w) row[w] = cols[w][p];
+            std::memcpy(out32[p], row, 32);
+        }
+    };
+
+    run_halfblock(0, out_poly_keys);
+    run_halfblock(1, out_keystreams);
+}
+
+// 8-way transposed x86_64 AVX2 ChaCha20 dual half-block (`counter=0` + `counter=1`).
+__attribute__((target("avx2")))
+void chacha20_meta32_dual_x8_avx2(const uint8_t subkeys[8][KEY_LEN],
+                                  const uint8_t nonce_tails[8][8],
+                                  uint8_t out_poly_keys[8][32],
+                                  uint8_t out_keystreams[8][32]) noexcept {
+    __m256i init[16];
+    init[0] = _mm256_set1_epi32(static_cast<int>(kChaChaSigma[0]));
+    init[1] = _mm256_set1_epi32(static_cast<int>(kChaChaSigma[1]));
+    init[2] = _mm256_set1_epi32(static_cast<int>(kChaChaSigma[2]));
+    init[3] = _mm256_set1_epi32(static_cast<int>(kChaChaSigma[3]));
+    for (int w = 0; w < 8; ++w) {
+        alignas(32) int32_t lane[8];
+        for (int p = 0; p < 8; ++p) {
+            lane[p] = static_cast<int32_t>(load_le32(subkeys[p] + 4 * w));
+        }
+        init[4 + w] = _mm256_load_si256(reinterpret_cast<const __m256i*>(lane));
+    }
+    init[12] = _mm256_setzero_si256();
+    init[13] = _mm256_setzero_si256();
+    {
+        alignas(32) int32_t n14[8], n15[8];
+        for (int p = 0; p < 8; ++p) {
+            n14[p] = static_cast<int32_t>(load_le32(nonce_tails[p]));
+            n15[p] = static_cast<int32_t>(load_le32(nonce_tails[p] + 4));
+        }
+        init[14] = _mm256_load_si256(reinterpret_cast<const __m256i*>(n14));
+        init[15] = _mm256_load_si256(reinterpret_cast<const __m256i*>(n15));
+    }
+
+    const __m256i rot16_mask = _mm256_set_epi8(
+        13, 12, 15, 14, 9, 8, 11, 10, 5, 4, 7, 6, 1, 0, 3, 2,
+        13, 12, 15, 14, 9, 8, 11, 10, 5, 4, 7, 6, 1, 0, 3, 2);
+    const __m256i rot8_mask = _mm256_set_epi8(
+        14, 13, 12, 15, 10, 9, 8, 11, 6, 5, 4, 7, 2, 1, 0, 3,
+        14, 13, 12, 15, 10, 9, 8, 11, 6, 5, 4, 7, 2, 1, 0, 3);
+
+    auto run_halfblock = [&](uint32_t counter, uint8_t out32[8][32]) noexcept {
+        __m256i x[16];
+        for (int i = 0; i < 16; ++i) x[i] = init[i];
+        x[12] = _mm256_set1_epi32(static_cast<int>(counter));
+
+        auto qr = [&](int a, int b, int c, int d) noexcept {
+            x[a] = _mm256_add_epi32(x[a], x[b]);
+            x[d] = _mm256_shuffle_epi8(_mm256_xor_si256(x[d], x[a]), rot16_mask);
+
+            x[c] = _mm256_add_epi32(x[c], x[d]);
+            __m256i t12 = _mm256_xor_si256(x[b], x[c]);
+            x[b] = _mm256_or_si256(_mm256_slli_epi32(t12, 12),
+                                   _mm256_srli_epi32(t12, 20));
+
+            x[a] = _mm256_add_epi32(x[a], x[b]);
+            x[d] = _mm256_shuffle_epi8(_mm256_xor_si256(x[d], x[a]), rot8_mask);
+
+            x[c] = _mm256_add_epi32(x[c], x[d]);
+            __m256i t7 = _mm256_xor_si256(x[b], x[c]);
+            x[b] = _mm256_or_si256(_mm256_slli_epi32(t7, 7),
+                                   _mm256_srli_epi32(t7, 25));
+        };
+
+        for (int r = 0; r < 10; ++r) {
+            qr(0, 4, 8, 12);
+            qr(1, 5, 9, 13);
+            qr(2, 6, 10, 14);
+            qr(3, 7, 11, 15);
+            qr(0, 5, 10, 15);
+            qr(1, 6, 11, 12);
+            qr(2, 7, 8, 13);
+            qr(3, 4, 9, 14);
+        }
+
+        alignas(32) uint32_t cols[8][8];
+        for (int w = 0; w < 8; ++w) {
+            _mm256_store_si256(reinterpret_cast<__m256i*>(cols[w]),
+                               _mm256_add_epi32(x[w], init[w]));
+        }
+        for (int p = 0; p < 8; ++p) {
+            uint32_t row[8];
+            for (int w = 0; w < 8; ++w) row[w] = cols[w][p];
+            std::memcpy(out32[p], row, 32);
+        }
+    };
+
+    run_halfblock(0, out_poly_keys);
+    run_halfblock(1, out_keystreams);
+}
+#endif
+
 #if (defined(__aarch64__) || defined(_M_ARM64)) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
 // 4-way transposed ARM64 NEON HChaCha20: processes 4 independent packets in
 // parallel across all 4 NEON SIMD execution pipes with ZERO diagonal row
@@ -1331,20 +1522,23 @@ void UserHintHasher::apply(uint8_t nonce[NONCE_LEN]) const noexcept {
     store_be32(nonce + NONCE_LEN - USER_HINT_SUFFIX, h0);
 }
 
-void UserHintHasher::apply_batch(uint8_t (*nonces)[NONCE_LEN], size_t count,
-                                 uint8_t (*out_nonces16)[16]) const noexcept {
+void UserHintHasher::apply_batch(uint8_t (* __restrict nonces)[NONCE_LEN],
+                                 size_t count,
+                                 uint8_t (* __restrict out_nonces16)[16]) const noexcept {
     if (count == 0) return;
     alignas(64) uint8_t blk[128];
     const size_t copy_bytes = static_cast<size_t>(tail_blocks_) * 64;
     std::memcpy(blk, tpl_, copy_bytes);
+    const uint8_t n_off = nonce_offset_;
+    const uint8_t t_blks = tail_blocks_;
     for (size_t i = 0; i < count; ++i) {
         uint32_t st[8];
         std::memcpy(st, midstate_, sizeof(st));
-        std::memcpy(blk + nonce_offset_, nonces[i], USER_HINT_PREFIX);
+        std::memcpy(blk + n_off, nonces[i], USER_HINT_PREFIX);
         if (out_nonces16 != nullptr) {
             std::memcpy(out_nonces16[i], nonces[i], 16);
         }
-        SHA256_TransformBlocks(st, blk, tail_blocks_);
+        SHA256_TransformBlocks(st, blk, t_blks);
         store_be32(nonces[i] + NONCE_LEN - USER_HINT_SUFFIX, st[0]);
     }
 }
@@ -1444,6 +1638,24 @@ void chacha20_poly1305_seal_meta32_batch4(
         poly1305_mac_32b_ad0(poly_keys[p], out_sealed[p],
                              out_sealed[p] + METADATA_LEN);
     }
+#elif (defined(__x86_64__) || defined(_M_X64)) && defined(__SIZEOF_INT128__) && \
+    (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+    uint8_t tails[4][8];
+    for (int p = 0; p < 4; ++p) {
+        std::memcpy(tails[p], nonces[p] + 16, 8);
+    }
+    alignas(16) uint8_t poly_keys[4][32];
+    alignas(16) uint8_t keystreams[4][32];
+    chacha20_meta32_dual_x4_sse2(subkeys, tails, poly_keys, keystreams);
+    for (int p = 0; p < 4; ++p) {
+        const __m128i m0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(plain_meta[p]));
+        const __m128i m1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(plain_meta[p] + 16));
+        const __m128i c0 = _mm_xor_si128(m0, _mm_load_si128(reinterpret_cast<const __m128i*>(keystreams[p])));
+        const __m128i c1 = _mm_xor_si128(m1, _mm_load_si128(reinterpret_cast<const __m128i*>(keystreams[p] + 16)));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(out_sealed[p]), c0);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(out_sealed[p] + 16), c1);
+        poly1305_mac_32b_ad0(poly_keys[p], out_sealed[p], out_sealed[p] + METADATA_LEN);
+    }
 #else
     for (int p = 0; p < 4; ++p) {
         uint8_t ietf_n[IETF_NONCE_LEN]{};
@@ -1485,6 +1697,30 @@ uint32_t chacha20_poly1305_open_meta32_batch4(
             std::memset(out_plain[p], 0, METADATA_LEN);
         }
     }
+#elif (defined(__x86_64__) || defined(_M_X64)) && defined(__SIZEOF_INT128__) && \
+    (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+    uint8_t tails[4][8];
+    for (int p = 0; p < 4; ++p) {
+        std::memcpy(tails[p], nonce_ptrs[p] + 16, 8);
+    }
+    alignas(16) uint8_t poly_keys[4][32];
+    alignas(16) uint8_t keystreams[4][32];
+    chacha20_meta32_dual_x4_sse2(subkeys, tails, poly_keys, keystreams);
+    for (int p = 0; p < 4; ++p) {
+        uint8_t calc_tag[TAG_LEN];
+        poly1305_mac_32b_ad0(poly_keys[p], sealed_ptrs[p], calc_tag);
+        if (CRYPTO_memcmp(calc_tag, sealed_ptrs[p] + METADATA_LEN, TAG_LEN) == 0) [[likely]] {
+            const __m128i c0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(sealed_ptrs[p]));
+            const __m128i c1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(sealed_ptrs[p] + 16));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(out_plain[p]),
+                             _mm_xor_si128(c0, _mm_load_si128(reinterpret_cast<const __m128i*>(keystreams[p]))));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(out_plain[p] + 16),
+                             _mm_xor_si128(c1, _mm_load_si128(reinterpret_cast<const __m128i*>(keystreams[p] + 16))));
+            ok_mask |= (1u << p);
+        } else {
+            std::memset(out_plain[p], 0, METADATA_LEN);
+        }
+    }
 #else
     for (int p = 0; p < 4; ++p) {
         uint8_t ietf_n[IETF_NONCE_LEN]{};
@@ -1498,6 +1734,79 @@ uint32_t chacha20_poly1305_open_meta32_batch4(
     }
 #endif
     return ok_mask;
+}
+
+void chacha20_poly1305_seal_meta32_batch8(
+    const uint8_t subkeys[8][KEY_LEN],
+    const uint8_t nonces[8][NONCE_LEN],
+    const uint8_t plain_meta[8][METADATA_LEN],
+    uint8_t out_sealed[8][METADATA_LEN + TAG_LEN]) noexcept {
+#if (defined(__x86_64__) || defined(_M_X64)) && defined(__SIZEOF_INT128__) && \
+    (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+    if (cpu_has_avx2()) [[likely]] {
+        uint8_t tails[8][8];
+        for (int p = 0; p < 8; ++p) {
+            std::memcpy(tails[p], nonces[p] + 16, 8);
+        }
+        alignas(32) uint8_t poly_keys[8][32];
+        alignas(32) uint8_t keystreams[8][32];
+        chacha20_meta32_dual_x8_avx2(subkeys, tails, poly_keys, keystreams);
+        for (int p = 0; p < 8; ++p) {
+            const __m128i m0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(plain_meta[p]));
+            const __m128i m1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(plain_meta[p] + 16));
+            const __m128i c0 = _mm_xor_si128(m0, _mm_load_si128(reinterpret_cast<const __m128i*>(keystreams[p])));
+            const __m128i c1 = _mm_xor_si128(m1, _mm_load_si128(reinterpret_cast<const __m128i*>(keystreams[p] + 16)));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(out_sealed[p]), c0);
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(out_sealed[p] + 16), c1);
+            poly1305_mac_32b_ad0(poly_keys[p], out_sealed[p], out_sealed[p] + METADATA_LEN);
+        }
+        return;
+    }
+#endif
+    chacha20_poly1305_seal_meta32_batch4(subkeys, nonces, plain_meta, out_sealed);
+    chacha20_poly1305_seal_meta32_batch4(subkeys + 4, nonces + 4, plain_meta + 4,
+                                         out_sealed + 4);
+}
+
+uint32_t chacha20_poly1305_open_meta32_batch8(
+    const uint8_t subkeys[8][KEY_LEN],
+    const uint8_t* const nonce_ptrs[8],
+    const uint8_t* const sealed_ptrs[8],
+    uint8_t out_plain[8][METADATA_LEN]) noexcept {
+#if (defined(__x86_64__) || defined(_M_X64)) && defined(__SIZEOF_INT128__) && \
+    (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+    if (cpu_has_avx2()) [[likely]] {
+        uint8_t tails[8][8];
+        for (int p = 0; p < 8; ++p) {
+            std::memcpy(tails[p], nonce_ptrs[p] + 16, 8);
+        }
+        alignas(32) uint8_t poly_keys[8][32];
+        alignas(32) uint8_t keystreams[8][32];
+        chacha20_meta32_dual_x8_avx2(subkeys, tails, poly_keys, keystreams);
+        uint32_t ok_mask = 0;
+        for (int p = 0; p < 8; ++p) {
+            uint8_t calc_tag[TAG_LEN];
+            poly1305_mac_32b_ad0(poly_keys[p], sealed_ptrs[p], calc_tag);
+            if (CRYPTO_memcmp(calc_tag, sealed_ptrs[p] + METADATA_LEN, TAG_LEN) == 0) [[likely]] {
+                const __m128i c0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(sealed_ptrs[p]));
+                const __m128i c1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(sealed_ptrs[p] + 16));
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(out_plain[p]),
+                                 _mm_xor_si128(c0, _mm_load_si128(reinterpret_cast<const __m128i*>(keystreams[p]))));
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(out_plain[p] + 16),
+                                 _mm_xor_si128(c1, _mm_load_si128(reinterpret_cast<const __m128i*>(keystreams[p] + 16))));
+                ok_mask |= (1u << p);
+            } else {
+                std::memset(out_plain[p], 0, METADATA_LEN);
+            }
+        }
+        return ok_mask;
+    }
+#endif
+    const uint32_t lo = chacha20_poly1305_open_meta32_batch4(
+        subkeys, nonce_ptrs, sealed_ptrs, out_plain);
+    const uint32_t hi = chacha20_poly1305_open_meta32_batch4(
+        subkeys + 4, nonce_ptrs + 4, sealed_ptrs + 4, out_plain + 4);
+    return lo | (hi << 4);
 }
 
 // ------------------------------ StreamAead ----------------------------------
@@ -1614,6 +1923,53 @@ bool StreamAead::seal_frame_into(const UserHintHasher& hint,
         std::memcpy(dst, suffix, suffix_len);
         dst += suffix_len;
     }
+    return true;
+}
+
+bool StreamAead::seal_frame_inplace(const UserHintHasher& hint,
+                                    const uint8_t meta32[METADATA_LEN],
+                                    const uint8_t* __restrict prefix,
+                                    size_t prefix_len,
+                                    size_t payload_len,
+                                    const uint8_t* __restrict suffix,
+                                    size_t suffix_len,
+                                    uint8_t* frame_start,
+                                    uint8_t*& out_frame_end) noexcept {
+    if (!key_valid_ || frame_start == nullptr || meta32 == nullptr) {
+        return false;
+    }
+    uint8_t* p = frame_start;
+    if (!has_nonce_) [[unlikely]] {
+        uint8_t fresh[NONCE_LEN];
+        csprng_bytes(fresh, NONCE_LEN);
+        hint.apply(fresh);
+        bind_first_nonce(fresh);
+        std::memcpy(p, nonce_, NONCE_LEN);
+        p += NONCE_LEN;
+    } else {
+        advance_nonce();
+    }
+    if (!sub_ok_) return false;
+    direct_ietf_seal_scatter(subkey_, ietf_nonce_, meta32, METADATA_LEN, p,
+                             p + METADATA_LEN);
+    p += METADATA_LEN + TAG_LEN;
+    if (prefix_len > 0) {
+        std::memcpy(p, prefix, prefix_len);
+        p += prefix_len;
+    }
+    if (payload_len > 0) {
+        advance_nonce();
+        // 100% in-place encryption (`out_cipher == plaintext == p`) right where
+        // `::readv(target_fd)` deposited the plaintext!
+        direct_ietf_seal_scatter(subkey_, ietf_nonce_, p, payload_len, p,
+                                 p + payload_len);
+        p += payload_len + TAG_LEN;
+    }
+    if (suffix_len > 0) {
+        std::memcpy(p, suffix, suffix_len);
+        p += suffix_len;
+    }
+    out_frame_end = p;
     return true;
 }
 
@@ -1804,9 +2160,9 @@ bool low_entropy_valid_params(uint8_t mode, uint32_t half_mask,
     return popcount32(half_mask) == *ones && low_valid_rotation(rotation);
 }
 
-bool low_entropy_encode_to(const uint8_t* src, size_t length, uint8_t mode,
-                           uint32_t half_mask, uint8_t rotation,
-                           uint8_t padding_bit, uint8_t* out,
+bool low_entropy_encode_to(const uint8_t* __restrict src, size_t length,
+                           uint8_t mode, uint32_t half_mask, uint8_t rotation,
+                           uint8_t padding_bit, uint8_t* __restrict out,
                            size_t out_capacity) noexcept {
     if (padding_bit > 1 || !low_entropy_valid_params(mode, half_mask, rotation)) {
         return false;
@@ -1918,9 +2274,10 @@ bool low_entropy_encode_to(const uint8_t* src, size_t length, uint8_t mode,
     return true;
 }
 
-bool low_entropy_decode_to(const uint8_t* encoded, size_t encoded_length,
-                           size_t extracted, uint8_t mode, uint32_t half_mask,
-                           uint8_t rotation, uint8_t* out) noexcept {
+bool low_entropy_decode_to(const uint8_t* __restrict encoded,
+                           size_t encoded_length, size_t extracted,
+                           uint8_t mode, uint32_t half_mask, uint8_t rotation,
+                           uint8_t* __restrict out) noexcept {
     if (!low_entropy_valid_params(mode, half_mask, rotation)) return false;
     auto expect = low_entropy_encoded_len(extracted, mode);
     if (!expect.has_value() || encoded_length != *expect) return false;

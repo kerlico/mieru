@@ -38,11 +38,190 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <optional>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
 namespace kerlico::mieru {
+
+// ----------- 0. 64B-Aligned Uninitialized Slab & Zero-Init SmallVec ---------
+
+// Cache-line (64-byte) aligned raw byte buffer that NEVER pays `std::vector`'s
+// mandatory `memset(0)` zero-initialization tax on construction or growth.
+class AlignedRawBuf {
+public:
+    AlignedRawBuf() noexcept = default;
+    explicit AlignedRawBuf(size_t initial_cap) { ensure_capacity(initial_cap); }
+
+    ~AlignedRawBuf() noexcept { release(); }
+
+    AlignedRawBuf(const AlignedRawBuf&) = delete;
+    AlignedRawBuf& operator=(const AlignedRawBuf&) = delete;
+
+    AlignedRawBuf(AlignedRawBuf&& o) noexcept : ptr_(o.ptr_), cap_(o.cap_) {
+        o.ptr_ = nullptr;
+        o.cap_ = 0;
+    }
+
+    AlignedRawBuf& operator=(AlignedRawBuf&& o) noexcept {
+        if (this != &o) {
+            release();
+            ptr_ = o.ptr_;
+            cap_ = o.cap_;
+            o.ptr_ = nullptr;
+            o.cap_ = 0;
+        }
+        return *this;
+    }
+
+    uint8_t* data() noexcept { return ptr_; }
+    const uint8_t* data() const noexcept { return ptr_; }
+    size_t capacity() const noexcept { return cap_; }
+    bool empty() const noexcept { return cap_ == 0; }
+
+    uint8_t& operator[](size_t i) noexcept { return ptr_[i]; }
+    const uint8_t& operator[](size_t i) const noexcept { return ptr_[i]; }
+
+    void ensure_capacity(size_t min_cap, size_t preserve_bytes = 0) {
+        if (min_cap <= cap_) return;
+        const size_t aligned_cap = (min_cap + 63u) & ~size_t(63u);
+        auto* next = static_cast<uint8_t*>(
+            ::operator new[](aligned_cap, std::align_val_t{64}));
+        if (preserve_bytes > 0 && ptr_ != nullptr) {
+            std::memcpy(next, ptr_, std::min(preserve_bytes, cap_));
+        }
+        release();
+        ptr_ = next;
+        cap_ = aligned_cap;
+    }
+
+    void release() noexcept {
+        if (ptr_ != nullptr) {
+            ::operator delete[](ptr_, std::align_val_t{64});
+            ptr_ = nullptr;
+            cap_ = 0;
+        }
+    }
+
+private:
+    uint8_t* ptr_{nullptr};
+    size_t cap_{0};
+};
+
+// Uninitialized inline buffer with rare-overflow heap spill. Constructing an
+// empty `SmallVec<T, InlineN>` executes ONE single integer store (`size_ = 0`)
+// with ZERO `T()` default-constructor calls, ZERO `memset`, and ZERO heap
+// allocations while `size() <= InlineN`.
+template <typename T, size_t InlineN>
+class SmallVec {
+public:
+    static_assert(InlineN > 0, "InlineN must be > 0");
+
+    SmallVec() noexcept : data_(inline_ptr()) {}
+    ~SmallVec() noexcept {
+        clear();
+        if (data_ != inline_ptr()) {
+            ::operator delete[](data_, std::align_val_t{alignof(T)});
+        }
+    }
+
+    SmallVec(const SmallVec&) = delete;
+    SmallVec& operator=(const SmallVec&) = delete;
+
+    SmallVec(SmallVec&& o) noexcept : data_(inline_ptr()) {
+        if (o.data_ != o.inline_ptr()) {
+            data_ = o.data_;
+            size_ = o.size_;
+            cap_ = o.cap_;
+            o.data_ = o.inline_ptr();
+            o.size_ = 0;
+            o.cap_ = InlineN;
+        } else {
+            for (size_t i = 0; i < o.size_; ++i) {
+                new (data_ + i) T(std::move(o.data_[i]));
+                o.data_[i].~T();
+            }
+            size_ = o.size_;
+            o.size_ = 0;
+        }
+    }
+
+    T* data() noexcept { return data_; }
+    const T* data() const noexcept { return data_; }
+    size_t size() const noexcept { return size_; }
+    size_t capacity() const noexcept { return cap_; }
+    bool empty() const noexcept { return size_ == 0; }
+
+    T* begin() noexcept { return data_; }
+    T* end() noexcept { return data_ + size_; }
+    const T* begin() const noexcept { return data_; }
+    const T* end() const noexcept { return data_ + size_; }
+
+    T& operator[](size_t i) noexcept { return data_[i]; }
+    const T& operator[](size_t i) const noexcept { return data_[i]; }
+    T& back() noexcept { return data_[size_ - 1]; }
+    const T& back() const noexcept { return data_[size_ - 1]; }
+
+    template <typename... Args>
+    T& emplace_back(Args&&... args) {
+        if (size_ >= cap_) [[unlikely]] {
+            grow(cap_ * 2);
+        }
+        T* slot = new (data_ + size_) T(std::forward<Args>(args)...);
+        ++size_;
+        return *slot;
+    }
+
+    void push_back(const T& v) { (void)emplace_back(v); }
+    void push_back(T&& v) { (void)emplace_back(std::move(v)); }
+
+    void pop_back() noexcept {
+        --size_;
+        data_[size_].~T();
+    }
+
+    void resize_truncate(size_t new_size) noexcept {
+        while (size_ > new_size) {
+            --size_;
+            data_[size_].~T();
+        }
+    }
+
+    void clear() noexcept {
+        if constexpr (!std::is_trivially_destructible_v<T>) {
+            for (size_t i = 0; i < size_; ++i) {
+                data_[i].~T();
+            }
+        }
+        size_ = 0;
+    }
+
+private:
+    T* inline_ptr() noexcept {
+        return std::launder(reinterpret_cast<T*>(inline_raw_));
+    }
+
+    void grow(size_t new_cap) {
+        auto* next = static_cast<T*>(
+            ::operator new[](sizeof(T) * new_cap, std::align_val_t{alignof(T)}));
+        for (size_t i = 0; i < size_; ++i) {
+            new (next + i) T(std::move(data_[i]));
+            data_[i].~T();
+        }
+        if (data_ != inline_ptr()) {
+            ::operator delete[](data_, std::align_val_t{alignof(T)});
+        }
+        data_ = next;
+        cap_ = new_cap;
+    }
+
+    T* data_;
+    size_t size_{0};
+    size_t cap_{InlineN};
+    alignas(T) std::byte inline_raw_[sizeof(T) * InlineN];
+};
 
 // Strong 64-bit SplitMix64 / WyHash-style finalizer.
 inline uint64_t mix64(uint64_t x) noexcept {
@@ -901,21 +1080,21 @@ public:
     // whenever possible without wrapping (resets head_=0 automatically when empty),
     // or nullptr if wrapping across the ring boundary is required.
     uint8_t* try_prepare_contiguous_write(size_t len) {
-        if (len == 0) return buf_.get();
+        if (len == 0) return buf_.data();
         if (size_ == 0) head_ = 0;
         reserve_extra(len);
         const size_t tail = (head_ + size_) & (cap_ - 1);
         if (tail + len <= cap_) {
-            return buf_.get() + tail;
+            return buf_.data() + tail;
         }
         return nullptr;
     }
 
     void commit_write(size_t len) noexcept { size_ += len; }
 
-    void push_back(const uint8_t* data, size_t len) {
+    void push_back(const uint8_t* __restrict data, size_t len) {
         if (len == 0) return;
-        if (uint8_t* dst = try_prepare_contiguous_write(len)) {
+        if (uint8_t* __restrict dst = try_prepare_contiguous_write(len)) {
             std::memcpy(dst, data, len);
             commit_write(len);
             return;
@@ -923,14 +1102,15 @@ public:
         const size_t mask = cap_ - 1;
         const size_t tail = (head_ + size_) & mask;
         const size_t first = std::min(len, cap_ - tail);
-        std::memcpy(buf_.get() + tail, data, first);
+        uint8_t* __restrict b = buf_.data();
+        std::memcpy(b + tail, data, first);
         if (len > first) {
-            std::memcpy(buf_.get(), data + first, len - first);
+            std::memcpy(b, data + first, len - first);
         }
         size_ += len;
     }
 
-    void push_front(const uint8_t* data, size_t len) {
+    void push_front(const uint8_t* __restrict data, size_t len) {
         if (len == 0) return;
         if (size_ == 0) {
             push_back(data, len);
@@ -939,9 +1119,10 @@ public:
         reserve_extra(len);
         head_ = (head_ + cap_ - len) & (cap_ - 1);
         const size_t first = std::min(len, cap_ - head_);
-        std::memcpy(buf_.get() + head_, data, first);
+        uint8_t* __restrict b = buf_.data();
+        std::memcpy(b + head_, data, first);
         if (len > first) {
-            std::memcpy(buf_.get(), data + first, len - first);
+            std::memcpy(b, data + first, len - first);
         }
         size_ += len;
     }
@@ -955,10 +1136,10 @@ public:
             n0 = n1 = 0;
             return 0;
         }
-        p0 = buf_.get() + head_;
+        p0 = buf_.data() + head_;
         n0 = std::min(size_, cap_ - head_);
         if (size_ > n0) {
-            p1 = buf_.get();
+            p1 = buf_.data();
             n1 = size_ - n0;
             return 2;
         }
@@ -967,13 +1148,14 @@ public:
         return 1;
     }
 
-    size_t pop_front(uint8_t* out, size_t max_len) noexcept {
+    size_t pop_front(uint8_t* __restrict out, size_t max_len) noexcept {
         const size_t take = std::min(max_len, size_);
         if (take == 0) return 0;
         const size_t first = std::min(take, cap_ - head_);
-        std::memcpy(out, buf_.get() + head_, first);
+        const uint8_t* __restrict b = buf_.data();
+        std::memcpy(out, b + head_, first);
         if (take > first) {
-            std::memcpy(out + first, buf_.get(), take - first);
+            std::memcpy(out + first, b, take - first);
         }
         consume(take);
         return take;
@@ -986,7 +1168,8 @@ public:
             // Reclaim only oversized (> 256 KiB) rings down to 32 KiB once empty
             // so 64–128 KiB relay bursts never thrash malloc/free/munmap.
             if (cap_ > 262144) {
-                buf_.reset(new uint8_t[32768]);
+                buf_.release();
+                buf_.ensure_capacity(32768);
                 cap_ = 32768;
             }
             return;
@@ -996,7 +1179,7 @@ public:
     }
 
     void clear_and_release() noexcept {
-        buf_.reset();
+        buf_.release();
         cap_ = 0;
         head_ = 0;
         size_ = 0;
@@ -1008,20 +1191,20 @@ private:
         if (needed <= cap_) return;
         size_t new_cap = (cap_ == 0) ? 16384 : cap_;
         while (new_cap < needed) new_cap <<= 1;
-        std::unique_ptr<uint8_t[]> grown(new uint8_t[new_cap]);
+        AlignedRawBuf grown(new_cap);
         if (size_ > 0) {
             const size_t first = std::min(size_, cap_ - head_);
-            std::memcpy(grown.get(), buf_.get() + head_, first);
+            std::memcpy(grown.data(), buf_.data() + head_, first);
             if (size_ > first) {
-                std::memcpy(grown.get() + first, buf_.get(), size_ - first);
+                std::memcpy(grown.data() + first, buf_.data(), size_ - first);
             }
         }
-        buf_.swap(grown);
+        buf_ = std::move(grown);
         cap_ = new_cap;
         head_ = 0;
     }
 
-    std::unique_ptr<uint8_t[]> buf_;
+    AlignedRawBuf buf_;
     size_t cap_{0};
     size_t head_{0};
     size_t size_{0};

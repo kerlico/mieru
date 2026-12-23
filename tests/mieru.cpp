@@ -729,6 +729,93 @@ int main() {
                     }
                 }
             }
+
+            // 8-way batch8 seal/open + StreamAead::seal_frame_inplace + AlignedRawBuf/SmallVec parity.
+            {
+                uint8_t sk8[8][KEY_LEN];
+                uint8_t nc8[8][NONCE_LEN];
+                uint8_t pm8[8][METADATA_LEN];
+                csprng_bytes(&sk8[0][0], sizeof(sk8));
+                csprng_bytes(&nc8[0][0], sizeof(nc8));
+                csprng_bytes(&pm8[0][0], sizeof(pm8));
+
+                uint8_t sealed8[8][METADATA_LEN + TAG_LEN]{};
+                chacha20_poly1305_seal_meta32_batch8(sk8, nc8, pm8, sealed8);
+
+                const uint8_t* np8[8];
+                const uint8_t* sp8[8];
+                for (int p = 0; p < 8; ++p) {
+                    np8[p] = nc8[p];
+                    sp8[p] = sealed8[p];
+                    PacketSubkeyAead ref(PacketSubkeyAead::PrecomputedSubkeyTag{},
+                                         sk8[p], nc8[p]);
+                    uint8_t ref_s[METADATA_LEN + TAG_LEN]{};
+                    assert(ref.seal_to(pm8[p], METADATA_LEN, ref_s));
+                    assert(std::memcmp(ref_s, sealed8[p], sizeof(ref_s)) == 0);
+                }
+
+                uint8_t opened8[8][METADATA_LEN]{};
+                assert(chacha20_poly1305_open_meta32_batch8(
+                           sk8, np8, sp8, opened8) == 0xFFu);
+                for (int p = 0; p < 8; ++p) {
+                    assert(std::memcmp(opened8[p], pm8[p], METADATA_LEN) == 0);
+                }
+                sealed8[5][47] ^= 0x80;
+                assert(chacha20_poly1305_open_meta32_batch8(
+                           sk8, np8, sp8, opened8) == (0xFFu ^ (1u << 5)));
+
+                // StreamAead::seal_frame_inplace exact wire parity against seal_frame_into.
+                uint8_t first_n[NONCE_LEN];
+                csprng_bytes(first_n, sizeof(first_n));
+                UserHintHasher ihint("inplace-user");
+                ihint.apply(first_n);
+                StreamAead sa_into(mkey, first_n), sa_inpl(mkey, first_n);
+                AlignedRawBuf raw_a(8192), raw_b(8192);
+                assert((reinterpret_cast<uintptr_t>(raw_a.data()) & 63u) == 0);
+
+                uint8_t m_hdr[METADATA_LEN]{0x42, 0x01, 0x02, 0x03};
+                uint8_t pfx[7]{1, 2, 3, 4, 5, 6, 7};
+                uint8_t sfx[5]{8, 9, 10, 11, 12};
+                uint8_t body[1537];
+                csprng_bytes(body, sizeof(body));
+
+                uint8_t* dst_a = raw_a.data();
+                assert(sa_into.seal_frame_into(ihint, m_hdr, pfx, sizeof(pfx),
+                                               body, sizeof(body), sfx,
+                                               sizeof(sfx), dst_a));
+                // Deposit plaintext directly at headroom offset in raw_b (simulating ::readv):
+                std::memcpy(raw_b.data() + METADATA_LEN + TAG_LEN + sizeof(pfx),
+                            body, sizeof(body));
+                uint8_t* end_b = nullptr;
+                assert(sa_inpl.seal_frame_inplace(
+                    ihint, m_hdr, pfx, sizeof(pfx), sizeof(body), sfx,
+                    sizeof(sfx), raw_b.data(), end_b));
+                const size_t len_a = static_cast<size_t>(dst_a - raw_a.data());
+                const size_t len_b = static_cast<size_t>(end_b - raw_b.data());
+                assert(len_a == len_b);
+                assert(std::memcmp(raw_a.data(), raw_b.data(), len_a) == 0);
+
+                // SmallVec inline + heap-spill RAII destruction check.
+                int live_items = 0;
+                struct CountedObj {
+                    int* cnt;
+                    int val;
+                    CountedObj(int* c, int v) : cnt(c), val(v) { ++(*cnt); }
+                    CountedObj(CountedObj&& o) noexcept : cnt(o.cnt), val(o.val) {
+                        o.cnt = nullptr;
+                    }
+                    ~CountedObj() {
+                        if (cnt) --(*cnt);
+                    }
+                };
+                {
+                    SmallVec<CountedObj, 4> sv;
+                    for (int k = 0; k < 11; ++k) sv.emplace_back(&live_items, k);
+                    assert(sv.size() == 11 && live_items == 11);
+                    for (int k = 0; k < 11; ++k) assert(sv[size_t(k)].val == k);
+                }
+                assert(live_items == 0);
+            }
         }
     }
 
