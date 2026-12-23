@@ -22,6 +22,7 @@
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <poll.h>
 #include <sys/socket.h>
@@ -282,6 +283,10 @@ public:
     bool init(uint32_t entries, uring_abi::RingView& out_view,
               bool single_issuer = true) noexcept {
         shutdown();
+        if (const char* no_uring = std::getenv("KERLICO_NO_URING");
+            no_uring != nullptr && no_uring[0] == '1') {
+            return false;
+        }
         if (entries < 8) entries = 8;
 
         struct io_uring_params p;

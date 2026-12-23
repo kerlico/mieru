@@ -3833,7 +3833,7 @@ private:
                     auto flush_flat_linux = [&]() {
                         if (pcnt == 0) return;
 #if KERLICO_HAS_LINUX_IO_URING
-                        if (udp_tx_uring_.available()) {
+                        if (pcnt >= 12 && udp_tx_uring_.available()) {
                             m::uring_abi::Cqe notif_cqe;
                             while (udp_tx_uring_.pop_cqe(notif_cqe)) {
                                 if (m::UringZcSlabTable<64, 48>::is_zc_user_data(
@@ -3847,17 +3847,17 @@ private:
                             static constexpr size_t kCmsgSp =
                                 CMSG_SPACE(sizeof(uint16_t));
                             struct UringMsgDesc {
-                                size_t pkt_start{0};
-                                size_t pkt_run{0};
-                                uint64_t user_data{0};
-                                bool is_gso{false};
-                                bool is_zc{false};
-                                int32_t res{-EIO};
+                                size_t pkt_start;
+                                size_t pkt_run;
+                                uint64_t user_data;
+                                bool is_gso;
+                                bool is_zc;
+                                int32_t res;
                             };
-                            std::array<struct msghdr, kUdpIoBatchSize> uhdrs{};
+                            struct msghdr uhdrs[kUdpIoBatchSize];
                             alignas(cmsghdr) uint8_t
-                                ucbufs[kUdpIoBatchSize][kCmsgSp]{};
-                            std::array<UringMsgDesc, kUdpIoBatchSize> udescs{};
+                                ucbufs[kUdpIoBatchSize][kCmsgSp];
+                            UringMsgDesc udescs[kUdpIoBatchSize];
                             size_t ucnt = 0;
                             size_t u_idx = 0;
                             const bool try_gso = g_linux_udp_gso_ok.load(
@@ -3893,6 +3893,7 @@ private:
                                 }
 
                                 struct msghdr& mh = uhdrs[ucnt];
+                                std::memset(&mh, 0, sizeof(mh));
                                 mh.msg_name = &addrs[ucnt];
                                 mh.msg_namelen = peer_len;
                                 mh.msg_iov = &iovs[u_idx];
@@ -3901,8 +3902,12 @@ private:
                                 UringMsgDesc& d = udescs[ucnt];
                                 d.pkt_start = u_idx;
                                 d.pkt_run = run;
+                                d.user_data = 0;
                                 d.is_gso = (run >= 2 && gso_sz >= 256);
+                                d.is_zc = false;
+                                d.res = -EIO;
                                 if (d.is_gso) {
+                                    std::memset(ucbufs[ucnt], 0, kCmsgSp);
                                     mh.msg_control = ucbufs[ucnt];
                                     mh.msg_controllen = kCmsgSp;
                                     struct cmsghdr* cm = CMSG_FIRSTHDR(&mh);
@@ -4859,7 +4864,7 @@ private:
         std::sort(uniq, uniq + ucnt, std::less<MieruSession*>{});
         ucnt = static_cast<size_t>(std::unique(uniq, uniq + ucnt) - uniq);
 
-        if (ucnt + reactor_tx_count_ <= 1) {
+        if (ucnt < 2 || ucnt + reactor_tx_count_ < 4) {
             for (size_t i = 0; i < ucnt; ++i) {
                 uniq[i]->flush_adopted_uplink(false);
             }
@@ -4873,10 +4878,11 @@ private:
         std::unique_lock<std::mutex> rx_locks[kUdpIoBatchSize];
         struct iovec up_iovs[kUdpIoBatchSize][2];
         int32_t up_res[kUdpIoBatchSize];
-        bool up_submitted[kUdpIoBatchSize]{};
+        bool up_submitted[kUdpIoBatchSize];
         size_t total_sqes = 0;
 
         for (size_t i = 0; i < ucnt; ++i) {
+            up_submitted[i] = false;
             rx_locks[i] =
                 std::unique_lock<std::mutex>(uniq[i]->rx_mutex_for_batch());
             uint32_t iovcnt = 0;
@@ -4893,9 +4899,9 @@ private:
 
         const size_t ack_cnt = reactor_tx_count_;
         const int cfd = fd_.load(std::memory_order_acquire);
-        std::array<sockaddr_storage, kUdpIoBatchSize> ack_addrs{};
-        std::array<struct iovec, kUdpIoBatchSize> ack_iovs{};
-        std::array<struct msghdr, kUdpIoBatchSize> ack_hdrs{};
+        sockaddr_storage ack_addrs[kUdpIoBatchSize];
+        struct iovec ack_iovs[kUdpIoBatchSize];
+        struct msghdr ack_hdrs[kUdpIoBatchSize];
         std::unique_lock<std::mutex> udp_tx_lock;
         if (ack_cnt > 0) {
             reactor_tx_count_ = 0;
@@ -4918,6 +4924,7 @@ private:
                         socklen_t alen = 0;
                         reactor_tx_meta_[a].peer.to_sockaddr(ack_addrs[a],
                                                              alen);
+                        std::memset(&ack_hdrs[a], 0, sizeof(ack_hdrs[a]));
                         ack_hdrs[a].msg_name = &ack_addrs[a];
                         ack_hdrs[a].msg_namelen = alen;
                         ack_hdrs[a].msg_iov = &ack_iovs[a];
@@ -4954,9 +4961,11 @@ private:
         }
         if (udp_tx_lock.owns_lock()) udp_tx_lock.unlock();
 
-        bool win_updates[kUdpIoBatchSize]{};
-        AdoptedTargetCallbacks close_cbs[kUdpIoBatchSize]{};
+        bool win_updates[kUdpIoBatchSize];
+        AdoptedTargetCallbacks close_cbs[kUdpIoBatchSize];
         for (size_t i = 0; i < ucnt; ++i) {
+            win_updates[i] = false;
+            close_cbs[i] = {};
             if (up_submitted[i]) {
                 uniq[i]->commit_adopted_uplink_uring_rx_locked(
                     up_res[i], win_updates[i], close_cbs[i]);
@@ -6064,7 +6073,8 @@ private:
                         }
                         if (auto next_dl = s->compute_next_deadline_ns(post_ns)) {
                             const int64_t clamped_dl =
-                                std::max(*next_dl, post_ns + 1'000'000LL);
+                                std::max<int64_t>(*next_dl,
+                                                  post_ns + 1'000'000LL);
                             timer_heap_.schedule(s->timer_token(), clamped_dl);
                             s->set_scheduled_deadline_ns(clamped_dl);
                         } else {
@@ -6214,7 +6224,7 @@ std::optional<int64_t> MieruSession::compute_next_deadline_ns(int64_t now_ns) {
             best = std::min(best, tlp_deadline_ns_);
         }
         if (peer_window_ == 0 && tx_waiters_ > 0 && !closing_) {
-            best = std::min(best, last_zw_probe_ns_ + 300'000'000LL);
+            best = std::min<int64_t>(best, last_zw_probe_ns_ + 300'000'000LL);
         }
         flights_.for_each([&](uint32_t, const Flight& f) {
             best = std::min(best, f.sent_at_ns + f.rto_ns);

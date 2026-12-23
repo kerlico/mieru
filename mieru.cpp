@@ -177,6 +177,10 @@ void pbkdf2_hmac_sha256_generic(const uint8_t* password, size_t password_len,
 
 #if defined(__x86_64__) || defined(_M_X64)
 
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC push_options
+#pragma GCC target("avx2")
+#endif
 __attribute__((target("avx2")))
 void hchacha20_avx2_x8(const uint8_t key[KEY_LEN], const uint8_t nonces16[8][16],
                        uint8_t out_subkeys[8][KEY_LEN]) noexcept {
@@ -244,6 +248,9 @@ void hchacha20_avx2_x8(const uint8_t key[KEY_LEN], const uint8_t nonces16[8][16]
         std::memcpy(out_subkeys[p], words[p], KEY_LEN);
     }
 }
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC pop_options
+#endif
 
 bool cpu_has_avx2() noexcept {
     static const bool supported = []() noexcept {
@@ -537,6 +544,10 @@ inline void store_source_width(uint8_t* p, uint64_t v, size_t width) noexcept {
 
 #if defined(__x86_64__) || defined(_M_X64)
 
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC push_options
+#pragma GCC target("bmi2")
+#endif
 __attribute__((target("bmi2")))
 void low_encode_full_bmi2(const uint8_t* src, uint8_t* out, size_t full_chunks,
                           size_t width, uint32_t half_mask, uint8_t rotation,
@@ -563,6 +574,9 @@ bool low_decode_full_bmi2(const uint8_t* encoded, uint8_t* out, size_t full_chun
     }
     return bad_pad == 0;
 }
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC pop_options
+#endif
 
 #endif  // x86_64
 
@@ -977,6 +991,9 @@ inline void chacha20_meta32_dual_x4_neon(
     run_halfblock(0, out_poly_keys);
     run_halfblock(1, out_keystreams);
 }
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC pop_options
+#endif
 #endif
 
 #if (defined(__x86_64__) || defined(_M_X64)) && defined(__SIZEOF_INT128__) && \
@@ -1062,6 +1079,10 @@ void chacha20_meta32_dual_x4_sse2(const uint8_t subkeys[4][KEY_LEN],
 }
 
 // 8-way transposed x86_64 AVX2 ChaCha20 dual half-block (`counter=0` + `counter=1`).
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC push_options
+#pragma GCC target("avx2")
+#endif
 __attribute__((target("avx2")))
 void chacha20_meta32_dual_x8_avx2(const uint8_t subkeys[8][KEY_LEN],
                                   const uint8_t nonce_tails[8][8],
@@ -1147,6 +1168,9 @@ void chacha20_meta32_dual_x8_avx2(const uint8_t subkeys[8][KEY_LEN],
     run_halfblock(0, out_poly_keys);
     run_halfblock(1, out_keystreams);
 }
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC pop_options
+#endif
 #endif
 
 #if (defined(__aarch64__) || defined(_M_ARM64)) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
