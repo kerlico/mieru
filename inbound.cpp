@@ -1322,6 +1322,110 @@ public:
         pipe_.clear_and_release();
         out_close_cb = adopted_cb_;
     }
+
+    // Zero-copy TCP-direct `tcp_direct_iov_` io_uring batch writev preparation.
+    int prepare_tcp_direct_uplink_uring_rx_locked(
+        const struct iovec*& out_iov, uint32_t& out_iovcnt) noexcept {
+        out_iov = nullptr;
+        out_iovcnt = 0;
+        if (adopted_fd_ < 0 || adopted_uplink_error_ ||
+            adopted_uplink_waiting_write_ || !pipe_.empty() ||
+            tcp_direct_iov_cnt_ == 0) {
+            return -1;
+        }
+        out_iov = tcp_direct_iov_;
+        out_iovcnt = static_cast<uint32_t>(tcp_direct_iov_cnt_);
+        return adopted_fd_;
+    }
+
+    void commit_tcp_direct_uplink_uring_rx_locked(
+        int32_t cqe_res, AdoptedTargetCallbacks& out_close_cb) noexcept {
+        out_close_cb = {};
+        if (adopted_fd_ < 0 || adopted_uplink_error_) {
+            tcp_direct_iov_cnt_ = 0;
+            tcp_direct_bytes_ = 0;
+            return;
+        }
+        if (cqe_res > 0) {
+            size_t rem = static_cast<size_t>(cqe_res);
+            credit_traffic_uplink(adopted_counters_, rem);
+            const int64_t now_ns = steady_now_ns();
+            last_activity_ns_.store(now_ns, std::memory_order_relaxed);
+            if (adopted_activity_ns_) {
+                adopted_activity_ns_->store(now_ns, std::memory_order_relaxed);
+            }
+            size_t idx = 0;
+            while (idx < tcp_direct_iov_cnt_ &&
+                   rem >= tcp_direct_iov_[idx].iov_len) {
+                rem -= tcp_direct_iov_[idx].iov_len;
+                ++idx;
+            }
+            if (rem > 0 && idx < tcp_direct_iov_cnt_) {
+                tcp_direct_iov_[idx].iov_base =
+                    static_cast<uint8_t*>(tcp_direct_iov_[idx].iov_base) + rem;
+                tcp_direct_iov_[idx].iov_len -= rem;
+            }
+            if (idx < tcp_direct_iov_cnt_) {
+                // Partial write: spill unwritten tail into `pipe_` & arm POLLOUT.
+                for (size_t k = idx; k < tcp_direct_iov_cnt_; ++k) {
+                    if (tcp_direct_iov_[k].iov_len > 0) {
+                        pipe_.push_back(
+                            static_cast<const uint8_t*>(tcp_direct_iov_[k].iov_base),
+                            tcp_direct_iov_[k].iov_len);
+                    }
+                }
+                adopted_uplink_waiting_write_ = true;
+                if (adopted_cb_.on_need_writable) {
+                    adopted_cb_.on_need_writable(adopted_cb_.shard,
+                                                 adopted_cb_.entry_id);
+                }
+            }
+            tcp_direct_iov_cnt_ = 0;
+            tcp_direct_bytes_ = 0;
+            refresh_advertised_window_locked();
+            if (pipe_.empty() && remote_eof_.load(std::memory_order_acquire) &&
+                !adopted_uplink_fin_sent_) {
+                if (aborted_.load(std::memory_order_acquire)) {
+                    adopted_uplink_error_ = true;
+                    out_close_cb = adopted_cb_;
+                } else {
+                    adopted_uplink_fin_sent_ = true;
+                    (void)::shutdown(adopted_fd_, SHUT_WR);
+                }
+            }
+            return;
+        }
+        if (cqe_res == -EAGAIN || cqe_res == -EWOULDBLOCK) {
+            for (size_t k = 0; k < tcp_direct_iov_cnt_; ++k) {
+                if (tcp_direct_iov_[k].iov_len > 0) {
+                    pipe_.push_back(
+                        static_cast<const uint8_t*>(tcp_direct_iov_[k].iov_base),
+                        tcp_direct_iov_[k].iov_len);
+                }
+            }
+            tcp_direct_iov_cnt_ = 0;
+            tcp_direct_bytes_ = 0;
+            adopted_uplink_waiting_write_ = true;
+            if (adopted_cb_.on_need_writable) {
+                adopted_cb_.on_need_writable(adopted_cb_.shard,
+                                             adopted_cb_.entry_id);
+            }
+            return;
+        }
+        if (cqe_res == -EINTR) {
+            bool dummy_win = false;
+            bool nw = false;
+            bool ferr = false;
+            drain_adopted_uplink_rx_locked(false, dummy_win, nw, ferr, true);
+            if (ferr) out_close_cb = adopted_cb_;
+            return;
+        }
+        tcp_direct_iov_cnt_ = 0;
+        tcp_direct_bytes_ = 0;
+        adopted_uplink_error_ = true;
+        pipe_.clear_and_release();
+        out_close_cb = adopted_cb_;
+    }
 #endif
 
     int detach_adopted_fd() noexcept {
@@ -1369,6 +1473,12 @@ public:
     }
     bool has_unacked_rx() const noexcept {
         return unacked_rx_pkts_.load(std::memory_order_relaxed) > 0;
+    }
+    bool has_adopted_target_fast() const noexcept {
+        return has_adopted_target_.load(std::memory_order_acquire);
+    }
+    void clear_rx_batch_notify_flag() noexcept {
+        rx_pending_batch_notify_.store(false, std::memory_order_relaxed);
     }
     void flush_rx_batch_notify() noexcept {
         if (rx_pending_batch_notify_.exchange(false, std::memory_order_relaxed)) {
@@ -3327,6 +3437,170 @@ public:
         bool ok{false};
     };
 
+    struct TcpPbufDownlinkItem {
+        uint64_t entry_id{0};
+        MieruSession* sess{nullptr};
+        uint8_t* pbuf_data{nullptr};  // 128B headroom BEFORE, 64B tailroom AFTER!
+        uint32_t n_plain{0};
+        uint16_t bid{0};
+        bool ok{false};
+    };
+
+    // True Proactor zero-copy TCP downlink sealer & `IORING_OP_WRITEV` writer:
+    //   - Data was ALREADY placed into `pbuf_data` (`[+128 .. +128+n_plain)`) by
+    //     kernel `IORING_OP_RECV | MULTISHOT | BUFFER_SELECT` (0 `::readv`!).
+    //   - Seals every PBUF_RING buffer 100% in-place (0 `memcpy`!) and submits
+    //     all sealed slices across the wave in ONE `IORING_OP_WRITEV` (0 `::send`!).
+    void seal_and_send_tcp_pbuf_batch(m::LinuxIoUring& ring,
+                                      TcpPbufDownlinkItem* items,
+                                      size_t count) {
+        if (count == 0) return;
+        if (!is_tcp_ || !is_alive() || !ring.available()) {
+            for (size_t i = 0; i < count; ++i) items[i].ok = false;
+            return;
+        }
+
+        static constexpr uint64_t kPbufWriteTag = 0x7772'0000'0000'0000ULL;
+        bool link_dead = false;
+        {
+            std::lock_guard<std::mutex> slock(send_mutex_);
+            const int carrier_fd = fd_.load(std::memory_order_acquire);
+            if (!is_alive() || carrier_fd < 0 || !tcp_send_ready_) {
+                for (size_t i = 0; i < count; ++i) items[i].ok = false;
+                return;
+            }
+
+            const int64_t now_ns = steady_now_ns();
+            const uint32_t now_min = minutes_now_at(now_ns);
+            struct iovec iovs[65];
+            size_t niov = 0;
+            size_t total_wire = 0;
+
+            if (tcp_cork_filled_ > 0) {
+                iovs[niov].iov_base = tcp_tx_buf_.data();
+                iovs[niov].iov_len = tcp_cork_filled_;
+                total_wire += tcp_cork_filled_;
+                ++niov;
+                tcp_cork_filled_ = 0;
+            }
+
+            auto flush_iovs = [&]() -> bool {
+                if (niov == 0 || total_wire == 0) return true;
+                int32_t wres = -EIO;
+                bool submitted = false;
+                if (ring.prep_writev(carrier_fd, iovs,
+                                     static_cast<uint32_t>(niov),
+                                     kPbufWriteTag)) {
+                    submitted = ring.submit_and_drain_matching(
+                        1,
+                        [&](const m::uring_abi::Cqe& c) noexcept {
+                            return c.user_data == kPbufWriteTag;
+                        },
+                        [&](const m::uring_abi::Cqe& c) noexcept {
+                            wres = c.res;
+                        },
+                        [&](const m::uring_abi::Cqe& c) noexcept {
+                            defer_shard_cqe(c);
+                        });
+                }
+                if (submitted && wres == static_cast<int32_t>(total_wire)) {
+                    last_wire_activity_ns_.store(now_ns,
+                                                 std::memory_order_relaxed);
+                    niov = 0;
+                    total_wire = 0;
+                    return true;
+                }
+                // Partial write or EAGAIN/fallback: finish remainder in exact order.
+                size_t done = (submitted && wres > 0)
+                                  ? static_cast<size_t>(wres)
+                                  : 0u;
+                if (submitted && wres < 0 && wres != -EINTR && wres != -EAGAIN &&
+                    wres != -EWOULDBLOCK) {
+                    return false;
+                }
+                size_t idx = 0;
+                while (idx < niov && done >= iovs[idx].iov_len) {
+                    done -= iovs[idx].iov_len;
+                    ++idx;
+                }
+                for (size_t k = idx; k < niov; ++k) {
+                    const uint8_t* p =
+                        static_cast<const uint8_t*>(iovs[k].iov_base) + done;
+                    const size_t l = iovs[k].iov_len - done;
+                    done = 0;
+                    if (!write_all_fd(carrier_fd, p, l)) return false;
+                }
+                last_wire_activity_ns_.store(now_ns, std::memory_order_relaxed);
+                niov = 0;
+                total_wire = 0;
+                return true;
+            };
+
+            uint8_t meta32[m::METADATA_LEN];
+            for (size_t i = 0; i < count && !link_dead; ++i) {
+                auto& it = items[i];
+                if (!it.sess || !it.pbuf_data || it.n_plain == 0 ||
+                    it.n_plain > m::DATA_FRAGMENT_MAX) {
+                    it.ok = false;
+                    continue;
+                }
+                uint8_t proto = 0;
+                uint32_t base_seq = 0;
+                uint32_t unack = 0;
+                uint16_t win = 0;
+                if (!it.sess->claim_tcp_downlink_batch(1, now_ns, proto,
+                                                       base_seq, unack, win)) {
+                    it.ok = false;
+                    continue;
+                }
+                SegmentPadding pad;
+                choose_padding(true, mtu_, it.n_plain, false, pad);
+                const size_t nonce_hdr =
+                    !tcp_send_.has_nonce() ? m::NONCE_LEN : 0u;
+                const size_t hdr_len = nonce_hdr + m::METADATA_LEN +
+                                       m::TAG_LEN + pad.prefix_len;
+                uint8_t* frame_start = it.pbuf_data - hdr_len;
+                uint8_t* frame_end = frame_start;
+                encode_plain_data_meta32(
+                    proto, now_min, it.sess->id(), base_seq, unack, win, 0,
+                    pad.prefix_len, static_cast<uint16_t>(it.n_plain),
+                    pad.suffix_len, meta32);
+                if (!tcp_send_.seal_frame_inplace(
+                        it.sess->user_hint(), meta32, pad.prefix,
+                        pad.prefix_len, it.n_plain, pad.suffix, pad.suffix_len,
+                        frame_start, frame_end)) {
+                    close_link_locked_fd();
+                    link_dead = true;
+                    it.ok = false;
+                    break;
+                }
+                it.ok = true;
+                const size_t wlen = static_cast<size_t>(frame_end - frame_start);
+                iovs[niov].iov_base = frame_start;
+                iovs[niov].iov_len = wlen;
+                total_wire += wlen;
+                ++niov;
+                if (niov >= 64 || total_wire >= kFlatCombineFlushCap) {
+                    if (!flush_iovs()) {
+                        close_link_locked_fd();
+                        link_dead = true;
+                        break;
+                    }
+                }
+            }
+            if (!link_dead && niov > 0) {
+                if (!flush_iovs()) {
+                    close_link_locked_fd();
+                    link_dead = true;
+                }
+            }
+        }
+        if (link_dead) {
+            for (size_t i = 0; i < count; ++i) items[i].ok = false;
+            close_link();
+        }
+    }
+
     // Linux `io_uring` multi-stream batched TCP downlink reader & in-place sealer:
     //   - Reserves disjoint 2 x 32 KiB headroom regions inside `tcp_tx_buf_` for
     //     `count` ready target TCP sockets sharing this carrier link, submits ALL
@@ -4282,7 +4556,13 @@ private:
                   BeforeBlockFn&& flush_pending_dirty,
                   bool has_pending_dirty,
                   std::atomic<int64_t>& last_wire_ns,
-                  int64_t& io_wire_now_ns) {
+                  int64_t& io_wire_now_ns
+#if defined(__linux__) && KERLICO_HAS_LINUX_IO_URING
+                  , m::LinuxIoUring* rx_uring = nullptr,
+                  int fd_fixed_idx = -1,
+                  int64_t rcv_slice_ns = 200'000'000LL
+#endif
+                  ) {
             if (tail - head >= need) return true;
 
 #ifdef MSG_DONTWAIT
@@ -4317,7 +4597,7 @@ private:
 
             // CRITICAL ZERO-COPY LIFETIME INVARIANT: flush all `tcp_direct_iov_`
             // slices pointing into `[0..head)` of `buf` BEFORE compacting,
-            // reallocating, or blocking in `::recv`!
+            // reallocating, or blocking in recv!
             if (has_pending_dirty) {
                 flush_pending_dirty();
             }
@@ -4336,6 +4616,62 @@ private:
                 buf.ensure_capacity(new_cap, tail);
             }
             while (tail - head < need) {
+#if defined(__linux__) && KERLICO_HAS_LINUX_IO_URING
+                if (rx_uring && rx_uring->available()) {
+                    static constexpr uint64_t kTcpRecvTag =
+                        0x7472'0000'0000'0000ULL;
+                    const uint32_t room = static_cast<uint32_t>(
+                        std::min<size_t>(buf.capacity() - tail, 0x7FFFFFFFu));
+                    m::uring_abi::Sqe* sqe = rx_uring->get_sqe();
+                    if (sqe) {
+                        sqe->opcode = m::uring_abi::kOpRecv;
+                        sqe->flags = (fd_fixed_idx >= 0)
+                                         ? m::uring_abi::kSqeFixedFile
+                                         : 0u;
+                        sqe->fd = (fd_fixed_idx >= 0) ? fd_fixed_idx : fd;
+                        sqe->addr = static_cast<uint64_t>(
+                            reinterpret_cast<uintptr_t>(buf.data() + tail));
+                        sqe->len = room;
+                        sqe->op_flags = 0;
+                        sqe->user_data = kTcpRecvTag;
+                        int32_t rres = -EIO;
+                        bool got_cqe = false;
+                        for (;;) {
+                            (void)rx_uring->submit_and_wait_ns(rcv_slice_ns);
+                            rx_uring->for_each_cqe(
+                                [&](const m::uring_abi::Cqe& c) noexcept {
+                                    if (c.user_data == kTcpRecvTag) {
+                                        rres = c.res;
+                                        got_cqe = true;
+                                    }
+                                });
+                            if (got_cqe) break;
+                            if (!check_idle_ok()) {
+                                (void)rx_uring->prep_cancel_ud(
+                                    kTcpRecvTag, kTcpRecvTag + 1);
+                                (void)rx_uring->submit_and_wait_ns(50'000'000LL);
+                                rx_uring->for_each_cqe(
+                                    [](const m::uring_abi::Cqe&) noexcept {});
+                                return false;
+                            }
+                        }
+                        if (rres > 0) {
+                            tail += static_cast<size_t>(rres);
+                            const int64_t rnow = steady_now_ns();
+                            io_wire_now_ns = rnow;
+                            last_wire_ns.store(rnow, std::memory_order_relaxed);
+                            continue;
+                        }
+                        if (rres == 0) return false;
+                        if (rres == -EINTR) continue;
+                        if (rres == -EAGAIN || rres == -EWOULDBLOCK) {
+                            if (!check_idle_ok()) return false;
+                            continue;
+                        }
+                        return false;
+                    }
+                }
+#endif
                 // Multiplexed carrier TCP socket stays continuously readable
                 // under load: single blocking `::recv()` with 200ms SO_RCVTIMEO
                 // eliminates `::poll()` per chunk!
@@ -4499,6 +4835,16 @@ private:
                 .count(),
             10, 200));
         kerlico::set_tcp_socket_timeouts(in.fd, rcv_slice_ms, 0);
+#if defined(__linux__) && KERLICO_HAS_LINUX_IO_URING
+        m::LinuxIoUring tcp_rx_uring;
+        int tcp_fd_fixed = -1;
+        if (tcp_rx_uring.init(128, /*single_issuer=*/true)) {
+            if (tcp_rx_uring.init_fixed_files(16)) {
+                tcp_fd_fixed = tcp_rx_uring.register_fixed_fd(in.fd);
+            }
+        }
+        const int64_t rcv_slice_ns = static_cast<int64_t>(rcv_slice_ms) * 1'000'000LL;
+#endif
 
         m::StreamAead recv_dir;
         bool has_recv_dir = false;
@@ -4528,6 +4874,88 @@ private:
         };
         auto flush_tcp_dirty = [&]() noexcept {
             if (tcp_batch_dirty.empty()) return;
+#if defined(__linux__) && KERLICO_HAS_LINUX_IO_URING
+            if (tcp_rx_uring.available() && tcp_batch_dirty.size() >= 2) {
+                // Batch all dirty adopted TCP streams' `tcp_direct_iov_` into
+                // ONE `io_uring_enter(IORING_OP_WRITEV)`!
+                static constexpr size_t kMaxTcpBatch = 32;
+                static constexpr uint64_t kTcpUpTag = 0x7475'0000'0000'0000ULL;
+                MieruSession* uniq[kMaxTcpBatch];
+                size_t ucnt = 0;
+                for (auto& s : tcp_batch_dirty) {
+                    s->tcp_batch_dirty_flag = false;
+                    if (s->has_adopted_target_fast() && ucnt < kMaxTcpBatch) {
+                        uniq[ucnt++] = s.get();
+                    } else {
+                        s->flush_rx_batch_notify();
+                    }
+                }
+                if (ucnt >= 2) {
+                    std::sort(uniq, uniq + ucnt, std::less<MieruSession*>{});
+                    std::mutex* rx_mus[kMaxTcpBatch];
+                    int32_t up_res[kMaxTcpBatch];
+                    bool up_sub[kMaxTcpBatch];
+                    size_t total_sqes = 0;
+                    for (size_t i = 0; i < ucnt; ++i) {
+                        up_sub[i] = false;
+                        rx_mus[i] = &uniq[i]->rx_mutex_for_batch();
+                        rx_mus[i]->lock();
+                        const struct iovec* iov = nullptr;
+                        uint32_t iovcnt = 0;
+                        const int afd =
+                            uniq[i]->prepare_tcp_direct_uplink_uring_rx_locked(
+                                iov, iovcnt);
+                        if (afd >= 0 && iovcnt > 0 &&
+                            tcp_rx_uring.prep_writev(afd, iov, iovcnt,
+                                                     kTcpUpTag | i)) {
+                            up_sub[i] = true;
+                            up_res[i] = -EIO;
+                            ++total_sqes;
+                        }
+                    }
+                    if (total_sqes > 0) {
+                        (void)tcp_rx_uring.submit_and_drain_matching(
+                            total_sqes,
+                            [&](const m::uring_abi::Cqe& c) noexcept {
+                                return (c.user_data &
+                                        0xFFFF'0000'0000'0000ULL) == kTcpUpTag;
+                            },
+                            [&](const m::uring_abi::Cqe& c) noexcept {
+                                const size_t idx =
+                                    static_cast<size_t>(c.user_data & 0xFFu);
+                                if (idx < ucnt) up_res[idx] = c.res;
+                            },
+                            [](const m::uring_abi::Cqe&) noexcept {});
+                    }
+                    m::SmallVec<AdoptedTargetCallbacks, 8> close_cbs;
+                    for (size_t i = 0; i < ucnt; ++i) {
+                        AdoptedTargetCallbacks cb{};
+                        if (up_sub[i]) {
+                            uniq[i]->commit_tcp_direct_uplink_uring_rx_locked(
+                                up_res[i], cb);
+                        }
+                        rx_mus[i]->unlock();
+                        if (!up_sub[i]) {
+                            uniq[i]->flush_rx_batch_notify();
+                        } else {
+                            uniq[i]->clear_rx_batch_notify_flag();
+                        }
+                        if (cb.on_session_closed) close_cbs.push_back(cb);
+                    }
+                    for (size_t i = 0; i < close_cbs.size(); ++i) {
+                        close_cbs[i].on_session_closed(close_cbs[i].shard,
+                                                       close_cbs[i].entry_id);
+                    }
+                } else {
+                    for (size_t i = 0; i < ucnt; ++i) {
+                        uniq[i]->flush_rx_batch_notify();
+                    }
+                }
+                tcp_batch_dirty.clear();
+                tcp_unflushed_frames = 0;
+                return;
+            }
+#endif
             for (auto& s : tcp_batch_dirty) {
                 s->tcp_batch_dirty_flag = false;
                 s->flush_rx_batch_notify();
@@ -4564,7 +4992,11 @@ private:
                                        : (m::METADATA_LEN + m::TAG_LEN);
             if (!in.fill(hdr_len, check_idle_ok, flush_tcp_dirty,
                          !tcp_batch_dirty.empty(), last_wire_activity_ns_,
-                         wire_now_ns)) {
+                         wire_now_ns
+#if defined(__linux__) && KERLICO_HAS_LINUX_IO_URING
+                         , &tcp_rx_uring, tcp_fd_fixed, rcv_slice_ns
+#endif
+                         )) {
                 break;
             }
             uint8_t* hdr = in.take_mutable(hdr_len);
@@ -4612,7 +5044,11 @@ private:
             if (frame_rest_len > 0) {
                 if (!in.fill(frame_rest_len, check_idle_ok, flush_tcp_dirty,
                              !tcp_batch_dirty.empty(), last_wire_activity_ns_,
-                             wire_now_ns)) {
+                             wire_now_ns
+#if defined(__linux__) && KERLICO_HAS_LINUX_IO_URING
+                             , &tcp_rx_uring, tcp_fd_fixed, rcv_slice_ns
+#endif
+                             )) {
                     break;
                 }
             }
@@ -4843,7 +5279,8 @@ private:
     // `sendmsg(carrier_fd)` calls into ONE single `io_uring_enter` transition!
     void flush_uplinks_and_reactor_tx_uring(
         m::LinuxIoUring& ring, MieruSession** raw_sessions,
-        size_t sess_cnt) noexcept {
+        size_t sess_cnt,
+        m::SmallVec<m::uring_abi::Cqe, 32>* deferred_other = nullptr) noexcept {
         if (!ring.available()) {
             for (size_t i = 0; i < sess_cnt; ++i) {
                 raw_sessions[i]->flush_adopted_uplink(false);
@@ -4959,7 +5396,9 @@ private:
                         if (idx < ucnt) up_res[idx] = c.res;
                     }
                 },
-                [&](const m::uring_abi::Cqe&) noexcept {});
+                [&](const m::uring_abi::Cqe& c) noexcept {
+                    if (deferred_other) deferred_other->push_back(c);
+                });
         }
         if (locked_udp_tx) udp_socket_send_mu_.unlock();
 
@@ -5472,8 +5911,45 @@ private:
         static constexpr size_t kGroCmsgSpace = CMSG_SPACE(sizeof(uint16_t));
         static constexpr size_t kMaxConsecutiveUdpDrains = 8;
 #if KERLICO_HAS_LINUX_IO_URING
+        static constexpr size_t kProactorCmsgSpace = 64;
+        static constexpr uint64_t kUdpWakeTag = 0x7577'0000'0000'0001ULL;
+        static constexpr uint64_t kUdpRecvMultiTag = 0x7572'0000'0000'0002ULL;
         m::LinuxIoUring rx_uring;
-        (void)rx_uring.init(128);
+        bool use_proactor_udp_rx = false;
+        int udp_rx_fixed = -1;
+        int wake_rx_fixed = -1;
+        bool udp_rx_armed = false;
+        struct msghdr rx_tpl_msg{};
+        rx_tpl_msg.msg_namelen = sizeof(sockaddr_storage);
+        rx_tpl_msg.msg_controllen = kProactorCmsgSpace;
+        m::SmallVec<m::uring_abi::Cqe, 32> deferred_udp_cqes;
+        m::SmallVec<uint16_t, 32> used_rx_bids;
+        if (rx_uring.init(256, /*single_issuer=*/true)) {
+            (void)rx_uring.init_fixed_files(128);
+            const int init_udp_fd = fd_.load(std::memory_order_acquire);
+            if (init_udp_fd >= 0) {
+                udp_rx_fixed = rx_uring.register_fixed_fd(init_udp_fd);
+            }
+            if (wake_pipe_[0] >= 0) {
+                wake_rx_fixed = rx_uring.register_fixed_fd(wake_pipe_[0]);
+            }
+            if (rx_uring.init_pbuf_ring(
+                    /*count=*/32u, /*headroom=*/0u,
+                    /*data_len=*/kLinuxGroSlotBytes + 256u, /*tailroom=*/0u)) {
+                if (wake_pipe_[0] >= 0) {
+                    (void)rx_uring.prep_poll_add_fixed(
+                        wake_pipe_[0], wake_rx_fixed, POLLIN, kUdpWakeTag,
+                        /*multishot=*/true);
+                }
+                if (init_udp_fd >= 0 &&
+                    rx_uring.prep_recvmsg_multishot(
+                        init_udp_fd, udp_rx_fixed, &rx_tpl_msg,
+                        kUdpRecvMultiTag)) {
+                    udp_rx_armed = true;
+                    use_proactor_udp_rx = true;
+                }
+            }
+        }
 #endif
         m::AlignedRawBuf rx_slab{kLinuxGroMsgs * kLinuxGroSlotBytes};
         m::AlignedRawBuf rx_cmsgs{kLinuxGroMsgs * kGroCmsgSpace};
@@ -5539,6 +6015,184 @@ private:
             bool fd_ready = false;
             bool wake_ready = false;
             bool fd_invalid = false;
+#if defined(__linux__) && KERLICO_HAS_LINUX_IO_URING
+            bool proactor_delivered = false;
+            size_t proactor_valid_cnt = 0;
+            bool proactor_need_rearm = false;
+            bool wake_need_rearm = false;
+            used_rx_bids.clear();
+            if (use_proactor_udp_rx) {
+                if (!udp_rx_armed) {
+                    if (rx_uring.prep_recvmsg_multishot(
+                            fd, udp_rx_fixed, &rx_tpl_msg, kUdpRecvMultiTag)) {
+                        udp_rx_armed = true;
+                    }
+                }
+                const int64_t eff_wait =
+                    deferred_udp_cqes.empty() ? wait_ns : 0LL;
+                const int urc = rx_uring.submit_and_wait_ns(eff_wait);
+                if (urc < 0 && errno != ETIME && errno != EINTR) {
+                    use_proactor_udp_rx = false;
+                } else {
+                    auto handle_udp_cqe = [&](const m::uring_abi::Cqe& c) noexcept {
+                        const bool has_more =
+                            (c.flags & m::uring_abi::kCqeFMore) != 0;
+                        const bool has_buf =
+                            (c.flags & m::uring_abi::kCqeFBuffer) != 0;
+                        const uint16_t bid = has_buf
+                            ? static_cast<uint16_t>(
+                                  c.flags >> m::uring_abi::kCqeBufferShift)
+                            : 0u;
+                        if (c.user_data == kUdpWakeTag) {
+                            if (c.res == -EINVAL &&
+                                rx_uring.poll_multi_supported()) {
+                                rx_uring.disable_poll_multi();
+                                wake_need_rearm = true;
+                                return;
+                            }
+                            wake_ready = true;
+                            if (!has_more) wake_need_rearm = true;
+                            return;
+                        }
+                        if (c.user_data != kUdpRecvMultiTag) return;
+                        if (!has_more) udp_rx_armed = false;
+                        if (c.res == -EINVAL) {
+                            if (has_buf) rx_uring.recycle_pbuf(bid);
+                            rx_uring.disable_recv_multi();
+                            use_proactor_udp_rx = false;
+                            return;
+                        }
+                        if (c.res == -ENOBUFS) {
+                            if (has_buf) rx_uring.recycle_pbuf(bid);
+                            proactor_need_rearm = true;
+                            return;
+                        }
+                        if (c.res == -ECANCELED) {
+                            if (has_buf) rx_uring.recycle_pbuf(bid);
+                            return;
+                        }
+                        if (c.res < 0) {
+                            if (has_buf) rx_uring.recycle_pbuf(bid);
+                            if (role_ == Role::Client) fd_invalid = true;
+                            else proactor_need_rearm = true;
+                            return;
+                        }
+                        if (!has_buf ||
+                            static_cast<size_t>(c.res) <
+                                sizeof(m::uring_abi::UringRecvmsgOut)) {
+                            if (has_buf) rx_uring.recycle_pbuf(bid);
+                            if (!has_more) proactor_need_rearm = true;
+                            return;
+                        }
+                        uint8_t* raw = rx_uring.pbuf_data(bid);
+                        m::uring_abi::UringRecvmsgOut out{};
+                        std::memcpy(&out, raw, sizeof(out));
+                        const size_t name_off = sizeof(out);
+                        const size_t ctrl_off = name_off + rx_tpl_msg.msg_namelen;
+                        const size_t pay_off = ctrl_off + rx_tpl_msg.msg_controllen;
+                        if ((out.flags & MSG_TRUNC) != 0 ||
+                            out.payloadlen < 72 ||
+                            pay_off + out.payloadlen > kLinuxGroSlotBytes + 256u) {
+                            rx_uring.recycle_pbuf(bid);
+                            if (!has_more) proactor_need_rearm = true;
+                            return;
+                        }
+                        uint16_t gro_seg = 0;
+                        if (out.controllen >= sizeof(struct cmsghdr)) {
+                            struct msghdr cmh{};
+                            cmh.msg_control = raw + ctrl_off;
+                            cmh.msg_controllen = out.controllen;
+                            for (struct cmsghdr* cm = CMSG_FIRSTHDR(&cmh);
+                                 cm != nullptr; cm = CMSG_NXTHDR(&cmh, cm)) {
+                                if (cm->cmsg_level == SOL_UDP &&
+                                    cm->cmsg_type == UDP_GRO &&
+                                    cm->cmsg_len >=
+                                        CMSG_LEN(sizeof(uint16_t))) {
+                                    std::memcpy(&gro_seg, CMSG_DATA(cm),
+                                                sizeof(uint16_t));
+                                    break;
+                                }
+                            }
+                        }
+                        PeerKey pkey = default_peer_;
+                        if (out.namelen > 0 &&
+                            out.namelen <= sizeof(sockaddr_storage)) {
+                            sockaddr_storage ss{};
+                            std::memcpy(&ss, raw + name_off, out.namelen);
+                            pkey = PeerKey::from_sockaddr(
+                                reinterpret_cast<const sockaddr*>(&ss));
+                        }
+                        uint8_t* pay_base = raw + pay_off;
+                        const size_t total_len = out.payloadlen;
+                        bool kept = false;
+                        if (gro_seg > 0 && total_len > gro_seg) {
+                            size_t off = 0;
+                            while (off < total_len &&
+                                   proactor_valid_cnt < kMaxUdpSubPkts) {
+                                const size_t seg_len = std::min<size_t>(
+                                    gro_seg, total_len - off);
+                                if (seg_len >= 72) {
+                                    rx_ptrs[proactor_valid_cnt] =
+                                        pay_base + off;
+                                    rx_lens[proactor_valid_cnt] = seg_len;
+                                    rx_peers[proactor_valid_cnt] = pkey;
+                                    ++proactor_valid_cnt;
+                                    kept = true;
+                                }
+                                off += seg_len;
+                            }
+                        } else if (proactor_valid_cnt < kMaxUdpSubPkts) {
+                            rx_ptrs[proactor_valid_cnt] = pay_base;
+                            rx_lens[proactor_valid_cnt] = total_len;
+                            rx_peers[proactor_valid_cnt] = pkey;
+                            ++proactor_valid_cnt;
+                            kept = true;
+                        }
+                        if (kept) {
+                            used_rx_bids.push_back(bid);
+                        } else {
+                            rx_uring.recycle_pbuf(bid);
+                        }
+                        if (!has_more) proactor_need_rearm = true;
+                    };
+
+                    for (size_t di = 0; di < deferred_udp_cqes.size(); ++di) {
+                        handle_udp_cqe(deferred_udp_cqes[di]);
+                    }
+                    deferred_udp_cqes.clear();
+                    rx_uring.for_each_cqe(handle_udp_cqe);
+
+                    // First drain any additional CQEs already sitting in the
+                    // userspace CQ ring (0 syscalls!), then reap up to 2 extra
+                    // bursts on high-rate data flows.
+                    while (rx_uring.cqe_ready() && used_rx_bids.size() < 24 &&
+                           proactor_valid_cnt + 48 < kMaxUdpSubPkts) {
+                        rx_uring.for_each_cqe(handle_udp_cqe);
+                    }
+                    for (int reap = 0;
+                         reap < 2 && use_proactor_udp_rx && udp_rx_armed &&
+                         proactor_valid_cnt >= 4 && used_rx_bids.size() < 24 &&
+                         proactor_valid_cnt + 48 < kMaxUdpSubPkts;
+                         ++reap) {
+                        const size_t before = proactor_valid_cnt;
+                        (void)rx_uring.submit_and_wait_ns(0);
+                        rx_uring.for_each_cqe(handle_udp_cqe);
+                        if (proactor_valid_cnt == before) break;
+                    }
+
+                    if (wake_need_rearm && wake_pipe_[0] >= 0) {
+                        (void)rx_uring.prep_poll_add_fixed(
+                            wake_pipe_[0], wake_rx_fixed, POLLIN, kUdpWakeTag,
+                            /*multishot=*/true);
+                    }
+                    if (use_proactor_udp_rx) {
+                        proactor_delivered = true;
+                        fd_ready = (proactor_valid_cnt > 0);
+                    }
+                }
+            }
+            if (!proactor_delivered)
+#endif
 #if defined(__APPLE__) || defined(__FreeBSD__)
             if (kq_fd >= 0) {
                 struct kevent kev_out[2];
@@ -5626,7 +6280,14 @@ private:
                     }
                     size_t valid_cnt = 0;
                     bool socket_had_full_batch = false;
+#if defined(__linux__) && KERLICO_HAS_LINUX_IO_URING
+                    if (proactor_delivered) {
+                        valid_cnt = proactor_valid_cnt;
+                        socket_had_full_batch = false;
+                    } else
+#endif
 #ifdef __linux__
+                    {
                     for (size_t i = 0; i < kLinuxGroMsgs; ++i) {
                         rx_msgs[i].msg_hdr.msg_namelen =
                             sizeof(sockaddr_storage);
@@ -5696,6 +6357,7 @@ private:
                             rx_peers[valid_cnt] = pkey;
                             ++valid_cnt;
                         }
+                    }
                     }
 #else
                     size_t raw_got = 0;
@@ -5914,6 +6576,22 @@ private:
                     rx_cache.sync_epoch(
                         sessions_epoch_.load(std::memory_order_acquire));
                 }
+#if defined(__linux__) && KERLICO_HAS_LINUX_IO_URING
+                if (!used_rx_bids.empty()) {
+                    for (size_t bi = 0; bi < used_rx_bids.size(); ++bi) {
+                        rx_uring.recycle_pbuf(used_rx_bids[bi]);
+                    }
+                    used_rx_bids.clear();
+                    rx_uring.commit_pbuf_tail();
+                }
+                if (use_proactor_udp_rx &&
+                    (proactor_need_rearm || !udp_rx_armed)) {
+                    if (rx_uring.prep_recvmsg_multishot(
+                            fd, udp_rx_fixed, &rx_tpl_msg, kUdpRecvMultiTag)) {
+                        udp_rx_armed = true;
+                    }
+                }
+#endif
                 if (fatal_client_err) break;
 
                 // Coalesce reader/uplink wakeups & ACKs across all dirty sessions!
@@ -5960,8 +6638,9 @@ private:
                 batch_dirty.clear();
 #if defined(__linux__) && KERLICO_HAS_LINUX_IO_URING
                 if (imm_uring_cnt > 0) {
-                    flush_uplinks_and_reactor_tx_uring(rx_uring, imm_uring_raw,
-                                                       imm_uring_cnt);
+                    flush_uplinks_and_reactor_tx_uring(
+                        rx_uring, imm_uring_raw, imm_uring_cnt,
+                        &deferred_udp_cqes);
                 } else {
                     flush_reactor_tx_queue();
                 }
@@ -6005,8 +6684,8 @@ private:
                 pending_uplink_coalesce.resize_truncate(wi);
 #if defined(__linux__) && KERLICO_HAS_LINUX_IO_URING
                 if (due_cnt > 0) {
-                    flush_uplinks_and_reactor_tx_uring(rx_uring, due_raw,
-                                                       due_cnt);
+                    flush_uplinks_and_reactor_tx_uring(
+                        rx_uring, due_raw, due_cnt, &deferred_udp_cqes);
                 } else {
                     flush_reactor_tx_queue();
                 }
@@ -7672,9 +8351,11 @@ private:
         bool write_enabled{false};
         bool initial_need_write{false};
 #if defined(__linux__) && KERLICO_HAS_LINUX_IO_URING
+        int fixed_idx{-1};
         uint16_t uring_gen{1};
         bool uring_read_armed{false};
         bool uring_write_armed{false};
+        bool uring_proactor_recv{false};
         bool in_uring_read_batch{false};
         uint64_t uring_read_ud{0};
         uint64_t uring_write_ud{0};
@@ -7734,6 +8415,7 @@ private:
     static constexpr uint64_t kUringPollWriteKind = 2ULL;
     static constexpr uint64_t kUringCancelIgnoreTag = (3ULL << kUringTagShift);
     static constexpr uint64_t kUringUdpRecvTag = (4ULL << kUringTagShift);
+    static constexpr uint64_t kUringRecvMultiKind = 5ULL;
 
     static uint64_t make_uring_poll_ud(uint64_t kind, uint16_t gen,
                                        uint64_t id) noexcept {
@@ -7744,17 +8426,38 @@ private:
 
     void sync_uring_entry_polls(Entry& e) noexcept {
         if (e.fd < 0) return;
+        const bool want_proactor =
+            e.sess && e.sess->is_tcp() && uring_.pbuf_ready();
         if (e.read_enabled && !e.uring_read_armed) {
-            e.uring_read_ud =
-                make_uring_poll_ud(kUringPollReadKind, e.uring_gen, e.id);
-            if (uring_.prep_poll_add(e.fd, POLLIN | POLLHUP | POLLERR,
-                                     e.uring_read_ud, /*multishot=*/true)) {
-                e.uring_read_armed = true;
+            if (want_proactor) {
+                e.uring_read_ud = make_uring_poll_ud(kUringRecvMultiKind,
+                                                     e.uring_gen, e.id);
+                if (uring_.prep_recv_multishot(e.fd, e.fixed_idx,
+                                               e.uring_read_ud)) {
+                    e.uring_read_armed = true;
+                    e.uring_proactor_recv = true;
+                }
+            } else {
+                e.uring_read_ud = make_uring_poll_ud(kUringPollReadKind,
+                                                     e.uring_gen, e.id);
+                if (uring_.prep_poll_add_fixed(e.fd, e.fixed_idx,
+                                               POLLIN | POLLHUP | POLLERR,
+                                               e.uring_read_ud,
+                                               /*multishot=*/true)) {
+                    e.uring_read_armed = true;
+                    e.uring_proactor_recv = false;
+                }
             }
         } else if (!e.read_enabled && e.uring_read_armed) {
-            (void)uring_.prep_poll_remove(e.uring_read_ud,
-                                          kUringCancelIgnoreTag);
+            if (e.uring_proactor_recv) {
+                (void)uring_.prep_cancel_ud(e.uring_read_ud,
+                                            kUringCancelIgnoreTag);
+            } else {
+                (void)uring_.prep_poll_remove(e.uring_read_ud,
+                                              kUringCancelIgnoreTag);
+            }
             e.uring_read_armed = false;
+            e.uring_proactor_recv = false;
             ++e.uring_gen;
             if ((e.uring_gen & 0x1FFFu) == 0) e.uring_gen = 1;
         }
@@ -7762,8 +8465,9 @@ private:
         if (e.write_enabled && !e.uring_write_armed) {
             e.uring_write_ud =
                 make_uring_poll_ud(kUringPollWriteKind, e.uring_gen, e.id);
-            if (uring_.prep_poll_add(e.fd, POLLOUT, e.uring_write_ud,
-                                     /*multishot=*/false)) {
+            if (uring_.prep_poll_add_fixed(e.fd, e.fixed_idx, POLLOUT,
+                                           e.uring_write_ud,
+                                           /*multishot=*/false)) {
                 e.uring_write_armed = true;
             }
         } else if (!e.write_enabled && e.uring_write_armed) {
@@ -7794,6 +8498,7 @@ private:
         e.write_enabled = want_write;
 #if KERLICO_HAS_LINUX_IO_URING
         if (use_uring_.load(std::memory_order_relaxed)) {
+            e.fixed_idx = uring_.register_fixed_fd(e.fd);
             sync_uring_entry_polls(e);
             return;
         }
@@ -7832,6 +8537,7 @@ private:
         e.write_enabled = want_write;
 #if KERLICO_HAS_LINUX_IO_URING
         if (use_uring_.load(std::memory_order_relaxed)) {
+            e.fixed_idx = uring_.register_fixed_fd(e.fd);
             sync_uring_entry_polls(e);
             return;
         }
@@ -7857,14 +8563,24 @@ private:
 #if KERLICO_HAS_LINUX_IO_URING
         if (use_uring_.load(std::memory_order_relaxed)) {
             if (e.uring_read_armed) {
-                (void)uring_.prep_poll_remove(e.uring_read_ud,
-                                              kUringCancelIgnoreTag);
+                if (e.uring_proactor_recv) {
+                    (void)uring_.prep_cancel_ud(e.uring_read_ud,
+                                                kUringCancelIgnoreTag);
+                } else {
+                    (void)uring_.prep_poll_remove(e.uring_read_ud,
+                                                  kUringCancelIgnoreTag);
+                }
                 e.uring_read_armed = false;
+                e.uring_proactor_recv = false;
             }
             if (e.uring_write_armed) {
                 (void)uring_.prep_poll_remove(e.uring_write_ud,
                                               kUringCancelIgnoreTag);
                 e.uring_write_armed = false;
+            }
+            if (e.fixed_idx >= 0) {
+                uring_.unregister_fixed_fd(e.fixed_idx);
+                e.fixed_idx = -1;
             }
             ++e.uring_gen;
             if ((e.uring_gen & 0x1FFFu) == 0) e.uring_gen = 1;
@@ -8340,15 +9056,24 @@ private:
         std::array<struct epoll_event, 64> events{};
 #if KERLICO_HAS_LINUX_IO_URING
         // Initialize `uring_` ON the dedicated shard worker thread so Linux 6.0+
-        // `IORING_SETUP_SINGLE_ISSUER` binds `ctx->submitter_task = current`.
-        if (wake_pipe_[0] >= 0 && uring_.init(256, /*single_issuer=*/true)) {
+        // `IORING_SETUP_SINGLE_ISSUER | DEFER_TASKRUN` binds to this thread.
+        int wake_fixed_idx = -1;
+        if (wake_pipe_[0] >= 0 && uring_.init(512, /*single_issuer=*/true)) {
             use_uring_.store(true, std::memory_order_release);
             if (ep_fd_ >= 0) {
                 ::close(ep_fd_);
                 ep_fd_ = -1;
             }
-            (void)uring_.prep_poll_add(wake_pipe_[0], POLLIN, kUringWakeTag,
-                                       /*multishot=*/true);
+            (void)uring_.init_fixed_files(512);
+            wake_fixed_idx = uring_.register_fixed_fd(wake_pipe_[0]);
+            // 128B headroom (nonce24+meta32+tag16+prefix<=32) + 16384B payload
+            // + 64B tailroom (tag16+suffix<=32) for 100% in-place TCP sealing!
+            (void)uring_.init_pbuf_ring(/*count=*/64u, /*headroom=*/128u,
+                                        /*data_len=*/m::DATA_FRAGMENT_MAX,
+                                        /*tailroom=*/64u);
+            (void)uring_.prep_poll_add_fixed(wake_pipe_[0], wake_fixed_idx,
+                                             POLLIN, kUringWakeTag,
+                                             /*multishot=*/true);
         }
         m::AlignedRawBuf uring_udp_slab;
         m::SmallVec<m::uring_abi::Cqe, 32> deferred_cqes;
@@ -8416,12 +9141,18 @@ private:
             if (use_uring_.load(std::memory_order_relaxed)) {
                 m::SmallVec<uint64_t, 64> ready_reads;
                 m::SmallVec<uint64_t, 32> ready_writes;
+                struct TcpPbufArrival {
+                    uint64_t id;
+                    uint16_t bid;
+                    uint32_t len;
+                };
+                m::SmallVec<TcpPbufArrival, 64> tcp_pbuf_arrivals;
+                m::SmallVec<uint64_t, 16> tcp_pbuf_eofs;
+                m::SmallVec<uint64_t, 16> tcp_pbuf_errs;
+                m::SmallVec<uint64_t, 16> enobufs_rearm;
 
                 const bool have_carry = !carry_reads.empty();
                 if (have_carry) {
-                    // Drain full-read carry streams directly without entering the
-                    // kernel on every single 64 KiB chunk; reap kernel events
-                    // every 4 carry ticks or whenever SQEs/CQEs are pending.
                     ++carry_streak;
                     if (carry_streak >= 4u || uring_.pending_sqes() > 0 ||
                         uring_.cqe_ready()) {
@@ -8451,36 +9182,90 @@ private:
                 auto classify_cqe = [&](const m::uring_abi::Cqe& c) noexcept {
                     const bool has_more =
                         (c.flags & m::uring_abi::kCqeFMore) != 0;
+                    const bool has_buf =
+                        (c.flags & m::uring_abi::kCqeFBuffer) != 0;
+                    const uint16_t bid = has_buf
+                        ? static_cast<uint16_t>(
+                              c.flags >> m::uring_abi::kCqeBufferShift)
+                        : 0u;
                     if (c.user_data == kUringWakeTag) {
                         if (c.res == -EINVAL && uring_.poll_multi_supported()) {
                             uring_.disable_poll_multi();
                             if (wake_pipe_[0] >= 0) {
-                                (void)uring_.prep_poll_add(wake_pipe_[0],
-                                                           POLLIN,
-                                                           kUringWakeTag, false);
+                                (void)uring_.prep_poll_add_fixed(
+                                    wake_pipe_[0], wake_fixed_idx, POLLIN,
+                                    kUringWakeTag, false);
                             }
                             return;
                         }
                         drain_wake();
                         if (!has_more && wake_pipe_[0] >= 0) {
-                            (void)uring_.prep_poll_add(wake_pipe_[0], POLLIN,
-                                                       kUringWakeTag,
-                                                       /*multishot=*/true);
+                            (void)uring_.prep_poll_add_fixed(
+                                wake_pipe_[0], wake_fixed_idx, POLLIN,
+                                kUringWakeTag, /*multishot=*/true);
                         }
                         return;
                     }
                     const uint64_t kind = c.user_data >> kUringTagShift;
                     if (kind != kUringPollReadKind &&
-                        kind != kUringPollWriteKind) {
+                        kind != kUringPollWriteKind &&
+                        kind != kUringRecvMultiKind) {
+                        if (has_buf) uring_.recycle_pbuf(bid);
                         return;
                     }
                     const uint64_t id = c.user_data & kUringIdMask;
                     const uint16_t gen = static_cast<uint16_t>(
                         (c.user_data >> kUringGenShift) & 0x1FFFu);
                     auto* found = entries_.find(id);
-                    if (!found || !*found) return;
+                    if (!found || !*found) {
+                        if (has_buf) uring_.recycle_pbuf(bid);
+                        return;
+                    }
                     Entry& e = **found;
-                    if ((e.uring_gen & 0x1FFFu) != gen) return;
+                    if ((e.uring_gen & 0x1FFFu) != gen) {
+                        if (has_buf) uring_.recycle_pbuf(bid);
+                        return;
+                    }
+                    if (kind == kUringRecvMultiKind) {
+                        if (!has_more) {
+                            e.uring_read_armed = false;
+                            e.uring_proactor_recv = false;
+                        }
+                        if (c.res == -EINVAL && uring_.pbuf_ready()) {
+                            if (has_buf) uring_.recycle_pbuf(bid);
+                            uring_.disable_recv_multi();
+                            sync_uring_entry_polls(e);
+                            return;
+                        }
+                        if (c.res == -ECANCELED) {
+                            if (has_buf) uring_.recycle_pbuf(bid);
+                            return;
+                        }
+                        if (c.res == -ENOBUFS) {
+                            if (has_buf) uring_.recycle_pbuf(bid);
+                            if (e.read_enabled) enobufs_rearm.push_back(id);
+                            return;
+                        }
+                        if (c.res == 0) {
+                            if (has_buf) uring_.recycle_pbuf(bid);
+                            tcp_pbuf_eofs.push_back(id);
+                            return;
+                        }
+                        if (c.res < 0) {
+                            if (has_buf) uring_.recycle_pbuf(bid);
+                            tcp_pbuf_errs.push_back(id);
+                            return;
+                        }
+                        if (has_buf && e.read_enabled) {
+                            tcp_pbuf_arrivals.push_back(
+                                TcpPbufArrival{id, bid,
+                                               static_cast<uint32_t>(c.res)});
+                            if (!has_more) enobufs_rearm.push_back(id);
+                        } else if (has_buf) {
+                            uring_.recycle_pbuf(bid);
+                        }
+                        return;
+                    }
                     if (kind == kUringPollReadKind) {
                         if (c.res == -EINVAL && uring_.poll_multi_supported()) {
                             uring_.disable_poll_multi();
@@ -8506,8 +9291,14 @@ private:
                     }
                 };
 
-                for (const auto& dc : deferred_cqes) classify_cqe(dc);
-                deferred_cqes.clear();
+                // Copy deferred_cqes into a local vector so new CQEs deferred
+                // during `seal_and_send_tcp_pbuf_batch` append cleanly.
+                if (!deferred_cqes.empty()) {
+                    m::SmallVec<m::uring_abi::Cqe, 32> local_def;
+                    for (const auto& dc : deferred_cqes) local_def.push_back(dc);
+                    deferred_cqes.clear();
+                    for (const auto& dc : local_def) classify_cqe(dc);
+                }
 
                 uring_.for_each_cqe(classify_cqe);
 
@@ -8523,6 +9314,85 @@ private:
                         sync_uring_entry_polls(**f);
                     }
                 }
+
+                // Process Proactor PBUF_RING TCP downlink arrivals grouped by MieruLink!
+                if (!tcp_pbuf_arrivals.empty()) {
+                    struct PbufLinkGroup {
+                        std::shared_ptr<MieruLink> link;
+                        m::SmallVec<MieruLink::TcpPbufDownlinkItem, 32> items;
+                    };
+                    m::SmallVec<PbufLinkGroup, 4> groups;
+                    for (size_t i = 0; i < tcp_pbuf_arrivals.size(); ++i) {
+                        const auto& arr = tcp_pbuf_arrivals[i];
+                        auto* found = entries_.find(arr.id);
+                        if (!found || !*found || !(*found)->sess ||
+                            (*found)->sess->is_closed() ||
+                            (*found)->sess->is_aborted()) {
+                            uring_.recycle_pbuf(arr.bid);
+                            if (found && *found) close_entry(arr.id, false);
+                            continue;
+                        }
+                        auto lk = (*found)->sess->carrier_link();
+                        if (!lk || !lk->is_alive()) {
+                            uring_.recycle_pbuf(arr.bid);
+                            close_entry(arr.id, false);
+                            continue;
+                        }
+                        size_t g_idx = SIZE_MAX;
+                        for (size_t g = 0; g < groups.size(); ++g) {
+                            if (groups[g].link.get() == lk.get()) {
+                                g_idx = g;
+                                break;
+                            }
+                        }
+                        if (g_idx == SIZE_MAX) {
+                            g_idx = groups.size();
+                            auto& ng = groups.emplace_back();
+                            ng.link = std::move(lk);
+                        }
+                        groups[g_idx].items.push_back(
+                            MieruLink::TcpPbufDownlinkItem{
+                                arr.id, (*found)->sess.get(),
+                                uring_.pbuf_data(arr.bid), arr.len, arr.bid,
+                                false});
+                    }
+                    const int64_t pbuf_now_ns = steady_now_ns();
+                    for (size_t g = 0; g < groups.size(); ++g) {
+                        auto& grp = groups[g];
+                        grp.link->seal_and_send_tcp_pbuf_batch(
+                            uring_, grp.items.data(), grp.items.size());
+                        for (size_t k = 0; k < grp.items.size(); ++k) {
+                            const auto& it = grp.items[k];
+                            uring_.recycle_pbuf(it.bid);
+                            if (!it.ok) {
+                                close_entry(it.entry_id, false);
+                                continue;
+                            }
+                            if (auto* f = entries_.find(it.entry_id); f && *f) {
+                                (*f)->last_activity_ns->store(
+                                    pbuf_now_ns, std::memory_order_relaxed);
+                                credit_traffic_downlink((*f)->counters,
+                                                        it.n_plain);
+                            }
+                        }
+                    }
+                    uring_.commit_pbuf_tail();
+                }
+
+                for (uint64_t eid : tcp_pbuf_eofs) {
+                    close_entry(eid, /*clean_down_eof=*/true);
+                }
+                for (uint64_t eid : tcp_pbuf_errs) {
+                    close_entry(eid, false);
+                }
+                for (uint64_t rid : enobufs_rearm) {
+                    if (auto* f = entries_.find(rid);
+                        f && *f && (*f)->read_enabled &&
+                        !(*f)->uring_read_armed) {
+                        sync_uring_entry_polls(**f);
+                    }
+                }
+
                 if (!ready_reads.empty()) {
                     service_uring_readable_batch(
                         ready_reads.data(), ready_reads.size(), io_buf,

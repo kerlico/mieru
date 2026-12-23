@@ -67,12 +67,70 @@ inline constexpr uint32_t kCqeFBuffer = (1u << 0);
 inline constexpr uint32_t kCqeFMore = (1u << 1);
 inline constexpr uint32_t kCqeFSockNonempty = (1u << 2);
 inline constexpr uint32_t kCqeFNotif = (1u << 3);
+inline constexpr uint32_t kCqeBufferShift = 16u;
+
+inline constexpr uint8_t kSqeFixedFile = (1u << 0);
+inline constexpr uint8_t kSqeIoLink = (1u << 2);
+inline constexpr uint8_t kSqeBufferSelect = (1u << 5);
+
+inline constexpr uint16_t kRecvSendPollFirst = (1u << 0);
+inline constexpr uint16_t kRecvMultishot = (1u << 1);
+
+inline constexpr uint32_t kRegFiles = 2u;
+inline constexpr uint32_t kRegFilesUpdate = 6u;
+inline constexpr uint32_t kRegPbufRing = 22u;
+inline constexpr uint32_t kUnregPbufRing = 23u;
 
 inline constexpr uint32_t kSetupCoopTaskrun = (1u << 8);
 inline constexpr uint32_t kSetupSingleIssuer = (1u << 12);
 inline constexpr uint32_t kSetupDeferTaskrun = (1u << 13);
 
 inline constexpr uint32_t kPollAddMulti = (1u << 0);
+
+struct UringBuf {
+    uint64_t addr;
+    uint32_t len;
+    uint16_t bid;
+    uint16_t resv;
+};
+
+struct UringBufRing {
+    union {
+        struct {
+            uint64_t resv1;
+            uint32_t resv2;
+            uint16_t resv3;
+            uint16_t tail;
+        };
+        UringBuf bufs[1];
+    };
+};
+
+struct UringBufReg {
+    uint64_t ring_addr;
+    uint32_t ring_entries;
+    uint16_t bgid;
+    uint16_t flags;
+    uint64_t resv[3];
+};
+
+struct UringFilesUpdate {
+    uint32_t offset;
+    uint32_t resv;
+    uint64_t fds;
+};
+
+struct UringRecvmsgOut {
+    uint32_t namelen;
+    uint32_t controllen;
+    uint32_t payloadlen;
+    uint32_t flags;
+};
+
+static_assert(sizeof(UringBuf) == 16, "UringBuf must be 16 bytes");
+static_assert(sizeof(UringBufReg) == 40, "UringBufReg must be 40 bytes");
+static_assert(sizeof(UringFilesUpdate) == 16, "UringFilesUpdate must be 16 bytes");
+static_assert(sizeof(UringRecvmsgOut) == 16, "UringRecvmsgOut must be 16 bytes");
 
 inline constexpr uint32_t kFeatSingleMmap = (1u << 0);
 inline constexpr uint32_t kFeatExtArg = (1u << 8);
@@ -387,6 +445,13 @@ public:
     }
 
     void shutdown() noexcept {
+        if (ring_fd_ >= 0 && pbuf_ready_) {
+            uring_abi::UringBufReg reg{};
+            reg.bgid = pbuf_bgid_;
+            (void)sys_io_uring_register(ring_fd_, uring_abi::kUnregPbufRing,
+                                        &reg, 1u);
+            pbuf_ready_ = false;
+        }
         if (sqes_ptr_ != nullptr) {
             (void)::munmap(sqes_ptr_, sqes_sz_);
             sqes_ptr_ = nullptr;
@@ -407,11 +472,161 @@ public:
             (void)::close(ring_fd_);
             ring_fd_ = -1;
         }
+        if (pbuf_ring_ != nullptr) {
+            (void)::munmap(pbuf_ring_, pbuf_ring_sz_);
+            pbuf_ring_ = nullptr;
+            pbuf_ring_sz_ = 0;
+        }
+        if (pbuf_slab_ != nullptr) {
+            (void)::munmap(pbuf_slab_, pbuf_slab_sz_);
+            pbuf_slab_ = nullptr;
+            pbuf_slab_sz_ = 0;
+        }
+        pbuf_count_ = 0;
+        pbuf_mask_ = 0;
+        pbuf_headroom_ = 0;
+        pbuf_data_len_ = 0;
+        pbuf_stride_ = 0;
+        pbuf_tail_ = 0;
+        pbuf_dirty_ = false;
+        fixed_files_ready_ = false;
+        fixed_cap_ = 0;
+        fixed_free_top_ = 0;
         single_mmap_ = false;
+    }
+
+    bool init_fixed_files(uint32_t capacity) noexcept {
+        if (ring_fd_ < 0 || fixed_files_ready_) return fixed_files_ready_;
+        if (capacity > kMaxFixedFiles) capacity = kMaxFixedFiles;
+        if (capacity == 0) return false;
+        int sparse[kMaxFixedFiles];
+        for (uint32_t i = 0; i < capacity; ++i) sparse[i] = -1;
+        if (sys_io_uring_register(ring_fd_, uring_abi::kRegFiles, sparse,
+                                  capacity) < 0) {
+            return false;
+        }
+        fixed_cap_ = capacity;
+        fixed_free_top_ = capacity;
+        for (uint32_t i = 0; i < capacity; ++i) {
+            fixed_free_[i] = capacity - 1u - i;
+        }
+        fixed_files_ready_ = true;
+        return true;
+    }
+
+    int register_fixed_fd(int raw_fd) noexcept {
+        if (!fixed_files_ready_ || raw_fd < 0 || fixed_free_top_ == 0) return -1;
+        const uint32_t idx = fixed_free_[--fixed_free_top_];
+        int fds[1] = {raw_fd};
+        uring_abi::UringFilesUpdate upd{
+            idx, 0u, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(fds))};
+        if (sys_io_uring_register(ring_fd_, uring_abi::kRegFilesUpdate, &upd,
+                                  1u) < 0) {
+            fixed_free_[fixed_free_top_++] = idx;
+            return -1;
+        }
+        return static_cast<int>(idx);
+    }
+
+    void unregister_fixed_fd(int fixed_idx) noexcept {
+        if (!fixed_files_ready_ || fixed_idx < 0 ||
+            static_cast<uint32_t>(fixed_idx) >= fixed_cap_) {
+            return;
+        }
+        int fds[1] = {-1};
+        uring_abi::UringFilesUpdate upd{
+            static_cast<uint32_t>(fixed_idx), 0u,
+            static_cast<uint64_t>(reinterpret_cast<uintptr_t>(fds))};
+        (void)sys_io_uring_register(ring_fd_, uring_abi::kRegFilesUpdate, &upd,
+                                    1u);
+        fixed_free_[fixed_free_top_++] = static_cast<uint32_t>(fixed_idx);
+    }
+
+    bool init_pbuf_ring(uint32_t count, uint32_t headroom, uint32_t data_len,
+                        uint32_t tailroom, uint16_t bgid = 0) noexcept {
+        if (ring_fd_ < 0 || pbuf_ready_ || count == 0 ||
+            (count & (count - 1u)) != 0u || data_len == 0) {
+            return false;
+        }
+        const size_t page_sz = static_cast<size_t>(::sysconf(_SC_PAGESIZE));
+        const size_t raw_ring_sz =
+            static_cast<size_t>(count) * sizeof(uring_abi::UringBuf);
+        const size_t ring_sz = ((raw_ring_sz + page_sz - 1u) / page_sz) * page_sz;
+        void* rmem = ::mmap(nullptr, ring_sz, PROT_READ | PROT_WRITE,
+                            MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
+        if (rmem == MAP_FAILED) return false;
+
+        const uint32_t stride =
+            ((headroom + data_len + tailroom + 63u) & ~63u);
+        const size_t raw_slab_sz = static_cast<size_t>(count) * stride;
+        const size_t slab_sz = ((raw_slab_sz + page_sz - 1u) / page_sz) * page_sz;
+        void* smem = ::mmap(nullptr, slab_sz, PROT_READ | PROT_WRITE,
+                            MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
+        if (smem == MAP_FAILED) {
+            (void)::munmap(rmem, ring_sz);
+            return false;
+        }
+
+        uring_abi::UringBufReg reg{};
+        reg.ring_addr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(rmem));
+        reg.ring_entries = count;
+        reg.bgid = bgid;
+        reg.flags = 0;
+        if (sys_io_uring_register(ring_fd_, uring_abi::kRegPbufRing, &reg,
+                                  1u) < 0) {
+            (void)::munmap(smem, slab_sz);
+            (void)::munmap(rmem, ring_sz);
+            return false;
+        }
+
+        pbuf_ring_ = static_cast<uring_abi::UringBufRing*>(rmem);
+        pbuf_ring_sz_ = ring_sz;
+        pbuf_slab_ = static_cast<uint8_t*>(smem);
+        pbuf_slab_sz_ = slab_sz;
+        pbuf_count_ = count;
+        pbuf_mask_ = count - 1u;
+        pbuf_headroom_ = headroom;
+        pbuf_data_len_ = data_len;
+        pbuf_stride_ = stride;
+        pbuf_bgid_ = bgid;
+        pbuf_tail_ = 0;
+        pbuf_ready_ = true;
+        for (uint16_t bid = 0; bid < static_cast<uint16_t>(count); ++bid) {
+            recycle_pbuf(bid);
+        }
+        commit_pbuf_tail();
+        return true;
+    }
+
+    bool pbuf_ready() const noexcept { return pbuf_ready_; }
+    uint16_t pbuf_bgid() const noexcept { return pbuf_bgid_; }
+
+    uint8_t* pbuf_data(uint16_t bid) noexcept {
+        return pbuf_slab_ + static_cast<size_t>(bid) * pbuf_stride_ +
+               pbuf_headroom_;
+    }
+
+    void recycle_pbuf(uint16_t bid) noexcept {
+        if (!pbuf_ready_ || bid >= pbuf_count_) return;
+        uring_abi::UringBuf& b = pbuf_ring_->bufs[pbuf_tail_ & pbuf_mask_];
+        // NEVER overwrite `b.resv` because `bufs[0].resv` overlays `ring->tail`!
+        b.addr = static_cast<uint64_t>(
+            reinterpret_cast<uintptr_t>(pbuf_data(bid)));
+        b.len = pbuf_data_len_;
+        b.bid = bid;
+        ++pbuf_tail_;
+        pbuf_dirty_ = true;
+    }
+
+    void commit_pbuf_tail() noexcept {
+        if (!pbuf_dirty_ || !pbuf_ready_) return;
+        __atomic_store_n(&pbuf_ring_->tail, pbuf_tail_, __ATOMIC_RELEASE);
+        pbuf_dirty_ = false;
     }
 
     int enter(uint32_t to_submit, uint32_t min_complete, uint32_t flags,
               const void* arg, size_t argsz) noexcept {
+        commit_pbuf_tail();
         int rc = 0;
         do {
             rc = sys_io_uring_enter(ring_fd_, to_submit, min_complete, flags,
@@ -421,6 +636,8 @@ public:
     }
 
 private:
+    static constexpr uint32_t kMaxFixedFiles = 512u;
+
     static int sys_io_uring_setup(uint32_t entries,
                                   struct io_uring_params* p) noexcept {
 #ifdef __NR_io_uring_setup
@@ -442,6 +659,16 @@ private:
 #endif
     }
 
+    static int sys_io_uring_register(int fd, uint32_t opcode, const void* arg,
+                                     uint32_t nr_args) noexcept {
+#ifdef __NR_io_uring_register
+        return static_cast<int>(
+            ::syscall(__NR_io_uring_register, fd, opcode, arg, nr_args));
+#else
+        return static_cast<int>(::syscall(427, fd, opcode, arg, nr_args));
+#endif
+    }
+
     int ring_fd_{-1};
     void* sq_ring_ptr_{nullptr};
     size_t sq_ring_sz_{0};
@@ -450,6 +677,25 @@ private:
     void* sqes_ptr_{nullptr};
     size_t sqes_sz_{0};
     bool single_mmap_{false};
+
+    bool fixed_files_ready_{false};
+    uint32_t fixed_cap_{0};
+    uint32_t fixed_free_[kMaxFixedFiles]{};
+    uint32_t fixed_free_top_{0};
+
+    bool pbuf_ready_{false};
+    bool pbuf_dirty_{false};
+    uring_abi::UringBufRing* pbuf_ring_{nullptr};
+    size_t pbuf_ring_sz_{0};
+    uint8_t* pbuf_slab_{nullptr};
+    size_t pbuf_slab_sz_{0};
+    uint32_t pbuf_count_{0};
+    uint32_t pbuf_mask_{0};
+    uint32_t pbuf_headroom_{0};
+    uint32_t pbuf_data_len_{0};
+    uint32_t pbuf_stride_{0};
+    uint16_t pbuf_bgid_{0};
+    uint16_t pbuf_tail_{0};
 };
 #endif
 
@@ -518,6 +764,19 @@ public:
         active_polls_.clear();
         deferred_notifs_.clear();
     }
+
+    bool init_fixed_files(uint32_t) noexcept { return false; }
+    int register_fixed_fd(int) noexcept { return -1; }
+    void unregister_fixed_fd(int) noexcept {}
+    bool init_pbuf_ring(uint32_t, uint32_t, uint32_t, uint32_t,
+                        uint16_t = 0) noexcept {
+        return false;
+    }
+    bool pbuf_ready() const noexcept { return false; }
+    uint16_t pbuf_bgid() const noexcept { return 0; }
+    uint8_t* pbuf_data(uint16_t) noexcept { return nullptr; }
+    void recycle_pbuf(uint16_t) noexcept {}
+    void commit_pbuf_tail() noexcept {}
 
     void flush_deferred_zc_notifs() noexcept {
         for (uint64_t ud : deferred_notifs_) {
@@ -775,6 +1034,7 @@ public:
         unflushed_tail_ = unflushed_head_;
         zc_supported_ = true;
         poll_multi_supported_ = true;
+        recv_multi_supported_ = true;
         ready_ = true;
         return true;
     }
@@ -794,6 +1054,29 @@ public:
     void disable_sendmsg_zc() noexcept { zc_supported_ = false; }
     bool poll_multi_supported() const noexcept { return poll_multi_supported_; }
     void disable_poll_multi() noexcept { poll_multi_supported_ = false; }
+    bool recv_multi_supported() const noexcept { return recv_multi_supported_; }
+    void disable_recv_multi() noexcept { recv_multi_supported_ = false; }
+
+    bool init_fixed_files(uint32_t cap = 512) noexcept {
+        return ready_ && backend_.init_fixed_files(cap);
+    }
+    int register_fixed_fd(int raw_fd) noexcept {
+        return ready_ ? backend_.register_fixed_fd(raw_fd) : -1;
+    }
+    void unregister_fixed_fd(int fixed_idx) noexcept {
+        if (ready_) backend_.unregister_fixed_fd(fixed_idx);
+    }
+    bool init_pbuf_ring(uint32_t count, uint32_t headroom, uint32_t data_len,
+                        uint32_t tailroom, uint16_t bgid = 0) noexcept {
+        return ready_ &&
+               backend_.init_pbuf_ring(count, headroom, data_len, tailroom, bgid);
+    }
+    bool pbuf_ready() const noexcept {
+        return ready_ && recv_multi_supported_ && backend_.pbuf_ready();
+    }
+    uint8_t* pbuf_data(uint16_t bid) noexcept { return backend_.pbuf_data(bid); }
+    void recycle_pbuf(uint16_t bid) noexcept { backend_.recycle_pbuf(bid); }
+    void commit_pbuf_tail() noexcept { backend_.commit_pbuf_tail(); }
 
     uint32_t sq_capacity() const noexcept {
         return ready_ ? *view_.sq_entries : 0u;
@@ -924,6 +1207,96 @@ public:
         return true;
     }
 
+    bool prep_poll_add_fixed(int fd, int fixed_idx, uint32_t poll_mask,
+                             uint64_t user_data, bool multishot = false) noexcept {
+        uring_abi::Sqe* s = get_sqe();
+        if (!s) return false;
+        s->opcode = uring_abi::kOpPollAdd;
+        s->flags = (fixed_idx >= 0) ? uring_abi::kSqeFixedFile : 0u;
+        s->fd = (fixed_idx >= 0) ? fixed_idx : fd;
+        s->op_flags = poll_mask;
+        s->len = (multishot && poll_multi_supported_) ? uring_abi::kPollAddMulti
+                                                      : 0u;
+        s->user_data = user_data;
+        return true;
+    }
+
+    bool prep_cancel_ud(uint64_t target_user_data,
+                        uint64_t req_user_data) noexcept {
+        uring_abi::Sqe* s = get_sqe();
+        if (!s) return false;
+        s->opcode = uring_abi::kOpAsyncCancel;
+        s->addr = target_user_data;
+        s->user_data = req_user_data;
+        return true;
+    }
+
+    bool prep_recv_multishot(int fd, int fixed_idx, uint64_t user_data) noexcept {
+        if (!pbuf_ready()) return false;
+        uring_abi::Sqe* s = get_sqe();
+        if (!s) return false;
+        s->opcode = uring_abi::kOpRecv;
+        s->flags = static_cast<uint8_t>(
+            uring_abi::kSqeBufferSelect |
+            ((fixed_idx >= 0) ? uring_abi::kSqeFixedFile : 0u));
+        s->ioprio = static_cast<uint16_t>(uring_abi::kRecvMultishot |
+                                          uring_abi::kRecvSendPollFirst);
+        s->fd = (fixed_idx >= 0) ? fixed_idx : fd;
+        s->addr = 0;
+        s->len = 0;
+        s->buf_index = backend_.pbuf_bgid();
+        s->user_data = user_data;
+        return true;
+    }
+
+    bool prep_recvmsg_multishot(int fd, int fixed_idx,
+                                const struct msghdr* tpl_msg,
+                                uint64_t user_data) noexcept {
+        if (!pbuf_ready() || !tpl_msg) return false;
+        uring_abi::Sqe* s = get_sqe();
+        if (!s) return false;
+        s->opcode = uring_abi::kOpRecvmsg;
+        s->flags = static_cast<uint8_t>(
+            uring_abi::kSqeBufferSelect |
+            ((fixed_idx >= 0) ? uring_abi::kSqeFixedFile : 0u));
+        s->ioprio = static_cast<uint16_t>(uring_abi::kRecvMultishot |
+                                          uring_abi::kRecvSendPollFirst);
+        s->fd = (fixed_idx >= 0) ? fixed_idx : fd;
+        s->addr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(tpl_msg));
+        s->len = 1;
+        s->buf_index = backend_.pbuf_bgid();
+        s->user_data = user_data;
+        return true;
+    }
+
+    bool prep_writev_fixed(int fd, int fixed_idx, const struct iovec* iov,
+                           uint32_t iovcnt, uint64_t user_data) noexcept {
+        uring_abi::Sqe* s = get_sqe();
+        if (!s) return false;
+        s->opcode = uring_abi::kOpWritev;
+        s->flags = (fixed_idx >= 0) ? uring_abi::kSqeFixedFile : 0u;
+        s->fd = (fixed_idx >= 0) ? fixed_idx : fd;
+        s->off = UINT64_MAX;
+        s->addr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(iov));
+        s->len = iovcnt;
+        s->user_data = user_data;
+        return true;
+    }
+
+    bool prep_send_fixed(int fd, int fixed_idx, const void* buf, uint32_t len,
+                         int msg_flags, uint64_t user_data) noexcept {
+        uring_abi::Sqe* s = get_sqe();
+        if (!s) return false;
+        s->opcode = uring_abi::kOpSend;
+        s->flags = (fixed_idx >= 0) ? uring_abi::kSqeFixedFile : 0u;
+        s->fd = (fixed_idx >= 0) ? fixed_idx : fd;
+        s->addr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(buf));
+        s->len = len;
+        s->op_flags = static_cast<uint32_t>(msg_flags);
+        s->user_data = user_data;
+        return true;
+    }
+
     int submit() noexcept {
         if (!ready_) return -EBADF;
         const uint32_t to_sub = publish_sq_locked();
@@ -1037,6 +1410,7 @@ public:
             fn(cqe);
         }
         __atomic_store_n(view_.cq_head, head, __ATOMIC_RELEASE);
+        backend_.commit_pbuf_tail();
         return count;
     }
 
@@ -1079,6 +1453,7 @@ private:
     bool ready_{false};
     bool zc_supported_{true};
     bool poll_multi_supported_{true};
+    bool recv_multi_supported_{true};
 };
 
 #if KERLICO_HAS_LINUX_IO_URING
