@@ -177,10 +177,24 @@ void pbkdf2_hmac_sha256_generic(const uint8_t* password, size_t password_len,
 
 #if defined(__x86_64__) || defined(_M_X64)
 
-#if defined(__GNUC__) && !defined(__clang__)
-#pragma GCC push_options
-#pragma GCC target("avx2")
-#endif
+__attribute__((target("avx2"), always_inline))
+inline void chacha_qr_avx2(__m256i (&x)[16], int a, int b, int c, int d,
+                           __m256i rot16_mask, __m256i rot8_mask) noexcept {
+    x[a] = _mm256_add_epi32(x[a], x[b]);
+    x[d] = _mm256_shuffle_epi8(_mm256_xor_si256(x[d], x[a]), rot16_mask);
+
+    x[c] = _mm256_add_epi32(x[c], x[d]);
+    __m256i t12 = _mm256_xor_si256(x[b], x[c]);
+    x[b] = _mm256_or_si256(_mm256_slli_epi32(t12, 12), _mm256_srli_epi32(t12, 20));
+
+    x[a] = _mm256_add_epi32(x[a], x[b]);
+    x[d] = _mm256_shuffle_epi8(_mm256_xor_si256(x[d], x[a]), rot8_mask);
+
+    x[c] = _mm256_add_epi32(x[c], x[d]);
+    __m256i t7 = _mm256_xor_si256(x[b], x[c]);
+    x[b] = _mm256_or_si256(_mm256_slli_epi32(t7, 7), _mm256_srli_epi32(t7, 25));
+}
+
 __attribute__((target("avx2")))
 void hchacha20_avx2_x8(const uint8_t key[KEY_LEN], const uint8_t nonces16[8][16],
                        uint8_t out_subkeys[8][KEY_LEN]) noexcept {
@@ -207,31 +221,15 @@ void hchacha20_avx2_x8(const uint8_t key[KEY_LEN], const uint8_t nonces16[8][16]
         14, 13, 12, 15, 10, 9, 8, 11, 6, 5, 4, 7, 2, 1, 0, 3,
         14, 13, 12, 15, 10, 9, 8, 11, 6, 5, 4, 7, 2, 1, 0, 3);
 
-    auto qr = [&](int a, int b, int c, int d) noexcept {
-        x[a] = _mm256_add_epi32(x[a], x[b]);
-        x[d] = _mm256_shuffle_epi8(_mm256_xor_si256(x[d], x[a]), rot16_mask);
-
-        x[c] = _mm256_add_epi32(x[c], x[d]);
-        __m256i t12 = _mm256_xor_si256(x[b], x[c]);
-        x[b] = _mm256_or_si256(_mm256_slli_epi32(t12, 12), _mm256_srli_epi32(t12, 20));
-
-        x[a] = _mm256_add_epi32(x[a], x[b]);
-        x[d] = _mm256_shuffle_epi8(_mm256_xor_si256(x[d], x[a]), rot8_mask);
-
-        x[c] = _mm256_add_epi32(x[c], x[d]);
-        __m256i t7 = _mm256_xor_si256(x[b], x[c]);
-        x[b] = _mm256_or_si256(_mm256_slli_epi32(t7, 7), _mm256_srli_epi32(t7, 25));
-    };
-
     for (int i = 0; i < 10; ++i) {
-        qr(0, 4, 8, 12);
-        qr(1, 5, 9, 13);
-        qr(2, 6, 10, 14);
-        qr(3, 7, 11, 15);
-        qr(0, 5, 10, 15);
-        qr(1, 6, 11, 12);
-        qr(2, 7, 8, 13);
-        qr(3, 4, 9, 14);
+        chacha_qr_avx2(x, 0, 4, 8, 12, rot16_mask, rot8_mask);
+        chacha_qr_avx2(x, 1, 5, 9, 13, rot16_mask, rot8_mask);
+        chacha_qr_avx2(x, 2, 6, 10, 14, rot16_mask, rot8_mask);
+        chacha_qr_avx2(x, 3, 7, 11, 15, rot16_mask, rot8_mask);
+        chacha_qr_avx2(x, 0, 5, 10, 15, rot16_mask, rot8_mask);
+        chacha_qr_avx2(x, 1, 6, 11, 12, rot16_mask, rot8_mask);
+        chacha_qr_avx2(x, 2, 7, 8, 13, rot16_mask, rot8_mask);
+        chacha_qr_avx2(x, 3, 4, 9, 14, rot16_mask, rot8_mask);
     }
 
     alignas(32) uint32_t words[8][8];
@@ -248,9 +246,6 @@ void hchacha20_avx2_x8(const uint8_t key[KEY_LEN], const uint8_t nonces16[8][16]
         std::memcpy(out_subkeys[p], words[p], KEY_LEN);
     }
 }
-#if defined(__GNUC__) && !defined(__clang__)
-#pragma GCC pop_options
-#endif
 
 bool cpu_has_avx2() noexcept {
     static const bool supported = []() noexcept {
@@ -1079,10 +1074,39 @@ void chacha20_meta32_dual_x4_sse2(const uint8_t subkeys[4][KEY_LEN],
 }
 
 // 8-way transposed x86_64 AVX2 ChaCha20 dual half-block (`counter=0` + `counter=1`).
-#if defined(__GNUC__) && !defined(__clang__)
-#pragma GCC push_options
-#pragma GCC target("avx2")
-#endif
+__attribute__((target("avx2"), always_inline))
+inline void chacha20_halfblock_x8_avx2(const __m256i (&init)[16],
+                                       uint32_t counter,
+                                       __m256i rot16_mask,
+                                       __m256i rot8_mask,
+                                       uint8_t out32[8][32]) noexcept {
+    __m256i x[16];
+    for (int i = 0; i < 16; ++i) x[i] = init[i];
+    x[12] = _mm256_set1_epi32(static_cast<int>(counter));
+
+    for (int r = 0; r < 10; ++r) {
+        chacha_qr_avx2(x, 0, 4, 8, 12, rot16_mask, rot8_mask);
+        chacha_qr_avx2(x, 1, 5, 9, 13, rot16_mask, rot8_mask);
+        chacha_qr_avx2(x, 2, 6, 10, 14, rot16_mask, rot8_mask);
+        chacha_qr_avx2(x, 3, 7, 11, 15, rot16_mask, rot8_mask);
+        chacha_qr_avx2(x, 0, 5, 10, 15, rot16_mask, rot8_mask);
+        chacha_qr_avx2(x, 1, 6, 11, 12, rot16_mask, rot8_mask);
+        chacha_qr_avx2(x, 2, 7, 8, 13, rot16_mask, rot8_mask);
+        chacha_qr_avx2(x, 3, 4, 9, 14, rot16_mask, rot8_mask);
+    }
+
+    alignas(32) uint32_t cols[8][8];
+    for (int w = 0; w < 8; ++w) {
+        _mm256_store_si256(reinterpret_cast<__m256i*>(cols[w]),
+                           _mm256_add_epi32(x[w], init[w]));
+    }
+    for (int p = 0; p < 8; ++p) {
+        uint32_t row[8];
+        for (int w = 0; w < 8; ++w) row[w] = cols[w][p];
+        std::memcpy(out32[p], row, 32);
+    }
+}
+
 __attribute__((target("avx2")))
 void chacha20_meta32_dual_x8_avx2(const uint8_t subkeys[8][KEY_LEN],
                                   const uint8_t nonce_tails[8][8],
@@ -1119,58 +1143,9 @@ void chacha20_meta32_dual_x8_avx2(const uint8_t subkeys[8][KEY_LEN],
         14, 13, 12, 15, 10, 9, 8, 11, 6, 5, 4, 7, 2, 1, 0, 3,
         14, 13, 12, 15, 10, 9, 8, 11, 6, 5, 4, 7, 2, 1, 0, 3);
 
-    auto run_halfblock = [&](uint32_t counter, uint8_t out32[8][32]) noexcept {
-        __m256i x[16];
-        for (int i = 0; i < 16; ++i) x[i] = init[i];
-        x[12] = _mm256_set1_epi32(static_cast<int>(counter));
-
-        auto qr = [&](int a, int b, int c, int d) noexcept {
-            x[a] = _mm256_add_epi32(x[a], x[b]);
-            x[d] = _mm256_shuffle_epi8(_mm256_xor_si256(x[d], x[a]), rot16_mask);
-
-            x[c] = _mm256_add_epi32(x[c], x[d]);
-            __m256i t12 = _mm256_xor_si256(x[b], x[c]);
-            x[b] = _mm256_or_si256(_mm256_slli_epi32(t12, 12),
-                                   _mm256_srli_epi32(t12, 20));
-
-            x[a] = _mm256_add_epi32(x[a], x[b]);
-            x[d] = _mm256_shuffle_epi8(_mm256_xor_si256(x[d], x[a]), rot8_mask);
-
-            x[c] = _mm256_add_epi32(x[c], x[d]);
-            __m256i t7 = _mm256_xor_si256(x[b], x[c]);
-            x[b] = _mm256_or_si256(_mm256_slli_epi32(t7, 7),
-                                   _mm256_srli_epi32(t7, 25));
-        };
-
-        for (int r = 0; r < 10; ++r) {
-            qr(0, 4, 8, 12);
-            qr(1, 5, 9, 13);
-            qr(2, 6, 10, 14);
-            qr(3, 7, 11, 15);
-            qr(0, 5, 10, 15);
-            qr(1, 6, 11, 12);
-            qr(2, 7, 8, 13);
-            qr(3, 4, 9, 14);
-        }
-
-        alignas(32) uint32_t cols[8][8];
-        for (int w = 0; w < 8; ++w) {
-            _mm256_store_si256(reinterpret_cast<__m256i*>(cols[w]),
-                               _mm256_add_epi32(x[w], init[w]));
-        }
-        for (int p = 0; p < 8; ++p) {
-            uint32_t row[8];
-            for (int w = 0; w < 8; ++w) row[w] = cols[w][p];
-            std::memcpy(out32[p], row, 32);
-        }
-    };
-
-    run_halfblock(0, out_poly_keys);
-    run_halfblock(1, out_keystreams);
+    chacha20_halfblock_x8_avx2(init, 0, rot16_mask, rot8_mask, out_poly_keys);
+    chacha20_halfblock_x8_avx2(init, 1, rot16_mask, rot8_mask, out_keystreams);
 }
-#if defined(__GNUC__) && !defined(__clang__)
-#pragma GCC pop_options
-#endif
 #endif
 
 #if (defined(__aarch64__) || defined(_M_ARM64)) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
