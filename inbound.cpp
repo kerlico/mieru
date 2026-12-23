@@ -3585,11 +3585,10 @@ private:
     }
 
     struct BufferedTcpInput {
-        static constexpr size_t kInitialBufBytes = 64 * 1024;
-        static constexpr size_t kMaxStreamBufBytes = 256 * 1024;
+        static constexpr size_t kStreamBufBytes = 256 * 1024;
 
         int fd{-1};
-        m::AlignedRawBuf buf{kInitialBufBytes};
+        m::AlignedRawBuf buf{kStreamBufBytes};
         size_t head{0};
         size_t tail{0};
 
@@ -3598,13 +3597,47 @@ private:
         template <typename TimeoutCheckFn, typename BeforeBlockFn>
         bool fill(size_t need, TimeoutCheckFn&& check_idle_ok,
                   BeforeBlockFn&& flush_pending_dirty,
+                  bool has_pending_dirty,
                   std::atomic<int64_t>& last_wire_ns,
                   int64_t& io_wire_now_ns) {
             if (tail - head >= need) return true;
+
+#ifdef MSG_DONTWAIT
+            // Non-blocking tail append into `[tail .. buf.capacity())`:
+            // writes strictly past `tail >= head` without moving or reallocating
+            // `[0 .. head)`, coalescing frames across `::recv` boundaries into
+            // a single zero-copy `::writev`!
+            if (has_pending_dirty && buf.capacity() - head >= need) {
+                while (tail - head < need && tail < buf.capacity()) {
+                    ssize_t fast_n =
+                        ::recv(fd, buf.data() + tail, buf.capacity() - tail,
+                               MSG_DONTWAIT);
+                    if (fast_n > 0) {
+                        tail += static_cast<size_t>(fast_n);
+                        const int64_t rnow = steady_now_ns();
+                        io_wire_now_ns = rnow;
+                        last_wire_ns.store(rnow, std::memory_order_relaxed);
+                        continue;
+                    }
+                    if (fast_n == 0) {
+                        flush_pending_dirty();
+                        return false;
+                    }
+                    if (errno == EINTR) continue;
+                    if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+                    flush_pending_dirty();
+                    return false;
+                }
+                if (tail - head >= need) return true;
+            }
+#endif
+
             // CRITICAL ZERO-COPY LIFETIME INVARIANT: flush all `tcp_direct_iov_`
             // slices pointing into `[0..head)` of `buf` BEFORE compacting,
-            // reallocating, or reading new socket bytes into `buf`!
-            flush_pending_dirty();
+            // reallocating, or blocking in `::recv`!
+            if (has_pending_dirty) {
+                flush_pending_dirty();
+            }
             if (head == tail) {
                 head = 0;
                 tail = 0;
@@ -3613,9 +3646,9 @@ private:
                 tail -= head;
                 head = 0;
             }
-            if (need > buf.capacity()) {
+            if (need > buf.capacity()) [[unlikely]] {
                 size_t new_cap =
-                    std::max<size_t>(buf.capacity(), kInitialBufBytes);
+                    std::max<size_t>(buf.capacity(), kStreamBufBytes);
                 while (new_cap < need) new_cap *= 2;
                 buf.ensure_capacity(new_cap, tail);
             }
@@ -3630,13 +3663,6 @@ private:
                     const int64_t rnow = steady_now_ns();
                     io_wire_now_ns = rnow;
                     last_wire_ns.store(rnow, std::memory_order_relaxed);
-                    if (tail == buf.capacity() &&
-                        buf.capacity() < kMaxStreamBufBytes) {
-                        buf.ensure_capacity(
-                            std::min<size_t>(buf.capacity() * 2,
-                                             kMaxStreamBufBytes),
-                            tail);
-                    }
                     continue;
                 }
                 if (n == 0) return false;
@@ -3854,7 +3880,8 @@ private:
                                        ? (m::NONCE_LEN + m::METADATA_LEN + m::TAG_LEN)
                                        : (m::METADATA_LEN + m::TAG_LEN);
             if (!in.fill(hdr_len, check_idle_ok, flush_tcp_dirty,
-                         last_wire_activity_ns_, wire_now_ns)) {
+                         !tcp_batch_dirty.empty(), last_wire_activity_ns_,
+                         wire_now_ns)) {
                 break;
             }
             uint8_t* hdr = in.take_mutable(hdr_len);
@@ -3901,7 +3928,8 @@ private:
                 static_cast<size_t>(meta.suffix_length);
             if (frame_rest_len > 0) {
                 if (!in.fill(frame_rest_len, check_idle_ok, flush_tcp_dirty,
-                             last_wire_activity_ns_, wire_now_ns)) {
+                             !tcp_batch_dirty.empty(), last_wire_activity_ns_,
+                             wire_now_ns)) {
                     break;
                 }
             }
@@ -3950,8 +3978,6 @@ private:
                 local_epoch = cur_epoch;
             }
 
-            const bool has_more_buffered =
-                in.available() >= (m::METADATA_LEN + m::TAG_LEN);
             MieruSession* raw_sess = nullptr;
             if (meta.protocol != m::OpenSessionRequest &&
                 valid_incoming_proto(meta.protocol)) [[likely]] {
@@ -3966,9 +3992,9 @@ private:
                         flush_tcp_dirty();
                     }
                     raw_sess->on_segment(meta, plain_ptr, plain_len,
-                                         /*in_udp_batch=*/has_more_buffered,
-                                         wire_now_ns, plain_in_wire_buf);
-                    if (has_more_buffered && !raw_sess->tcp_batch_dirty_flag) {
+                                         /*in_udp_batch=*/true, wire_now_ns,
+                                         plain_in_wire_buf);
+                    if (!raw_sess->tcp_batch_dirty_flag) {
                         raw_sess->tcp_batch_dirty_flag = true;
                         tcp_batch_dirty.push_back(cslot.sess);
                     }
@@ -3981,23 +4007,19 @@ private:
                 auto sess = dispatch_segment(
                     default_peer_, meta, plain_ptr, plain_len,
                     bound_username_, recv_bound_hint, bound_email, bound_gen,
-                    bound_key_entry, /*in_udp_batch=*/has_more_buffered);
+                    bound_key_entry, /*in_udp_batch=*/true);
                 if (sess && !sess->is_closed()) {
                     auto& cslot = sess_cache[(meta.session_id * 0x9E3779B9u) &
                                              (kTcpCacheSlots - 1)];
                     cslot.sid = meta.session_id;
                     cslot.sess = sess;
-                    if (has_more_buffered && !sess->tcp_batch_dirty_flag) {
+                    if (!sess->tcp_batch_dirty_flag) {
                         sess->tcp_batch_dirty_flag = true;
                         tcp_batch_dirty.push_back(std::move(sess));
                     }
                 }
             }
-            if (has_more_buffered) {
-                if (!tcp_batch_dirty.empty() && ++tcp_unflushed_frames >= 64) {
-                    flush_tcp_dirty();
-                }
-            } else if (!tcp_batch_dirty.empty()) {
+            if (!tcp_batch_dirty.empty() && ++tcp_unflushed_frames >= 64) {
                 flush_tcp_dirty();
             }
         }
