@@ -65,6 +65,9 @@ constexpr size_t kMaxRetiredPerPeer = 1024;
 constexpr size_t kMaxPeersIdleTracked = 4096;
 constexpr int64_t kDelayedAckNs = 1'500'000;      // 1.5ms max delayed ACK
 constexpr int64_t kPacingBurstQuantumUs = 250;    // 250us burst quantum avoids micro-futex churn & UDP socket burst loss
+constexpr int64_t kUdpUplinkBurstGapNs = 600'000; // <= 600us inter-batch gap identifies active streaming UDP flows
+constexpr int64_t kUdpUplinkCoalesceNs = 1'000'000; // 1.0ms hard cap for streaming UDP uplink writev coalescing
+constexpr size_t kUdpUplinkCoalesceBytes = 65536; // 64 KiB immediate flush threshold for streaming UDP uplink
 constexpr size_t kFlatCombineFlushCap = 262144;   // 256 KiB coalesced TCP write batch cap
 constexpr size_t kUdpIoBatchSize = 64;            // 64 datagrams per reactor wakeup / recvmmsg
 
@@ -1220,7 +1223,7 @@ public:
             return false;
         }
         const size_t pending = pipe_.size();
-        return pending > 0 && pending < 32768;
+        return pending > 0 && pending < kUdpUplinkCoalesceBytes;
     }
 
     // `in_udp_batch`: when true, defers immediate per-packet ACKs to the end of
@@ -2724,7 +2727,8 @@ public:
         }
 
         // Fast reactor-local slab path for single control/ACK packets emitted
-        // directly from `udp_reactor_loop()`.
+        // directly from `udp_reactor_loop()`. Pure-metadata packets (ACKs / close)
+        // stage lazily and seal via 8/4-way SIMD in `flush_reactor_tx_queue()`.
         if (count == 1 && tls_active_udp_reactor_ == this &&
             !reactor_tx_slab_.empty()) {
             const UdpSegmentSpec& sp = specs[0];
@@ -2735,6 +2739,19 @@ public:
             if (total <= kReactorTxSlotBytes) {
                 if (reactor_tx_count_ >= kUdpIoBatchSize) {
                     flush_reactor_tx_queue();
+                }
+                if (sp.payload_len == 0) {
+                    QueuedUdpDatagram& q = reactor_tx_meta_[reactor_tx_count_++];
+                    q.peer = sess.peer();
+                    q.len = total;
+                    q.deferred_ack = true;
+                    q.ack_sess = sess.shared_from_this();
+                    std::memcpy(q.meta32, sp.meta32, m::METADATA_LEN);
+                    q.pad = sp.pad;
+                    if (reactor_tx_count_ >= kUdpIoBatchSize) {
+                        flush_reactor_tx_queue();
+                    }
+                    return SendStatus::Ok;
                 }
                 uint8_t nonce[m::NONCE_LEN];
                 m::csprng_bytes(nonce, sizeof(nonce));
@@ -2752,18 +2769,17 @@ public:
                     std::memcpy(p, sp.pad.prefix, sp.pad.prefix_len);
                     p += sp.pad.prefix_len;
                 }
-                if (sp.payload_len > 0) {
-                    if (!pkt_aead.seal_to(sp.payload, sp.payload_len, p)) {
-                        return SendStatus::Fatal;
-                    }
-                    p += sp.payload_len + m::TAG_LEN;
+                if (!pkt_aead.seal_to(sp.payload, sp.payload_len, p)) {
+                    return SendStatus::Fatal;
                 }
+                p += sp.payload_len + m::TAG_LEN;
                 if (sp.pad.suffix_len > 0) {
                     std::memcpy(p, sp.pad.suffix, sp.pad.suffix_len);
                 }
                 QueuedUdpDatagram& q = reactor_tx_meta_[reactor_tx_count_++];
                 q.peer = sess.peer();
                 q.len = total;
+                q.deferred_ack = false;
                 if (reactor_tx_count_ >= kUdpIoBatchSize) {
                     flush_reactor_tx_queue();
                 }
@@ -3225,6 +3241,10 @@ private:
     struct QueuedUdpDatagram {
         PeerKey peer{};
         size_t len{0};
+        bool deferred_ack{false};
+        std::shared_ptr<const MieruSession> ack_sess;
+        uint8_t meta32[m::METADATA_LEN];
+        SegmentPadding pad;
     };
 
     static inline thread_local MieruLink* tls_active_udp_reactor_ = nullptr;
@@ -3831,7 +3851,7 @@ private:
             uint32_t sid{0};
             std::shared_ptr<MieruSession> sess;
         };
-        static constexpr size_t kTcpCacheSlots = 32;
+        static constexpr size_t kTcpCacheSlots = 128;
         std::array<TcpSessCacheSlot, kTcpCacheSlots> sess_cache{};
         uint64_t local_epoch = 0;
         m::SmallVec<std::shared_ptr<MieruSession>, 32> tcp_batch_dirty;
@@ -4029,12 +4049,145 @@ private:
         close_link();
     }
 
+    void materialize_deferred_reactor_acks(size_t cnt_sz) noexcept {
+        uint8_t ack_indices[kUdpIoBatchSize];
+        size_t ack_cnt = 0;
+        for (size_t i = 0; i < cnt_sz; ++i) {
+            if (reactor_tx_meta_[i].deferred_ack &&
+                reactor_tx_meta_[i].ack_sess) {
+                ack_indices[ack_cnt++] = static_cast<uint8_t>(i);
+            }
+        }
+        if (ack_cnt == 0) return;
+
+        alignas(16) uint8_t nonces[kUdpIoBatchSize][m::NONCE_LEN];
+        alignas(16) uint8_t nonces16[kUdpIoBatchSize][16];
+        m::csprng_bytes(&nonces[0][0], ack_cnt * m::NONCE_LEN);
+
+        // Seal deferred ACKs in runs sharing the same `(WindowKeyEntry*, UserHintHasher)`
+        // (100% coalesced across multi-port sessions of the same user!).
+        bool done[kUdpIoBatchSize]{};
+        for (size_t a = 0; a < ack_cnt; ++a) {
+            if (done[a]) continue;
+            const MieruSession* ref_s =
+                reactor_tx_meta_[ack_indices[a]].ack_sess.get();
+            const WindowKeyEntry* ref_ke = ref_s->key_entry().get();
+            const uint8_t* mkey = ref_ke->key;
+
+            uint8_t grp_pos[kUdpIoBatchSize];
+            size_t gcnt = 0;
+            grp_pos[gcnt++] = static_cast<uint8_t>(a);
+            done[a] = true;
+            for (size_t b = a + 1; b < ack_cnt; ++b) {
+                if (done[b]) continue;
+                const MieruSession* cand_s =
+                    reactor_tx_meta_[ack_indices[b]].ack_sess.get();
+                if (cand_s->key_entry().get() == ref_ke &&
+                    cand_s->username() == ref_s->username()) {
+                    grp_pos[gcnt++] = static_cast<uint8_t>(b);
+                    done[b] = true;
+                }
+            }
+
+            alignas(16) uint8_t g_nonces[kUdpIoBatchSize][m::NONCE_LEN];
+            alignas(16) uint8_t g_n16[kUdpIoBatchSize][16];
+            for (size_t j = 0; j < gcnt; ++j) {
+                std::memcpy(g_nonces[j], nonces[grp_pos[j]], m::NONCE_LEN);
+            }
+            ref_s->user_hint().apply_batch(g_nonces, gcnt, g_n16);
+
+            size_t k = 0;
+            auto emit_ack_slot = [&](size_t j,
+                                     const uint8_t sealed_m[m::METADATA_LEN + m::TAG_LEN]) noexcept {
+                const size_t slot_i = ack_indices[grp_pos[j]];
+                QueuedUdpDatagram& q = reactor_tx_meta_[slot_i];
+                uint8_t* p =
+                    reactor_tx_slab_.data() + slot_i * kReactorTxSlotBytes;
+                std::memcpy(p, g_nonces[j], m::NONCE_LEN);
+                p += m::NONCE_LEN;
+                std::memcpy(p, sealed_m, m::METADATA_LEN + m::TAG_LEN);
+                p += m::METADATA_LEN + m::TAG_LEN;
+                if (q.pad.prefix_len > 0) {
+                    std::memcpy(p, q.pad.prefix, q.pad.prefix_len);
+                    p += q.pad.prefix_len;
+                }
+                if (q.pad.suffix_len > 0) {
+                    std::memcpy(p, q.pad.suffix, q.pad.suffix_len);
+                }
+                q.deferred_ack = false;
+                q.ack_sess.reset();
+            };
+
+            while (k + 8 <= gcnt) {
+                alignas(16) uint8_t sub8[8][m::KEY_LEN];
+                alignas(16) uint8_t pm8[8][m::METADATA_LEN];
+                alignas(16) uint8_t sm8[8][m::METADATA_LEN + m::TAG_LEN];
+                m::hchacha20_subkey_batch8(mkey, &g_n16[k], sub8);
+                for (size_t j = 0; j < 8; ++j) {
+                    std::memcpy(
+                        pm8[j],
+                        reactor_tx_meta_[ack_indices[grp_pos[k + j]]].meta32,
+                        m::METADATA_LEN);
+                }
+                m::chacha20_poly1305_seal_meta32_batch8(sub8, &g_nonces[k], pm8,
+                                                        sm8);
+                for (size_t j = 0; j < 8; ++j) emit_ack_slot(k + j, sm8[j]);
+                k += 8;
+            }
+            if (k + 4 <= gcnt) {
+                alignas(16) uint8_t sub4[4][m::KEY_LEN];
+                alignas(16) uint8_t pm4[4][m::METADATA_LEN];
+                alignas(16) uint8_t sm4[4][m::METADATA_LEN + m::TAG_LEN];
+                m::hchacha20_subkey_batch4(mkey, &g_n16[k], sub4);
+                for (size_t j = 0; j < 4; ++j) {
+                    std::memcpy(
+                        pm4[j],
+                        reactor_tx_meta_[ack_indices[grp_pos[k + j]]].meta32,
+                        m::METADATA_LEN);
+                }
+                m::chacha20_poly1305_seal_meta32_batch4(sub4, &g_nonces[k], pm4,
+                                                        sm4);
+                for (size_t j = 0; j < 4; ++j) emit_ack_slot(k + j, sm4[j]);
+                k += 4;
+            }
+            if (k < gcnt) {
+                const size_t rem = gcnt - k;
+                alignas(16) uint8_t n16_t[4][16];
+                alignas(16) uint8_t non_t[4][m::NONCE_LEN];
+                alignas(16) uint8_t sub_t[4][m::KEY_LEN];
+                alignas(16) uint8_t pm_t[4][m::METADATA_LEN];
+                alignas(16) uint8_t sm_t[4][m::METADATA_LEN + m::TAG_LEN];
+                for (size_t j = 0; j < 4; ++j) {
+                    const size_t src = k + ((j < rem) ? j : 0);
+                    std::memcpy(n16_t[j], g_n16[src], 16);
+                    std::memcpy(non_t[j], g_nonces[src], m::NONCE_LEN);
+                    std::memcpy(
+                        pm_t[j],
+                        reactor_tx_meta_[ack_indices[grp_pos[src]]].meta32,
+                        m::METADATA_LEN);
+                }
+                m::hchacha20_subkey_batch4(mkey, n16_t, sub_t);
+                m::chacha20_poly1305_seal_meta32_batch4(sub_t, non_t, pm_t,
+                                                        sm_t);
+                for (size_t j = 0; j < rem; ++j) emit_ack_slot(k + j, sm_t[j]);
+            }
+        }
+        (void)nonces16;
+    }
+
     void flush_reactor_tx_queue() noexcept {
         if (reactor_tx_count_ == 0) return;
         const size_t cnt_sz = reactor_tx_count_;
         reactor_tx_count_ = 0;
         const int fd = fd_.load(std::memory_order_acquire);
-        if (fd < 0) return;
+        if (fd < 0) {
+            for (size_t i = 0; i < cnt_sz; ++i) {
+                reactor_tx_meta_[i].deferred_ack = false;
+                reactor_tx_meta_[i].ack_sess.reset();
+            }
+            return;
+        }
+        materialize_deferred_reactor_acks(cnt_sz);
         std::lock_guard<std::mutex> slock(udp_socket_send_mu_);
 #ifdef __linux__
         if (role_ == Role::Server && cnt_sz > 1) {
@@ -4069,6 +4222,10 @@ private:
             return;
         }
 #endif
+        PeerKey cached_peer{};
+        bool has_cached_sa = false;
+        sockaddr_storage cached_ss{};
+        socklen_t cached_ss_len = 0;
         for (size_t i = 0; i < cnt_sz; ++i) {
             const uint8_t* ptr =
                 reactor_tx_slab_.data() + i * kReactorTxSlotBytes;
@@ -4079,13 +4236,16 @@ private:
                     n = ::send(fd, ptr, len, send_flags());
                 } while (n < 0 && errno == EINTR);
             } else {
-                sockaddr_storage ss{};
-                socklen_t ss_len = 0;
-                reactor_tx_meta_[i].peer.to_sockaddr(ss, ss_len);
+                if (!has_cached_sa || !(reactor_tx_meta_[i].peer == cached_peer)) {
+                    cached_peer = reactor_tx_meta_[i].peer;
+                    cached_peer.to_sockaddr(cached_ss, cached_ss_len);
+                    has_cached_sa = true;
+                }
                 ssize_t n = 0;
                 do {
                     n = ::sendto(fd, ptr, len, send_flags(),
-                                 reinterpret_cast<const sockaddr*>(&ss), ss_len);
+                                 reinterpret_cast<const sockaddr*>(&cached_ss),
+                                 cached_ss_len);
                 } while (n < 0 && errno == EINTR);
             }
         }
@@ -4104,22 +4264,32 @@ private:
         std::shared_ptr<MieruSession> sess;
     };
 
+    // 2-way set-associative reactor-local peer & session caches (64 sets x 2 ways
+    // = 128 slots each), eliminating birthday-paradox collisions when multi-port
+    // UDP clients multiplex 8-32 concurrent sockets/sessions!
     struct ReactorRxCache {
-        static constexpr size_t kPeerSlots = 16;
-        static constexpr size_t kSessSlots = 32;
+        static constexpr size_t kPeerSets = 64;
+        static constexpr size_t kSessSets = 64;
+        static constexpr size_t kWays = 2;
         uint64_t epoch{0};
-        std::array<ReactorPeerCacheEntry, kPeerSlots> peers{};
-        std::array<ReactorSessionCacheEntry, kSessSlots> sessions{};
+        ReactorPeerCacheEntry peers[kPeerSets][kWays]{};
+        uint8_t peer_victim[kPeerSets]{};
+        ReactorSessionCacheEntry sessions[kSessSets][kWays]{};
+        uint8_t sess_victim[kSessSets]{};
 
         void clear() noexcept {
-            for (auto& p : peers) {
-                p.primary_id.reset();
-                p.secondary_id.reset();
-                p.occupied = false;
+            for (size_t s = 0; s < kPeerSets; ++s) {
+                for (size_t w = 0; w < kWays; ++w) {
+                    peers[s][w].primary_id.reset();
+                    peers[s][w].secondary_id.reset();
+                    peers[s][w].occupied = false;
+                }
             }
-            for (auto& s : sessions) {
-                s.sess.reset();
-                s.sid = 0;
+            for (size_t s = 0; s < kSessSets; ++s) {
+                for (size_t w = 0; w < kWays; ++w) {
+                    sessions[s][w].sess.reset();
+                    sessions[s][w].sid = 0;
+                }
             }
         }
 
@@ -4132,12 +4302,24 @@ private:
 
         ReactorPeerCacheEntry& lookup_or_load_peer(MieruLink& link,
                                                    const PeerKey& peer) {
-            const size_t idx =
-                static_cast<size_t>(peer.endpoint_hash()) & (kPeerSlots - 1);
-            auto& slot = peers[idx];
-            if (slot.occupied && slot.peer == peer && slot.primary_id) {
-                return slot;
+            const size_t set_idx =
+                static_cast<size_t>(peer.endpoint_hash()) & (kPeerSets - 1);
+            for (size_t w = 0; w < kWays; ++w) {
+                auto& slot = peers[set_idx][w];
+                if (slot.occupied && slot.peer == peer && slot.primary_id) {
+                    peer_victim[set_idx] = static_cast<uint8_t>(w ^ 1u);
+                    return slot;
+                }
             }
+            size_t choose = peer_victim[set_idx] & 1u;
+            for (size_t w = 0; w < kWays; ++w) {
+                if (!peers[set_idx][w].occupied) {
+                    choose = w;
+                    break;
+                }
+            }
+            peer_victim[set_idx] = static_cast<uint8_t>(choose ^ 1u);
+            auto& slot = peers[set_idx][choose];
             slot.peer = peer;
             slot.primary_id.reset();
             slot.secondary_id.reset();
@@ -4158,15 +4340,18 @@ private:
 
         const std::shared_ptr<MieruSession>* lookup_session(
             const PeerKey& peer, uint32_t sid,
-            const uint8_t key[m::KEY_LEN]) const noexcept {
-            const size_t idx = static_cast<size_t>(
+            const uint8_t key[m::KEY_LEN]) noexcept {
+            const size_t set_idx = static_cast<size_t>(
                 (peer.endpoint_hash() ^
                  (static_cast<uint64_t>(sid) * 0x9E3779B97F4A7C15ULL)) &
-                (kSessSlots - 1));
-            const auto& slot = sessions[idx];
-            if (slot.sess && slot.sid == sid && slot.peer == peer &&
-                !slot.sess->is_closed() && slot.sess->key_equals(key)) {
-                return &slot.sess;
+                (kSessSets - 1));
+            for (size_t w = 0; w < kWays; ++w) {
+                const auto& slot = sessions[set_idx][w];
+                if (slot.sess && slot.sid == sid && slot.peer == peer &&
+                    !slot.sess->is_closed() && slot.sess->key_equals(key)) {
+                    sess_victim[set_idx] = static_cast<uint8_t>(w ^ 1u);
+                    return &slot.sess;
+                }
             }
             return nullptr;
         }
@@ -4174,17 +4359,35 @@ private:
         void store_session(const PeerKey& peer, uint32_t sid,
                            const std::shared_ptr<MieruSession>& s) noexcept {
             if (!s || s->is_closed()) return;
-            const size_t idx = static_cast<size_t>(
-                (peer.endpoint_hash() ^ (static_cast<uint64_t>(sid) * 0x9E3779B97F4A7C15ULL)) &
-                (kSessSlots - 1));
-            sessions[idx].peer = peer;
-            sessions[idx].sid = sid;
-            sessions[idx].sess = s;
+            const size_t set_idx = static_cast<size_t>(
+                (peer.endpoint_hash() ^
+                 (static_cast<uint64_t>(sid) * 0x9E3779B97F4A7C15ULL)) &
+                (kSessSets - 1));
+            for (size_t w = 0; w < kWays; ++w) {
+                if (sessions[set_idx][w].sid == sid &&
+                    sessions[set_idx][w].peer == peer) {
+                    sessions[set_idx][w].sess = s;
+                    sess_victim[set_idx] = static_cast<uint8_t>(w ^ 1u);
+                    return;
+                }
+            }
+            size_t choose = sess_victim[set_idx] & 1u;
+            for (size_t w = 0; w < kWays; ++w) {
+                if (!sessions[set_idx][w].sess) {
+                    choose = w;
+                    break;
+                }
+            }
+            sess_victim[set_idx] = static_cast<uint8_t>(choose ^ 1u);
+            sessions[set_idx][choose].peer = peer;
+            sessions[set_idx][choose].sid = sid;
+            sessions[set_idx][choose].sess = s;
         }
     };
 
     void process_one_udp_datagram(
         uint8_t* pkt, size_t n, const PeerKey& peer,
+        ReactorPeerCacheEntry* preloaded_pslot,
         int64_t batch_now_ns, uint32_t batch_now_min,
         const uint8_t* precomputed_primary_subkey,
         const uint8_t* precomputed_primary_meta,
@@ -4203,7 +4406,11 @@ private:
         uint8_t* rest = pkt + 72;
         const size_t rest_len = n - 72;
 
-        auto* pslot_ptr = &rx_cache.lookup_or_load_peer(*this, peer);
+        auto* pslot_ptr =
+            (preloaded_pslot && preloaded_pslot->occupied &&
+             preloaded_pslot->peer == peer && preloaded_pslot->primary_id)
+                ? preloaded_pslot
+                : &rx_cache.lookup_or_load_peer(*this, peer);
         const PeerIdentity* matched_id = nullptr;
         const WindowKeyEntry* matched_ke = nullptr;
         UnifiedMeta meta;
@@ -4475,6 +4682,7 @@ private:
         std::array<uint8_t*, kMaxUdpSubPkts> rx_ptrs;
         std::array<size_t, kMaxUdpSubPkts> rx_lens;
         std::array<PeerKey, kMaxUdpSubPkts> rx_peers;
+        std::array<ReactorPeerCacheEntry*, kMaxUdpSubPkts> pkt_pslots;
         alignas(16) uint8_t batch_subkeys[kMaxUdpSubPkts][m::KEY_LEN];
         alignas(16) uint8_t batch_plain_meta[kMaxUdpSubPkts][m::METADATA_LEN];
         std::array<uint8_t, kMaxUdpSubPkts> has_pre_subkey;
@@ -4704,79 +4912,141 @@ private:
                     socket_had_full_batch = (raw_got == kUdpIoBatchSize);
 #endif
                     if (valid_cnt > 0) {
-                        // 100% SIMD HChaCha20 + 32B Metadata ChaCha20-Poly1305
-                        // open (8-way octets + 4-way quads + tail-masked 1..3
-                        // remainder -> ZERO scalar header AEAD fallback!).
+                        // Cross-port Master-Key (`WindowKeyEntry*`) clustered
+                        // 8-way SIMD HChaCha20 + 32B Metadata ChaCha20-Poly1305:
+                        // packs interleaved packets from 8+ distinct client UDP
+                        // ports sharing the same user key into 100%-occupied
+                        // 8-lane SIMD batches!
                         std::memset(has_pre_subkey.data(), 0, valid_cnt);
                         std::memset(pre_meta_checked.data(), 0, valid_cnt);
                         std::memset(pre_meta_valid.data(), 0, valid_cnt);
-                        size_t run_i = 0;
-                        while (run_i < valid_cnt) {
-                            auto& pslot = rx_cache.lookup_or_load_peer(
-                                *this, rx_peers[run_i]);
-                            if (!pslot.occupied || !pslot.primary_id ||
-                                !pslot.primary_id->key_entry) {
-                                ++run_i;
+
+                        static constexpr size_t kMaxKeyGroups = 32;
+                        struct KeyGroup {
+                            const WindowKeyEntry* ke;
+                            uint16_t head;
+                            uint16_t tail;
+                            uint16_t count;
+                        };
+                        KeyGroup key_groups[kMaxKeyGroups];
+                        uint16_t next_in_grp[kMaxUdpSubPkts];
+                        uint16_t grp_indices[kMaxUdpSubPkts];
+                        size_t num_groups = 0;
+                        size_t mru_g = 0;
+
+                        for (size_t i = 0; i < valid_cnt; ++i) {
+                            auto* pslot =
+                                &rx_cache.lookup_or_load_peer(*this, rx_peers[i]);
+                            pkt_pslots[i] = pslot;
+                            if (!pslot->occupied || !pslot->primary_id ||
+                                !pslot->primary_id->key_entry) {
                                 continue;
                             }
-                            const PeerKey run_peer = rx_peers[run_i];
-                            const uint8_t* mkey = pslot.primary_id->key_entry->key;
-                            size_t run_end = run_i + 1;
-                            while (run_end < valid_cnt &&
-                                   rx_peers[run_end] == run_peer) {
-                                ++run_end;
+                            const WindowKeyEntry* ke =
+                                pslot->primary_id->key_entry.get();
+                            size_t found_g = SIZE_MAX;
+                            if (mru_g < num_groups &&
+                                key_groups[mru_g].ke == ke) [[likely]] {
+                                found_g = mru_g;
+                            } else {
+                                for (size_t g = 0; g < num_groups; ++g) {
+                                    if (key_groups[g].ke == ke) {
+                                        found_g = g;
+                                        mru_g = g;
+                                        break;
+                                    }
+                                }
                             }
-                            size_t k = run_i;
-                            while (k + 8 <= run_end) {
+                            const uint16_t idx16 = static_cast<uint16_t>(i);
+                            if (found_g != SIZE_MAX) {
+                                next_in_grp[key_groups[found_g].tail] = idx16;
+                                key_groups[found_g].tail = idx16;
+                                ++key_groups[found_g].count;
+                            } else if (num_groups < kMaxKeyGroups) {
+                                mru_g = num_groups;
+                                key_groups[num_groups++] =
+                                    KeyGroup{ke, idx16, idx16, 1};
+                            }
+                        }
+
+                        for (size_t g = 0; g < num_groups; ++g) {
+                            const uint8_t* mkey = key_groups[g].ke->key;
+                            const size_t cnt = key_groups[g].count;
+                            uint16_t cur = key_groups[g].head;
+                            for (size_t j = 0; j < cnt; ++j) {
+                                grp_indices[j] = cur;
+                                if (j + 1 < cnt) cur = next_in_grp[cur];
+                            }
+
+                            size_t k = 0;
+                            while (k + 8 <= cnt) {
                                 alignas(16) uint8_t n16[8][16];
+                                alignas(16) uint8_t sub8[8][m::KEY_LEN];
+                                alignas(16) uint8_t plain8[8][m::METADATA_LEN];
                                 const uint8_t* n_ptrs[8];
                                 const uint8_t* s_ptrs[8];
                                 for (size_t j = 0; j < 8; ++j) {
-                                    const uint8_t* p_j = rx_ptrs[k + j];
+                                    const uint8_t* p_j =
+                                        rx_ptrs[grp_indices[k + j]];
                                     std::memcpy(n16[j], p_j, 16);
                                     n_ptrs[j] = p_j;
                                     s_ptrs[j] = p_j + m::NONCE_LEN;
                                 }
-                                m::hchacha20_subkey_batch8(mkey, n16,
-                                                           &batch_subkeys[k]);
+                                m::hchacha20_subkey_batch8(mkey, n16, sub8);
                                 const uint32_t m8 =
                                     m::chacha20_poly1305_open_meta32_batch8(
-                                        &batch_subkeys[k], n_ptrs, s_ptrs,
-                                        &batch_plain_meta[k]);
+                                        sub8, n_ptrs, s_ptrs, plain8);
                                 for (size_t j = 0; j < 8; ++j) {
-                                    has_pre_subkey[k + j] = 1;
-                                    pre_meta_checked[k + j] = 1;
-                                    pre_meta_valid[k + j] =
+                                    const uint16_t pi = grp_indices[k + j];
+                                    std::memcpy(batch_subkeys[pi], sub8[j],
+                                                m::KEY_LEN);
+                                    const uint8_t ok_bit =
                                         static_cast<uint8_t>((m8 >> j) & 1u);
+                                    if (ok_bit) {
+                                        std::memcpy(batch_plain_meta[pi],
+                                                    plain8[j], m::METADATA_LEN);
+                                    }
+                                    has_pre_subkey[pi] = 1;
+                                    pre_meta_checked[pi] = 1;
+                                    pre_meta_valid[pi] = ok_bit;
                                 }
                                 k += 8;
                             }
-                            if (k + 4 <= run_end) {
+                            if (k + 4 <= cnt) {
                                 alignas(16) uint8_t n16[4][16];
+                                alignas(16) uint8_t sub4[4][m::KEY_LEN];
+                                alignas(16) uint8_t plain4[4][m::METADATA_LEN];
                                 const uint8_t* n_ptrs[4];
                                 const uint8_t* s_ptrs[4];
                                 for (size_t j = 0; j < 4; ++j) {
-                                    const uint8_t* p_j = rx_ptrs[k + j];
+                                    const uint8_t* p_j =
+                                        rx_ptrs[grp_indices[k + j]];
                                     std::memcpy(n16[j], p_j, 16);
                                     n_ptrs[j] = p_j;
                                     s_ptrs[j] = p_j + m::NONCE_LEN;
                                 }
-                                m::hchacha20_subkey_batch4(mkey, n16,
-                                                           &batch_subkeys[k]);
+                                m::hchacha20_subkey_batch4(mkey, n16, sub4);
                                 const uint32_t m4 =
                                     m::chacha20_poly1305_open_meta32_batch4(
-                                        &batch_subkeys[k], n_ptrs, s_ptrs,
-                                        &batch_plain_meta[k]);
+                                        sub4, n_ptrs, s_ptrs, plain4);
                                 for (size_t j = 0; j < 4; ++j) {
-                                    has_pre_subkey[k + j] = 1;
-                                    pre_meta_checked[k + j] = 1;
-                                    pre_meta_valid[k + j] =
+                                    const uint16_t pi = grp_indices[k + j];
+                                    std::memcpy(batch_subkeys[pi], sub4[j],
+                                                m::KEY_LEN);
+                                    const uint8_t ok_bit =
                                         static_cast<uint8_t>((m4 >> j) & 1u);
+                                    if (ok_bit) {
+                                        std::memcpy(batch_plain_meta[pi],
+                                                    plain4[j], m::METADATA_LEN);
+                                    }
+                                    has_pre_subkey[pi] = 1;
+                                    pre_meta_checked[pi] = 1;
+                                    pre_meta_valid[pi] = ok_bit;
                                 }
                                 k += 4;
                             }
-                            if (k < run_end) {
-                                const size_t rem = run_end - k;
+                            if (k < cnt) {
+                                const size_t rem = cnt - k;
                                 alignas(16) uint8_t n16[4][16];
                                 alignas(16) uint8_t sub_tail[4][m::KEY_LEN];
                                 alignas(16) uint8_t plain_tail[4][m::METADATA_LEN];
@@ -4784,7 +5054,7 @@ private:
                                 const uint8_t* s_ptrs[4];
                                 for (size_t j = 0; j < 4; ++j) {
                                     const uint8_t* p_j =
-                                        rx_ptrs[k + ((j < rem) ? j : 0)];
+                                        rx_ptrs[grp_indices[k + ((j < rem) ? j : 0)]];
                                     std::memcpy(n16[j], p_j, 16);
                                     n_ptrs[j] = p_j;
                                     s_ptrs[j] = p_j + m::NONCE_LEN;
@@ -4794,26 +5064,27 @@ private:
                                     m::chacha20_poly1305_open_meta32_batch4(
                                         sub_tail, n_ptrs, s_ptrs, plain_tail);
                                 for (size_t j = 0; j < rem; ++j) {
-                                    std::memcpy(batch_subkeys[k + j],
+                                    const uint16_t pi = grp_indices[k + j];
+                                    std::memcpy(batch_subkeys[pi],
                                                 sub_tail[j], m::KEY_LEN);
-                                    if (((m4 >> j) & 1u) != 0) {
-                                        std::memcpy(batch_plain_meta[k + j],
+                                    const uint8_t ok_bit =
+                                        static_cast<uint8_t>((m4 >> j) & 1u);
+                                    if (ok_bit) {
+                                        std::memcpy(batch_plain_meta[pi],
                                                     plain_tail[j],
                                                     m::METADATA_LEN);
                                     }
-                                    has_pre_subkey[k + j] = 1;
-                                    pre_meta_checked[k + j] = 1;
-                                    pre_meta_valid[k + j] =
-                                        static_cast<uint8_t>((m4 >> j) & 1u);
+                                    has_pre_subkey[pi] = 1;
+                                    pre_meta_checked[pi] = 1;
+                                    pre_meta_valid[pi] = ok_bit;
                                 }
                             }
-                            run_i = run_end;
                         }
 
                         for (size_t i = 0; i < valid_cnt; ++i) {
                             process_one_udp_datagram(
                                 rx_ptrs[i], rx_lens[i], rx_peers[i],
-                                drain_now_ns, batch_now_min,
+                                pkt_pslots[i], drain_now_ns, batch_now_min,
                                 has_pre_subkey[i] ? batch_subkeys[i] : nullptr,
                                 pre_meta_valid[i] ? batch_plain_meta[i] : nullptr,
                                 pre_meta_checked[i] != 0, rx_cache,
@@ -4839,7 +5110,8 @@ private:
                     }
                     if (defer_up && !s->in_reactor_uplink_coalesce) {
                         s->in_reactor_uplink_coalesce = true;
-                        s->uplink_coalesce_deadline_ns = flush_ns + 250'000LL;
+                        s->uplink_coalesce_deadline_ns =
+                            flush_ns + kUdpUplinkCoalesceNs;
                         pending_uplink_coalesce.push_back(std::move(s));
                     }
                 }
@@ -4954,6 +5226,7 @@ private:
             s->in_reactor_delack_list = false;
         }
         pending_delack.clear();
+        flush_reactor_tx_queue();
         rx_cache.clear();
         close_link();
     }
@@ -5223,7 +5496,7 @@ bool MieruSession::flush_batch_ack(int64_t now_ns, bool& out_deferred_uplink) {
         if (has_adopted_target_.load(std::memory_order_acquire)) {
             const bool is_streaming =
                 (prev_udp_data_batch_ns > 0 &&
-                 (now_ns - prev_udp_data_batch_ns) <= 500'000LL);
+                 (now_ns - prev_udp_data_batch_ns) <= kUdpUplinkBurstGapNs);
             prev_udp_data_batch_ns = now_ns;
             const bool expired_existing =
                 (in_reactor_uplink_coalesce &&

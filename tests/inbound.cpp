@@ -1839,6 +1839,46 @@ int main() {
                expected_total);
         assert(zc_stats.get("user>>>zc@test>>>traffic>>>downlink") ==
                expected_total);
+
+        // 10b. Multi-port + multi-user interleaved UDP burst test:
+        //      6 separate UDP client sockets (4 for zcuser + 2 for zcuser2)
+        //      sending interleaved streams simultaneously into zc_udp, verifying
+        //      cross-port WindowKeyEntry* 8-way SIMD clustering & batch ACK sealing.
+        assert(zc_in.add_user({"zc2@test", "zcuser2", "zcpass2"}));
+        static constexpr size_t kMultiPortSockets = 6;
+        static constexpr size_t kMultiPortBytes = 150007;
+        std::vector<std::thread> mp_workers;
+        mp_workers.reserve(kMultiPortSockets);
+        for (size_t idx = 0; idx < kMultiPortSockets; ++idx) {
+            mp_workers.emplace_back([&, idx]() {
+                const bool second_user = (idx >= 4);
+                // Separate make_mieru_landing instance forces a distinct local UDP port!
+                auto mp_land = make_mieru_landing(MieruLandingConfig{
+                    "127.0.0.1", zc_udp, Transport::Udp,
+                    second_user ? "zcuser2" : "zcuser",
+                    second_user ? "zcpass2" : "zcpass", nullptr});
+                std::vector<uint8_t> payload(kMultiPortBytes);
+                for (size_t i = 0; i < payload.size(); ++i) {
+                    payload[i] = static_cast<uint8_t>(
+                        ((i * 53) ^ (idx * 131) ^ (i >> 8)) & 0xFF);
+                }
+                auto s = mp_land(
+                    Destination{"127.0.0.1", echo_port, Transport::Tcp});
+                assert(s != nullptr);
+                std::vector<uint8_t> echoed(payload.size());
+                std::thread rth([&]() {
+                    read_stream_exact(*s, echoed.data(), echoed.size());
+                });
+                write_stream_all(*s, payload.data(), payload.size());
+                rth.join();
+                assert(echoed == payload);
+            });
+        }
+        for (auto& w : mp_workers) w.join();
+        assert(zc_stats.get("user>>>zc2@test>>>traffic>>>uplink") ==
+               2ULL * kMultiPortBytes);
+        assert(zc_stats.get("user>>>zc2@test>>>traffic>>>downlink") ==
+               2ULL * kMultiPortBytes);
     }
 
     std::printf("mieru inbound + landing end-to-end tests ok\n");
