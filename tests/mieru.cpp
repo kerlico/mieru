@@ -4,15 +4,20 @@
 #include "../mieru.hpp"
 #include "../bbr.hpp"
 #include "../containers.hpp"
+#include "../uring.hpp"
 
 #include <openssl/aead.h>
 #include <openssl/hmac.h>
 #include <openssl/sha.h>
 
+#include <arpa/inet.h>
 #include <cassert>
 #include <cstdio>
 #include <cstring>
+#include <netinet/in.h>
 #include <string>
+#include <sys/socket.h>
+#include <unistd.h>
 #include <vector>
 
 using namespace kerlico::mieru;
@@ -816,6 +821,185 @@ int main() {
                 }
                 assert(live_items == 0);
             }
+        }
+    }
+
+    // 11. IoUringEngine SQ/CQ wrap-around, batched socketpair READV/WRITEV,
+    //     POLL_ADD/POLL_REMOVE, runtime ENOSYS fallback, and UringZcSlabTable
+    //     two-phase SENDMSG_ZC (`IORING_CQE_F_MORE` + `IORING_CQE_F_NOTIF`)
+    //     `RefWireSlabHandle` DMA page-pinning lifecycle verification.
+    {
+        // 11a. Runtime fallback when `io_uring_setup` is blocked (e.g. seccomp).
+        {
+            SimIoUring blocked;
+            blocked.backend().force_init_fail = true;
+            assert(!blocked.init(32));
+            assert(!blocked.available());
+        }
+
+        // 11b. Ring wrap-around (> 1024 ops on 16-entry ring) + batched READV/WRITEV.
+        {
+            SimIoUring ring;
+            assert(ring.init(16));
+            assert(ring.available() && ring.sq_capacity() == 16);
+
+            for (uint64_t iter = 0; iter < 1100; ++iter) {
+                auto* s = ring.get_sqe();
+                assert(s != nullptr);
+                s->opcode = uring_abi::kOpNop;
+                s->user_data = 0x1000ULL + iter;
+                if ((iter & 7u) == 7u) {
+                    assert(ring.submit() >= 0);
+                    uring_abi::Cqe c;
+                    while (ring.pop_cqe(c)) {
+                        assert(c.res == 0);
+                    }
+                }
+            }
+            assert(ring.submit() >= 0);
+            uring_abi::Cqe rem_c;
+            while (ring.pop_cqe(rem_c)) {
+                assert(rem_c.res == 0);
+            }
+
+            int sv[2]{-1, -1};
+            assert(::socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+            assert(ring.prep_poll_add(sv[0], POLLIN, 0xABCDULL));
+            assert(ring.prep_poll_remove(0xABCDULL, 0xABCEULL));
+            assert(ring.submit() >= 0);
+            while (ring.pop_cqe(rem_c)) {
+            }
+
+            const char msg_a[] = "hello-io-uring-";
+            const char msg_b[] = "batched-scatter-gather!";
+            struct iovec wiov[2]{
+                {const_cast<char*>(msg_a), sizeof(msg_a) - 1},
+                {const_cast<char*>(msg_b), sizeof(msg_b) - 1},
+            };
+            char rbuf_a[15]{};
+            char rbuf_b[23]{};
+            struct iovec riov[2]{{rbuf_a, sizeof(rbuf_a)},
+                                 {rbuf_b, sizeof(rbuf_b)}};
+
+            assert(ring.prep_writev(sv[1], wiov, 2, 0x2001ULL));
+            assert(ring.prep_readv(sv[0], riov, 2, 0x2002ULL));
+            int32_t wres = -1, rres = -1;
+            assert(ring.submit_and_drain_matching(
+                2,
+                [](const uring_abi::Cqe& c) {
+                    return c.user_data == 0x2001ULL || c.user_data == 0x2002ULL;
+                },
+                [&](const uring_abi::Cqe& c) {
+                    if (c.user_data == 0x2001ULL) wres = c.res;
+                    if (c.user_data == 0x2002ULL) rres = c.res;
+                },
+                [](const uring_abi::Cqe&) {}));
+            assert(wres == 38 && rres == 38);
+            assert(std::memcmp(rbuf_a, msg_a, 15) == 0);
+            assert(std::memcmp(rbuf_b, msg_b, 23) == 0);
+            ::close(sv[0]);
+            ::close(sv[1]);
+        }
+
+        // 11c. Two-phase `IORING_OP_SENDMSG_ZC` (`F_MORE` + deferred `F_NOTIF`)
+        //      pinning `RefWireSlabHandle` + `-EOPNOTSUPP` automatic downgrade.
+        {
+            int u_rx = ::socket(AF_INET, SOCK_DGRAM, 0);
+            int u_tx = ::socket(AF_INET, SOCK_DGRAM, 0);
+            assert(u_rx >= 0 && u_tx >= 0);
+            sockaddr_in sin{};
+            sin.sin_family = AF_INET;
+            sin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            sin.sin_port = 0;
+            assert(::bind(u_rx, reinterpret_cast<sockaddr*>(&sin),
+                          sizeof(sin)) == 0);
+            socklen_t slen = sizeof(sin);
+            assert(::getsockname(u_rx, reinterpret_cast<sockaddr*>(&sin),
+                                 &slen) == 0);
+
+            auto wpool = std::make_shared<RefWireSlabPool>();
+            UringZcSlabTable<16, 8> zc_tbl;
+            SimIoUring zring;
+            assert(zring.init(32));
+            zring.backend().defer_zc_notif = true;
+
+            RefWireSlabHandle slab;
+            acquire_wire_slabs(wpool, &slab, 1);
+            RefWireSlab* raw_slab = slab.get();
+            std::memcpy(raw_slab->wire, "zc-dma-pinned-udp", 17);
+            raw_slab->wire_len = 17;
+
+            uint64_t zc_ud = 0;
+            assert(zc_tbl.acquire(&slab, 1, zc_ud));
+            // Drop caller's handle BEFORE submit: ONLY `zc_tbl` keeps `raw_slab` alive!
+            slab.reset();
+            assert(raw_slab->refs.load(std::memory_order_relaxed) == 1);
+
+            struct iovec u_iov{raw_slab->wire, raw_slab->wire_len};
+            struct msghdr u_msg{};
+            u_msg.msg_name = &sin;
+            u_msg.msg_namelen = sizeof(sin);
+            u_msg.msg_iov = &u_iov;
+            u_msg.msg_iovlen = 1;
+
+            assert(zring.prep_sendmsg(u_tx, &u_msg, 0, zc_ud, /*zero_copy=*/true));
+            int32_t zc_res = -1;
+            assert(zring.submit_and_drain_matching(
+                1,
+                [&](const uring_abi::Cqe& c) {
+                    return UringZcSlabTable<16, 8>::is_zc_user_data(
+                               c.user_data) &&
+                           zc_tbl.on_cqe(c);
+                },
+                [&](const uring_abi::Cqe& c) { zc_res = c.res; },
+                [](const uring_abi::Cqe&) {}));
+            assert(zc_res == 17);
+            // Primary CQE had `F_MORE`: slab MUST still be pinned until `F_NOTIF`!
+            assert(zc_tbl.inflight_count() == 1);
+            assert(raw_slab->refs.load(std::memory_order_relaxed) == 1);
+
+            char rx_got[32]{};
+            assert(::recv(u_rx, rx_got, sizeof(rx_got), 0) == 17);
+            assert(std::memcmp(rx_got, "zc-dma-pinned-udp", 17) == 0);
+
+            // Deliver asynchronous NIC DMA completion (`IORING_CQE_F_NOTIF`):
+            zring.backend().flush_deferred_zc_notifs();
+            uring_abi::Cqe notif;
+            assert(zring.pop_cqe(notif));
+            assert(!zc_tbl.on_cqe(notif));
+            assert(zc_tbl.inflight_count() == 0);
+
+            // Verify `-EOPNOTSUPP` fallback downgrades cleanly to `kOpSendmsg`:
+            zring.backend().fail_sendmsg_zc = true;
+            RefWireSlabHandle slab2;
+            acquire_wire_slabs(wpool, &slab2, 1);
+            std::memcpy(slab2.get()->wire, "zc-fallback", 11);
+            slab2.get()->wire_len = 11;
+            uint64_t zc_ud2 = 0;
+            assert(zc_tbl.acquire(&slab2, 1, zc_ud2));
+            u_iov = iovec{slab2.get()->wire, 11};
+            assert(zring.prep_sendmsg(u_tx, &u_msg, 0, zc_ud2, true));
+            int32_t fb_res = 0;
+            assert(zring.submit_and_drain_matching(
+                1,
+                [&](const uring_abi::Cqe& c) { return zc_tbl.on_cqe(c); },
+                [&](const uring_abi::Cqe& c) { fb_res = c.res; },
+                [](const uring_abi::Cqe&) {}));
+            assert(fb_res == -EOPNOTSUPP);
+            assert(zc_tbl.inflight_count() == 0);
+            zring.disable_sendmsg_zc();
+            assert(!zring.sendmsg_zc_supported());
+            assert(zring.prep_sendmsg(u_tx, &u_msg, 0, 0x9999ULL, true));
+            assert(zring.submit_and_drain_matching(
+                1,
+                [](const uring_abi::Cqe& c) { return c.user_data == 0x9999ULL; },
+                [&](const uring_abi::Cqe& c) { fb_res = c.res; },
+                [](const uring_abi::Cqe&) {}));
+            assert(fb_res == 11);
+            assert(::recv(u_rx, rx_got, sizeof(rx_got), 0) == 11);
+
+            ::close(u_rx);
+            ::close(u_tx);
         }
     }
 

@@ -1,0 +1,1050 @@
+#pragma once
+
+/// Zero-dependency C++20 `io_uring` engine and `SENDMSG_ZC` zero-copy slab
+/// lifecycle tracker for the Mieru Linux data plane:
+///   - Speaks directly to the Linux kernel UAPI (`<linux/io_uring.h>` +
+///     `__NR_io_uring_setup` / `__NR_io_uring_enter` / `__NR_io_uring_register`)
+///     with ZERO external `liburing` dependency.
+///   - Dynamically negotiates Linux 6.0+ `IORING_SETUP_SINGLE_ISSUER` and
+///     Linux 5.19+ `IORING_SETUP_COOP_TASKRUN`, falling back gracefully to
+///     older 5.x flags and returning `available() == false` on `< 5.4` kernels
+///     or container `seccomp` blocks (`ENOSYS` / `EPERM`) so callers seamlessly
+///     fall back to `epoll` / `recvmmsg` / `sendmmsg`.
+///   - Parameterized `IoUringEngine<Backend>` separates lock-free SQ/CQ ring
+///     arithmetic and `IORING_OP_SENDMSG_ZC` two-phase (`IORING_CQE_F_MORE` +
+///     `IORING_CQE_F_NOTIF`) `RefWireSlabHandle` DMA-pinning from raw syscalls,
+///     allowing full deterministic unit & ASan/UBSan testing on non-Linux hosts.
+
+#include "containers.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cerrno>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <poll.h>
+#include <sys/socket.h>
+#include <sys/uio.h>
+#include <unistd.h>
+
+#if (defined(__linux__) && __has_include(<linux/io_uring.h>)) || \
+    defined(KERLICO_FORCE_LINUX_IO_URING)
+#define KERLICO_HAS_LINUX_IO_URING 1
+#include <linux/io_uring.h>
+#include <sys/mman.h>
+#include <sys/syscall.h>
+#ifndef MAP_POPULATE
+#define MAP_POPULATE 0
+#endif
+#else
+#define KERLICO_HAS_LINUX_IO_URING 0
+#endif
+
+namespace kerlico::mieru {
+
+// Portable UAPI constants (guarded so any Linux 5.4..6.12+ header compiles).
+namespace uring_abi {
+
+inline constexpr uint8_t kOpNop = 0;
+inline constexpr uint8_t kOpReadv = 1;
+inline constexpr uint8_t kOpWritev = 2;
+inline constexpr uint8_t kOpPollAdd = 6;
+inline constexpr uint8_t kOpPollRemove = 7;
+inline constexpr uint8_t kOpSendmsg = 9;
+inline constexpr uint8_t kOpRecvmsg = 10;
+inline constexpr uint8_t kOpTimeout = 11;
+inline constexpr uint8_t kOpAsyncCancel = 14;
+inline constexpr uint8_t kOpRead = 22;
+inline constexpr uint8_t kOpWrite = 23;
+inline constexpr uint8_t kOpSend = 26;
+inline constexpr uint8_t kOpRecv = 27;
+inline constexpr uint8_t kOpSendZc = 47;
+inline constexpr uint8_t kOpSendmsgZc = 48;
+
+inline constexpr uint32_t kCqeFBuffer = (1u << 0);
+inline constexpr uint32_t kCqeFMore = (1u << 1);
+inline constexpr uint32_t kCqeFSockNonempty = (1u << 2);
+inline constexpr uint32_t kCqeFNotif = (1u << 3);
+
+inline constexpr uint32_t kSetupCoopTaskrun = (1u << 8);
+inline constexpr uint32_t kSetupSingleIssuer = (1u << 12);
+
+inline constexpr uint32_t kFeatSingleMmap = (1u << 0);
+inline constexpr uint32_t kFeatExtArg = (1u << 8);
+
+inline constexpr uint32_t kEnterGetevents = (1u << 0);
+inline constexpr uint32_t kEnterExtArg = (1u << 3);
+
+inline constexpr uint64_t kOffSqRing = 0ULL;
+inline constexpr uint64_t kOffCqRing = 0x8000000ULL;
+inline constexpr uint64_t kOffSqes = 0x10000000ULL;
+
+inline constexpr uint64_t kInternalTimeoutUserData = UINT64_MAX;
+
+struct KernelTimespec64 {
+    int64_t tv_sec{0};
+    long long tv_nsec{0};
+};
+
+struct GeteventsArg {
+    uint64_t sigmask{0};
+    uint32_t sigmask_sz{0};
+    uint32_t pad{0};
+    uint64_t ts{0};
+};
+
+// Binary-compatible 64-byte SQE & 16-byte CQE layout matching Linux UAPI.
+struct Sqe {
+    uint8_t opcode;
+    uint8_t flags;
+    uint16_t ioprio;
+    int32_t fd;
+    uint64_t off;
+    uint64_t addr;
+    uint32_t len;
+    uint32_t op_flags;
+    uint64_t user_data;
+    uint16_t buf_index;
+    uint16_t personality;
+    int32_t splice_fd_in;
+    uint64_t addr3;
+    uint64_t pad2;
+};
+
+struct Cqe {
+    uint64_t user_data;
+    int32_t res;
+    uint32_t flags;
+};
+
+static_assert(sizeof(Sqe) == 64, "io_uring_sqe must be 64 bytes");
+static_assert(sizeof(Cqe) == 16, "io_uring_cqe must be 16 bytes");
+#if KERLICO_HAS_LINUX_IO_URING
+static_assert(sizeof(Sqe) == sizeof(struct io_uring_sqe),
+              "Sqe must match kernel struct io_uring_sqe");
+static_assert(sizeof(Cqe) == sizeof(struct io_uring_cqe),
+              "Cqe must match kernel struct io_uring_cqe");
+#endif
+
+struct RingView {
+    uint32_t* sq_head{nullptr};
+    uint32_t* sq_tail{nullptr};
+    uint32_t* sq_mask{nullptr};
+    uint32_t* sq_entries{nullptr};
+    uint32_t* sq_flags{nullptr};
+    uint32_t* sq_array{nullptr};
+    Sqe* sqes{nullptr};
+
+    uint32_t* cq_head{nullptr};
+    uint32_t* cq_tail{nullptr};
+    uint32_t* cq_mask{nullptr};
+    uint32_t* cq_entries{nullptr};
+    Cqe* cqes{nullptr};
+
+    uint32_t features{0};
+};
+
+}  // namespace uring_abi
+
+// ---------------- Two-Phase SENDMSG_ZC RefWireSlab Pin Table ----------------
+//
+// Tracks in-flight `IORING_OP_SENDMSG_ZC` super-datagrams so their underlying
+// `RefWireSlab` physical pages stay pinned (`refcnt >= 1`) until the kernel
+// posts the second `IORING_CQE_F_NOTIF` DMA-completion CQE.
+
+template <size_t MaxSlots = 64, size_t MaxSlabsPerOp = 48>
+class UringZcSlabTable {
+public:
+    static constexpr uint64_t kZcTagMask = 0x5A43'0000'0000'0000ULL;
+    static constexpr uint64_t kZcTagPrefix = 0x5A43'0000'0000'0000ULL;
+
+    UringZcSlabTable() noexcept {
+        for (size_t i = 0; i < MaxSlots; ++i) {
+            free_stack_[i] = static_cast<uint16_t>(MaxSlots - 1 - i);
+        }
+        free_top_ = MaxSlots;
+    }
+
+    ~UringZcSlabTable() noexcept { clear(); }
+
+    bool has_free_slot() const noexcept { return free_top_ > 0; }
+    size_t inflight_count() const noexcept { return MaxSlots - free_top_; }
+
+    static bool is_zc_user_data(uint64_t ud) noexcept {
+        return (ud & 0xFFFF'0000'0000'0000ULL) == kZcTagPrefix;
+    }
+
+    static uint16_t decode_slot(uint64_t ud) noexcept {
+        return static_cast<uint16_t>(ud & 0xFFFFu);
+    }
+
+    // Reserves a ZC slot, pinning `[slabs, slabs + count)` and returning the
+    // tagged `user_data` to attach to the `IORING_OP_SENDMSG_ZC` SQE.
+    bool acquire(const RefWireSlabHandle* slabs, size_t count,
+                 uint64_t& out_user_data) noexcept {
+        if (free_top_ == 0 || count == 0 || count > MaxSlabsPerOp) {
+            return false;
+        }
+        const uint16_t idx = free_stack_[--free_top_];
+        Slot& s = slots_[idx];
+        s.active = true;
+        s.awaiting_notif = false;
+        s.count = static_cast<uint16_t>(count);
+        ++s.gen;
+        if (s.gen == 0) s.gen = 1;
+        for (size_t i = 0; i < count; ++i) {
+            s.slabs[i] = slabs[i];
+        }
+        out_user_data = kZcTagPrefix |
+                        (static_cast<uint64_t>(s.gen) << 16) |
+                        static_cast<uint64_t>(idx);
+        return true;
+    }
+
+    // Handles a CQE whose `is_zc_user_data(cqe.user_data)` is true.
+    // Returns `true` if this was the primary send completion (`cqe.res` holds
+    // bytes sent or `-errno`), or `false` if this was the asynchronous
+    // `IORING_CQE_F_NOTIF` page-release notification.
+    bool on_cqe(const uring_abi::Cqe& cqe) noexcept {
+        const uint16_t idx = decode_slot(cqe.user_data);
+        const uint32_t gen =
+            static_cast<uint32_t>((cqe.user_data >> 16) & 0xFFFF'FFFFu);
+        if (idx >= MaxSlots) return false;
+        Slot& s = slots_[idx];
+        if (!s.active || s.gen != gen) return false;
+
+        if ((cqe.flags & uring_abi::kCqeFNotif) != 0) {
+            release_slot(idx);
+            return false;
+        }
+        if ((cqe.flags & uring_abi::kCqeFMore) != 0) {
+            // Primary send succeeded and kernel/NIC still holds DMA refs to
+            // `s.slabs`; keep them pinned until `IORING_CQE_F_NOTIF` arrives!
+            s.awaiting_notif = true;
+        } else {
+            // Either error or kernel copied inline: no `F_NOTIF` will follow.
+            release_slot(idx);
+        }
+        return true;
+    }
+
+    void release_by_user_data(uint64_t ud) noexcept {
+        if (!is_zc_user_data(ud)) return;
+        const uint16_t idx = decode_slot(ud);
+        const uint32_t gen =
+            static_cast<uint32_t>((ud >> 16) & 0xFFFF'FFFFu);
+        if (idx < MaxSlots && slots_[idx].active && slots_[idx].gen == gen) {
+            release_slot(idx);
+        }
+    }
+
+    void clear() noexcept {
+        for (uint16_t i = 0; i < MaxSlots; ++i) {
+            if (slots_[i].active) {
+                release_slot(i);
+            }
+        }
+    }
+
+private:
+    struct Slot {
+        uint32_t gen{1};
+        uint16_t count{0};
+        bool active{false};
+        bool awaiting_notif{false};
+        RefWireSlabHandle slabs[MaxSlabsPerOp]{};
+    };
+
+    void release_slot(uint16_t idx) noexcept {
+        Slot& s = slots_[idx];
+        for (uint16_t i = 0; i < s.count; ++i) {
+            s.slabs[i].reset();
+        }
+        s.count = 0;
+        s.active = false;
+        s.awaiting_notif = false;
+        free_stack_[free_top_++] = idx;
+    }
+
+    Slot slots_[MaxSlots]{};
+    uint16_t free_stack_[MaxSlots]{};
+    size_t free_top_{0};
+};
+
+// ---------------- Linux Raw-Syscall Backend (`#ifdef __linux__`) ------------
+
+#if KERLICO_HAS_LINUX_IO_URING
+class LinuxSyscallUringBackend {
+public:
+    ~LinuxSyscallUringBackend() noexcept { shutdown(); }
+
+    bool init(uint32_t entries, uring_abi::RingView& out_view,
+              bool single_issuer = true) noexcept {
+        shutdown();
+        if (entries < 8) entries = 8;
+
+        struct io_uring_params p;
+        int fd = -1;
+        const uint32_t flag_trials[3] = {
+            single_issuer
+                ? (uring_abi::kSetupSingleIssuer | uring_abi::kSetupCoopTaskrun)
+                : uring_abi::kSetupCoopTaskrun,
+            uring_abi::kSetupCoopTaskrun,
+            0u,
+        };
+        for (size_t ti = (single_issuer ? 0u : 1u); ti < 3u; ++ti) {
+            std::memset(&p, 0, sizeof(p));
+            p.flags = flag_trials[ti];
+            fd = sys_io_uring_setup(entries, &p);
+            if (fd >= 0) break;
+            if (errno != EINVAL) {
+                return false;
+            }
+        }
+        if (fd < 0) return false;
+        ring_fd_ = fd;
+
+        size_t sq_sz =
+            p.sq_off.array + static_cast<size_t>(p.sq_entries) * sizeof(uint32_t);
+        size_t cq_sz =
+            p.cq_off.cqes +
+            static_cast<size_t>(p.cq_entries) * sizeof(uring_abi::Cqe);
+        single_mmap_ = (p.features & uring_abi::kFeatSingleMmap) != 0;
+        if (single_mmap_) {
+            sq_sz = std::max(sq_sz, cq_sz);
+            cq_sz = sq_sz;
+        }
+
+        sq_ring_ptr_ = ::mmap(nullptr, sq_sz, PROT_READ | PROT_WRITE,
+                              MAP_SHARED | MAP_POPULATE, ring_fd_,
+                              static_cast<off_t>(uring_abi::kOffSqRing));
+        if (sq_ring_ptr_ == MAP_FAILED) {
+            sq_ring_ptr_ = nullptr;
+            shutdown();
+            return false;
+        }
+        sq_ring_sz_ = sq_sz;
+
+        if (single_mmap_) {
+            cq_ring_ptr_ = sq_ring_ptr_;
+            cq_ring_sz_ = 0;
+        } else {
+            cq_ring_ptr_ = ::mmap(nullptr, cq_sz, PROT_READ | PROT_WRITE,
+                                  MAP_SHARED | MAP_POPULATE, ring_fd_,
+                                  static_cast<off_t>(uring_abi::kOffCqRing));
+            if (cq_ring_ptr_ == MAP_FAILED) {
+                cq_ring_ptr_ = nullptr;
+                shutdown();
+                return false;
+            }
+            cq_ring_sz_ = cq_sz;
+        }
+
+        const size_t sqes_bytes =
+            static_cast<size_t>(p.sq_entries) * sizeof(uring_abi::Sqe);
+        sqes_ptr_ = ::mmap(nullptr, sqes_bytes, PROT_READ | PROT_WRITE,
+                           MAP_SHARED | MAP_POPULATE, ring_fd_,
+                           static_cast<off_t>(uring_abi::kOffSqes));
+        if (sqes_ptr_ == MAP_FAILED) {
+            sqes_ptr_ = nullptr;
+            shutdown();
+            return false;
+        }
+        sqes_sz_ = sqes_bytes;
+
+        auto* sqb = static_cast<uint8_t*>(sq_ring_ptr_);
+        auto* cqb = static_cast<uint8_t*>(cq_ring_ptr_);
+        out_view.sq_head = reinterpret_cast<uint32_t*>(sqb + p.sq_off.head);
+        out_view.sq_tail = reinterpret_cast<uint32_t*>(sqb + p.sq_off.tail);
+        out_view.sq_mask =
+            reinterpret_cast<uint32_t*>(sqb + p.sq_off.ring_mask);
+        out_view.sq_entries =
+            reinterpret_cast<uint32_t*>(sqb + p.sq_off.ring_entries);
+        out_view.sq_flags = reinterpret_cast<uint32_t*>(sqb + p.sq_off.flags);
+        out_view.sq_array = reinterpret_cast<uint32_t*>(sqb + p.sq_off.array);
+        out_view.sqes = static_cast<uring_abi::Sqe*>(sqes_ptr_);
+
+        out_view.cq_head = reinterpret_cast<uint32_t*>(cqb + p.cq_off.head);
+        out_view.cq_tail = reinterpret_cast<uint32_t*>(cqb + p.cq_off.tail);
+        out_view.cq_mask =
+            reinterpret_cast<uint32_t*>(cqb + p.cq_off.ring_mask);
+        out_view.cq_entries =
+            reinterpret_cast<uint32_t*>(cqb + p.cq_off.ring_entries);
+        out_view.cqes = reinterpret_cast<uring_abi::Cqe*>(cqb + p.cq_off.cqes);
+        out_view.features = p.features;
+        return true;
+    }
+
+    void shutdown() noexcept {
+        if (sqes_ptr_ != nullptr) {
+            (void)::munmap(sqes_ptr_, sqes_sz_);
+            sqes_ptr_ = nullptr;
+            sqes_sz_ = 0;
+        }
+        if (!single_mmap_ && cq_ring_ptr_ != nullptr) {
+            (void)::munmap(cq_ring_ptr_, cq_ring_sz_);
+            cq_ring_ptr_ = nullptr;
+            cq_ring_sz_ = 0;
+        }
+        if (sq_ring_ptr_ != nullptr) {
+            (void)::munmap(sq_ring_ptr_, sq_ring_sz_);
+            sq_ring_ptr_ = nullptr;
+            cq_ring_ptr_ = nullptr;
+            sq_ring_sz_ = 0;
+        }
+        if (ring_fd_ >= 0) {
+            (void)::close(ring_fd_);
+            ring_fd_ = -1;
+        }
+        single_mmap_ = false;
+    }
+
+    int enter(uint32_t to_submit, uint32_t min_complete, uint32_t flags,
+              const void* arg, size_t argsz) noexcept {
+        int rc = 0;
+        do {
+            rc = sys_io_uring_enter(ring_fd_, to_submit, min_complete, flags,
+                                    arg, argsz);
+        } while (rc < 0 && errno == EINTR);
+        return rc;
+    }
+
+private:
+    static int sys_io_uring_setup(uint32_t entries,
+                                  struct io_uring_params* p) noexcept {
+#ifdef __NR_io_uring_setup
+        return static_cast<int>(::syscall(__NR_io_uring_setup, entries, p));
+#else
+        return static_cast<int>(::syscall(425, entries, p));
+#endif
+    }
+
+    static int sys_io_uring_enter(int fd, uint32_t to_submit,
+                                  uint32_t min_complete, uint32_t flags,
+                                  const void* arg, size_t argsz) noexcept {
+#ifdef __NR_io_uring_enter
+        return static_cast<int>(::syscall(__NR_io_uring_enter, fd, to_submit,
+                                          min_complete, flags, arg, argsz));
+#else
+        return static_cast<int>(
+            ::syscall(426, fd, to_submit, min_complete, flags, arg, argsz));
+#endif
+    }
+
+    int ring_fd_{-1};
+    void* sq_ring_ptr_{nullptr};
+    size_t sq_ring_sz_{0};
+    void* cq_ring_ptr_{nullptr};
+    size_t cq_ring_sz_{0};
+    void* sqes_ptr_{nullptr};
+    size_t sqes_sz_{0};
+    bool single_mmap_{false};
+};
+#endif
+
+// ---------------- Portable In-Memory POSIX Simulation Backend ---------------
+//
+// Drives the EXACT same `RingView` SQ/CQ shared-memory pointers against real
+// POSIX sockets/pipes so all ring wrap-around math, batch READV/WRITEV/SENDMSG,
+// `POLL_ADD`/`POLL_REMOVE`, and two-phase `SENDMSG_ZC` (`F_MORE` + `F_NOTIF`)
+// state transitions can be verified under ASan + UBSan on any POSIX OS.
+
+class PosixSimUringBackend {
+public:
+    bool force_init_fail{false};
+    bool fail_sendmsg_zc{false};
+    bool defer_zc_notif{false};
+
+    ~PosixSimUringBackend() noexcept { shutdown(); }
+
+    bool init(uint32_t entries, uring_abi::RingView& out_view,
+              bool /*single_issuer*/ = true) noexcept {
+        shutdown();
+        if (force_init_fail) {
+            errno = ENOSYS;
+            return false;
+        }
+        uint32_t pow2 = 8;
+        while (pow2 < entries) pow2 <<= 1u;
+        sq_cap_ = pow2;
+        cq_cap_ = pow2 * 2u;
+        sq_mask_ = sq_cap_ - 1u;
+        cq_mask_ = cq_cap_ - 1u;
+        sq_head_ = 0;
+        sq_tail_ = 0;
+        sq_flags_ = 0;
+        cq_head_ = 0;
+        cq_tail_ = 0;
+
+        sq_array_.assign(sq_cap_, 0);
+        sqes_.resize(sq_cap_);
+        cqes_.resize(cq_cap_);
+        active_polls_.clear();
+        deferred_notifs_.clear();
+
+        out_view.sq_head = &sq_head_;
+        out_view.sq_tail = &sq_tail_;
+        out_view.sq_mask = &sq_mask_;
+        out_view.sq_entries = &sq_cap_;
+        out_view.sq_flags = &sq_flags_;
+        out_view.sq_array = sq_array_.data();
+        out_view.sqes = sqes_.data();
+
+        out_view.cq_head = &cq_head_;
+        out_view.cq_tail = &cq_tail_;
+        out_view.cq_mask = &cq_mask_;
+        out_view.cq_entries = &cq_cap_;
+        out_view.cqes = cqes_.data();
+        out_view.features =
+            uring_abi::kFeatSingleMmap | uring_abi::kFeatExtArg;
+        return true;
+    }
+
+    void shutdown() noexcept {
+        sq_array_.clear();
+        sqes_.clear();
+        cqes_.clear();
+        active_polls_.clear();
+        deferred_notifs_.clear();
+    }
+
+    void flush_deferred_zc_notifs() noexcept {
+        for (uint64_t ud : deferred_notifs_) {
+            push_cqe(ud, 0, uring_abi::kCqeFNotif);
+        }
+        deferred_notifs_.clear();
+    }
+
+    int enter(uint32_t to_submit, uint32_t min_complete, uint32_t flags,
+              const void* arg, size_t /*argsz*/) noexcept {
+        uint32_t submitted = 0;
+        uint32_t head = __atomic_load_n(&sq_head_, __ATOMIC_ACQUIRE);
+        const uint32_t tail = __atomic_load_n(&sq_tail_, __ATOMIC_ACQUIRE);
+        while (head != tail && submitted < to_submit) {
+            const uint32_t slot = sq_array_[head & sq_mask_] & sq_mask_;
+            const uring_abi::Sqe sqe = sqes_[slot];
+            ++head;
+            ++submitted;
+            execute_sqe(sqe);
+        }
+        __atomic_store_n(&sq_head_, head, __ATOMIC_RELEASE);
+
+        if ((flags & uring_abi::kEnterGetevents) != 0 && min_complete > 0) {
+            int timeout_ms = -1;
+            if ((flags & uring_abi::kEnterExtArg) != 0 && arg != nullptr) {
+                const auto* ga =
+                    static_cast<const uring_abi::GeteventsArg*>(arg);
+                if (ga->ts != 0) {
+                    const auto* kts =
+                        reinterpret_cast<const uring_abi::KernelTimespec64*>(
+                            static_cast<uintptr_t>(ga->ts));
+                    const int64_t ns =
+                        kts->tv_sec * 1'000'000'000LL + kts->tv_nsec;
+                    timeout_ms = (ns <= 0)
+                                     ? 0
+                                     : static_cast<int>(
+                                           (ns + 999'999LL) / 1'000'000LL);
+                }
+            }
+            if (cqe_ready_count() < min_complete && !active_polls_.empty()) {
+                service_polls(timeout_ms);
+            }
+        }
+        return static_cast<int>(submitted);
+    }
+
+private:
+    struct PollReg {
+        int fd{-1};
+        short events{0};
+        uint64_t user_data{0};
+    };
+
+    uint32_t cqe_ready_count() const noexcept {
+        return __atomic_load_n(&cq_tail_, __ATOMIC_ACQUIRE) -
+               __atomic_load_n(&cq_head_, __ATOMIC_ACQUIRE);
+    }
+
+    void push_cqe(uint64_t user_data, int32_t res, uint32_t flags = 0) noexcept {
+        const uint32_t tail = __atomic_load_n(&cq_tail_, __ATOMIC_RELAXED);
+        const uint32_t head = __atomic_load_n(&cq_head_, __ATOMIC_ACQUIRE);
+        if (tail - head >= cq_cap_) return;
+        cqes_[tail & cq_mask_] = uring_abi::Cqe{user_data, res, flags};
+        __atomic_store_n(&cq_tail_, tail + 1u, __ATOMIC_RELEASE);
+    }
+
+    void service_polls(int timeout_ms) noexcept {
+        std::vector<struct pollfd> pfds;
+        pfds.reserve(active_polls_.size());
+        for (const auto& pr : active_polls_) {
+            pfds.push_back(pollfd{pr.fd, pr.events, 0});
+        }
+        const int rc = ::poll(pfds.data(), static_cast<nfds_t>(pfds.size()),
+                              timeout_ms);
+        if (rc <= 0) return;
+        size_t wi = 0;
+        for (size_t i = 0; i < active_polls_.size(); ++i) {
+            if (pfds[i].revents != 0) {
+                push_cqe(active_polls_[i].user_data, pfds[i].revents, 0);
+            } else {
+                active_polls_[wi++] = active_polls_[i];
+            }
+        }
+        active_polls_.resize(wi);
+    }
+
+    void execute_sqe(const uring_abi::Sqe& sqe) noexcept {
+        int send_fl = static_cast<int>(sqe.op_flags);
+#ifdef MSG_NOSIGNAL
+        send_fl |= MSG_NOSIGNAL;
+#endif
+        switch (sqe.opcode) {
+            case uring_abi::kOpNop:
+                push_cqe(sqe.user_data, 0);
+                break;
+            case uring_abi::kOpRead: {
+                ssize_t n = ::read(
+                    sqe.fd,
+                    reinterpret_cast<void*>(static_cast<uintptr_t>(sqe.addr)),
+                    sqe.len);
+                push_cqe(sqe.user_data,
+                         (n >= 0) ? static_cast<int32_t>(n) : -errno);
+                break;
+            }
+            case uring_abi::kOpWrite: {
+                ssize_t n = ::write(
+                    sqe.fd,
+                    reinterpret_cast<const void*>(
+                        static_cast<uintptr_t>(sqe.addr)),
+                    sqe.len);
+                push_cqe(sqe.user_data,
+                         (n >= 0) ? static_cast<int32_t>(n) : -errno);
+                break;
+            }
+            case uring_abi::kOpReadv: {
+                ssize_t n = ::readv(
+                    sqe.fd,
+                    reinterpret_cast<const struct iovec*>(
+                        static_cast<uintptr_t>(sqe.addr)),
+                    static_cast<int>(sqe.len));
+                push_cqe(sqe.user_data,
+                         (n >= 0) ? static_cast<int32_t>(n) : -errno);
+                break;
+            }
+            case uring_abi::kOpWritev: {
+                ssize_t n = ::writev(
+                    sqe.fd,
+                    reinterpret_cast<const struct iovec*>(
+                        static_cast<uintptr_t>(sqe.addr)),
+                    static_cast<int>(sqe.len));
+                push_cqe(sqe.user_data,
+                         (n >= 0) ? static_cast<int32_t>(n) : -errno);
+                break;
+            }
+            case uring_abi::kOpRecv: {
+                ssize_t n = ::recv(
+                    sqe.fd,
+                    reinterpret_cast<void*>(static_cast<uintptr_t>(sqe.addr)),
+                    sqe.len, static_cast<int>(sqe.op_flags));
+                push_cqe(sqe.user_data,
+                         (n >= 0) ? static_cast<int32_t>(n) : -errno);
+                break;
+            }
+            case uring_abi::kOpSend: {
+                ssize_t n = ::send(
+                    sqe.fd,
+                    reinterpret_cast<const void*>(
+                        static_cast<uintptr_t>(sqe.addr)),
+                    sqe.len, send_fl);
+                push_cqe(sqe.user_data,
+                         (n >= 0) ? static_cast<int32_t>(n) : -errno);
+                break;
+            }
+            case uring_abi::kOpSendmsg: {
+                ssize_t n = ::sendmsg(
+                    sqe.fd,
+                    reinterpret_cast<const struct msghdr*>(
+                        static_cast<uintptr_t>(sqe.addr)),
+                    send_fl);
+                push_cqe(sqe.user_data,
+                         (n >= 0) ? static_cast<int32_t>(n) : -errno);
+                break;
+            }
+            case uring_abi::kOpSendmsgZc: {
+                if (fail_sendmsg_zc) {
+                    push_cqe(sqe.user_data, -EOPNOTSUPP, 0);
+                    break;
+                }
+                ssize_t n = ::sendmsg(
+                    sqe.fd,
+                    reinterpret_cast<const struct msghdr*>(
+                        static_cast<uintptr_t>(sqe.addr)),
+                    send_fl);
+                if (n < 0) {
+                    push_cqe(sqe.user_data, -errno, 0);
+                } else {
+                    push_cqe(sqe.user_data, static_cast<int32_t>(n),
+                             uring_abi::kCqeFMore);
+                    if (defer_zc_notif) {
+                        deferred_notifs_.push_back(sqe.user_data);
+                    } else {
+                        push_cqe(sqe.user_data, 0, uring_abi::kCqeFNotif);
+                    }
+                }
+                break;
+            }
+            case uring_abi::kOpPollAdd: {
+                active_polls_.push_back(PollReg{
+                    sqe.fd, static_cast<short>(sqe.op_flags), sqe.user_data});
+                break;
+            }
+            case uring_abi::kOpPollRemove: {
+                const uint64_t target_ud = sqe.addr;
+                auto it = std::find_if(
+                    active_polls_.begin(), active_polls_.end(),
+                    [&](const PollReg& r) { return r.user_data == target_ud; });
+                if (it != active_polls_.end()) {
+                    active_polls_.erase(it);
+                    push_cqe(sqe.user_data, 0);
+                } else {
+                    push_cqe(sqe.user_data, -ENOENT);
+                }
+                break;
+            }
+            default:
+                push_cqe(sqe.user_data, -EINVAL);
+                break;
+        }
+    }
+
+    uint32_t sq_head_{0};
+    uint32_t sq_tail_{0};
+    uint32_t sq_mask_{0};
+    uint32_t sq_cap_{0};
+    uint32_t sq_flags_{0};
+    uint32_t cq_head_{0};
+    uint32_t cq_tail_{0};
+    uint32_t cq_mask_{0};
+    uint32_t cq_cap_{0};
+    std::vector<uint32_t> sq_array_;
+    std::vector<uring_abi::Sqe> sqes_;
+    std::vector<uring_abi::Cqe> cqes_;
+    std::vector<PollReg> active_polls_;
+    std::vector<uint64_t> deferred_notifs_;
+};
+
+// ---------------- High-Performance Single-Issuer IoUringEngine --------------
+
+template <typename Backend>
+class IoUringEngine {
+public:
+    IoUringEngine() noexcept = default;
+    ~IoUringEngine() noexcept { shutdown(); }
+
+    IoUringEngine(const IoUringEngine&) = delete;
+    IoUringEngine& operator=(const IoUringEngine&) = delete;
+
+    Backend& backend() noexcept { return backend_; }
+
+    bool init(uint32_t entries = 256, bool single_issuer = true) noexcept {
+        shutdown();
+        if (!backend_.init(entries, view_, single_issuer)) {
+            view_ = {};
+            ready_ = false;
+            return false;
+        }
+        unflushed_head_ = __atomic_load_n(view_.sq_tail, __ATOMIC_RELAXED);
+        unflushed_tail_ = unflushed_head_;
+        zc_supported_ = true;
+        ready_ = true;
+        return true;
+    }
+
+    void shutdown() noexcept {
+        if (ready_) {
+            backend_.shutdown();
+            view_ = {};
+            unflushed_head_ = 0;
+            unflushed_tail_ = 0;
+            ready_ = false;
+        }
+    }
+
+    bool available() const noexcept { return ready_; }
+    bool sendmsg_zc_supported() const noexcept { return zc_supported_; }
+    void disable_sendmsg_zc() noexcept { zc_supported_ = false; }
+
+    uint32_t sq_capacity() const noexcept {
+        return ready_ ? *view_.sq_entries : 0u;
+    }
+
+    uint32_t pending_sqes() const noexcept {
+        return unflushed_tail_ - unflushed_head_;
+    }
+
+    // Acquires an SQE slot in user-space memory (0 syscalls); automatically
+    // flushes pending SQEs to the kernel if the SQ ring is currently full.
+    uring_abi::Sqe* get_sqe() noexcept {
+        if (!ready_) return nullptr;
+        const uint32_t cap = *view_.sq_entries;
+        uint32_t khead = __atomic_load_n(view_.sq_head, __ATOMIC_ACQUIRE);
+        if (unflushed_tail_ - khead >= cap) {
+            if (submit() < 0) return nullptr;
+            khead = __atomic_load_n(view_.sq_head, __ATOMIC_ACQUIRE);
+            if (unflushed_tail_ - khead >= cap) return nullptr;
+        }
+        const uint32_t mask = *view_.sq_mask;
+        const uint32_t slot = unflushed_tail_ & mask;
+        ++unflushed_tail_;
+        uring_abi::Sqe* sqe = &view_.sqes[slot];
+        std::memset(sqe, 0, sizeof(*sqe));
+        return sqe;
+    }
+
+    bool prep_read(int fd, void* buf, uint32_t len, uint64_t user_data,
+                   uint64_t offset = UINT64_MAX) noexcept {
+        uring_abi::Sqe* s = get_sqe();
+        if (!s) return false;
+        s->opcode = uring_abi::kOpRead;
+        s->fd = fd;
+        s->off = offset;
+        s->addr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(buf));
+        s->len = len;
+        s->user_data = user_data;
+        return true;
+    }
+
+    bool prep_readv(int fd, const struct iovec* iov, uint32_t iovcnt,
+                    uint64_t user_data) noexcept {
+        uring_abi::Sqe* s = get_sqe();
+        if (!s) return false;
+        s->opcode = uring_abi::kOpReadv;
+        s->fd = fd;
+        s->off = UINT64_MAX;
+        s->addr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(iov));
+        s->len = iovcnt;
+        s->user_data = user_data;
+        return true;
+    }
+
+    bool prep_writev(int fd, const struct iovec* iov, uint32_t iovcnt,
+                     uint64_t user_data) noexcept {
+        uring_abi::Sqe* s = get_sqe();
+        if (!s) return false;
+        s->opcode = uring_abi::kOpWritev;
+        s->fd = fd;
+        s->off = UINT64_MAX;
+        s->addr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(iov));
+        s->len = iovcnt;
+        s->user_data = user_data;
+        return true;
+    }
+
+    bool prep_recv(int fd, void* buf, uint32_t len, int msg_flags,
+                   uint64_t user_data) noexcept {
+        uring_abi::Sqe* s = get_sqe();
+        if (!s) return false;
+        s->opcode = uring_abi::kOpRecv;
+        s->fd = fd;
+        s->addr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(buf));
+        s->len = len;
+        s->op_flags = static_cast<uint32_t>(msg_flags);
+        s->user_data = user_data;
+        return true;
+    }
+
+    bool prep_send(int fd, const void* buf, uint32_t len, int msg_flags,
+                   uint64_t user_data) noexcept {
+        uring_abi::Sqe* s = get_sqe();
+        if (!s) return false;
+        s->opcode = uring_abi::kOpSend;
+        s->fd = fd;
+        s->addr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(buf));
+        s->len = len;
+        s->op_flags = static_cast<uint32_t>(msg_flags);
+        s->user_data = user_data;
+        return true;
+    }
+
+    bool prep_sendmsg(int fd, const struct msghdr* msg, int msg_flags,
+                      uint64_t user_data, bool zero_copy = false) noexcept {
+        uring_abi::Sqe* s = get_sqe();
+        if (!s) return false;
+        s->opcode = (zero_copy && zc_supported_) ? uring_abi::kOpSendmsgZc
+                                                 : uring_abi::kOpSendmsg;
+        s->fd = fd;
+        s->addr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(msg));
+        s->len = 1;
+        s->op_flags = static_cast<uint32_t>(msg_flags);
+        s->user_data = user_data;
+        return true;
+    }
+
+    bool prep_poll_add(int fd, uint32_t poll_mask,
+                       uint64_t user_data) noexcept {
+        uring_abi::Sqe* s = get_sqe();
+        if (!s) return false;
+        s->opcode = uring_abi::kOpPollAdd;
+        s->fd = fd;
+        s->op_flags = poll_mask;
+        s->user_data = user_data;
+        return true;
+    }
+
+    bool prep_poll_remove(uint64_t target_user_data,
+                          uint64_t req_user_data) noexcept {
+        uring_abi::Sqe* s = get_sqe();
+        if (!s) return false;
+        s->opcode = uring_abi::kOpPollRemove;
+        s->fd = -1;
+        s->addr = target_user_data;
+        s->user_data = req_user_data;
+        return true;
+    }
+
+    int submit() noexcept {
+        if (!ready_) return -EBADF;
+        const uint32_t to_sub = publish_sq_locked();
+        if (to_sub == 0) return 0;
+        return backend_.enter(to_sub, 0, 0, nullptr, 0);
+    }
+
+    // Submits all queued SQEs and waits for at least 1 CQE (or `wait_ns`
+    // timeout; `wait_ns < 0` waits indefinitely, `wait_ns == 0` polls non-blocking).
+    int submit_and_wait_ns(int64_t wait_ns) noexcept {
+        if (!ready_) return -EBADF;
+        if (cqe_ready()) {
+            const uint32_t to_sub = publish_sq_locked();
+            return (to_sub > 0) ? backend_.enter(to_sub, 0, 0, nullptr, 0) : 0;
+        }
+        if (wait_ns == 0) {
+            const uint32_t to_sub = publish_sq_locked();
+            return backend_.enter(to_sub, 0, uring_abi::kEnterGetevents,
+                                  nullptr, 0);
+        }
+        if (wait_ns < 0) {
+            const uint32_t to_sub = publish_sq_locked();
+            return backend_.enter(to_sub, 1, uring_abi::kEnterGetevents,
+                                  nullptr, 0);
+        }
+        if ((view_.features & uring_abi::kFeatExtArg) != 0) {
+            uring_abi::KernelTimespec64 kts{
+                wait_ns / 1'000'000'000LL,
+                static_cast<long long>(wait_ns % 1'000'000'000LL)};
+            uring_abi::GeteventsArg ga{};
+            ga.ts = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&kts));
+            const uint32_t to_sub = publish_sq_locked();
+            return backend_.enter(
+                to_sub, 1,
+                uring_abi::kEnterGetevents | uring_abi::kEnterExtArg, &ga,
+                sizeof(ga));
+        }
+
+        // Fallback for Linux 5.4..5.10 without `IORING_FEAT_EXT_ARG`.
+        timeout_kts_.tv_sec = wait_ns / 1'000'000'000LL;
+        timeout_kts_.tv_nsec =
+            static_cast<long long>(wait_ns % 1'000'000'000LL);
+        if (uring_abi::Sqe* tsqe = get_sqe()) {
+            tsqe->opcode = uring_abi::kOpTimeout;
+            tsqe->fd = -1;
+            tsqe->addr = static_cast<uint64_t>(
+                reinterpret_cast<uintptr_t>(&timeout_kts_));
+            tsqe->len = 1;
+            tsqe->off = 1;
+            tsqe->user_data = uring_abi::kInternalTimeoutUserData;
+        }
+        const uint32_t to_sub = publish_sq_locked();
+        return backend_.enter(to_sub, 1, uring_abi::kEnterGetevents, nullptr,
+                              0);
+    }
+
+    // Submits all queued SQEs and blocks until `expected` non-notification
+    // primary CQEs have been processed by `on_primary_cqe(const Cqe&)`.
+    // Any interleaved `UringZcSlabTable` notifications are routed to `on_other_cqe`.
+    template <typename PrimaryPredFn, typename PrimaryHandleFn,
+              typename OtherHandleFn>
+    bool submit_and_drain_matching(size_t expected, PrimaryPredFn&& is_target,
+                                   PrimaryHandleFn&& on_target,
+                                   OtherHandleFn&& on_other) noexcept {
+        if (!ready_) return false;
+        uint32_t to_sub = publish_sq_locked();
+        size_t got = 0;
+        while (got < expected) {
+            uring_abi::Cqe cqe;
+            while (pop_cqe(cqe)) {
+                if (cqe.user_data == uring_abi::kInternalTimeoutUserData) {
+                    continue;
+                }
+                if (is_target(cqe)) {
+                    on_target(cqe);
+                    ++got;
+                } else {
+                    on_other(cqe);
+                }
+            }
+            if (got >= expected) break;
+            const uint32_t need = static_cast<uint32_t>(expected - got);
+            const int rc = backend_.enter(to_sub, need,
+                                          uring_abi::kEnterGetevents, nullptr,
+                                          0);
+            to_sub = 0;
+            if (rc < 0 && errno != ETIME) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    bool cqe_ready() const noexcept {
+        if (!ready_) return false;
+        return __atomic_load_n(view_.cq_tail, __ATOMIC_ACQUIRE) !=
+               __atomic_load_n(view_.cq_head, __ATOMIC_RELAXED);
+    }
+
+    bool pop_cqe(uring_abi::Cqe& out) noexcept {
+        if (!ready_) return false;
+        uint32_t head = __atomic_load_n(view_.cq_head, __ATOMIC_RELAXED);
+        const uint32_t tail = __atomic_load_n(view_.cq_tail, __ATOMIC_ACQUIRE);
+        while (head != tail) {
+            out = view_.cqes[head & *view_.cq_mask];
+            ++head;
+            __atomic_store_n(view_.cq_head, head, __ATOMIC_RELEASE);
+            if (out.user_data == uring_abi::kInternalTimeoutUserData) {
+                continue;
+            }
+            return true;
+        }
+        return false;
+    }
+
+private:
+    uint32_t publish_sq_locked() noexcept {
+        const uint32_t count = unflushed_tail_ - unflushed_head_;
+        if (count == 0) return 0;
+        const uint32_t mask = *view_.sq_mask;
+        uint32_t ktail = __atomic_load_n(view_.sq_tail, __ATOMIC_RELAXED);
+        for (uint32_t it = unflushed_head_; it != unflushed_tail_;
+             ++it, ++ktail) {
+            view_.sq_array[ktail & mask] = it & mask;
+        }
+        __atomic_store_n(view_.sq_tail, ktail, __ATOMIC_RELEASE);
+        unflushed_head_ = unflushed_tail_;
+        return count;
+    }
+
+    Backend backend_{};
+    uring_abi::RingView view_{};
+    uring_abi::KernelTimespec64 timeout_kts_{};
+    uint32_t unflushed_head_{0};
+    uint32_t unflushed_tail_{0};
+    bool ready_{false};
+    bool zc_supported_{true};
+};
+
+#if KERLICO_HAS_LINUX_IO_URING
+using LinuxIoUring = IoUringEngine<LinuxSyscallUringBackend>;
+#endif
+using SimIoUring = IoUringEngine<PosixSimUringBackend>;
+
+}  // namespace kerlico::mieru

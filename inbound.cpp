@@ -5,6 +5,7 @@
 #include "inbound.hpp"
 #include "bbr.hpp"
 #include "containers.hpp"
+#include "uring.hpp"
 #include "../../core/socket_tune.hpp"
 
 #include <algorithm>
@@ -268,6 +269,38 @@ bool write_all_fd(int fd, const uint8_t* data, size_t len) noexcept {
     }
     return true;
 }
+
+#if KERLICO_HAS_LINUX_IO_URING
+bool write_all_iov_fd(int fd, struct iovec* iov, size_t iovcnt) noexcept {
+    size_t idx = 0;
+    while (idx < iovcnt) {
+        while (idx < iovcnt && iov[idx].iov_len == 0) ++idx;
+        if (idx >= iovcnt) break;
+        ssize_t n = ::writev(fd, iov + idx, static_cast<int>(iovcnt - idx));
+        if (n > 0) {
+            size_t rem = static_cast<size_t>(n);
+            while (idx < iovcnt && rem >= iov[idx].iov_len) {
+                rem -= iov[idx].iov_len;
+                ++idx;
+            }
+            if (rem > 0 && idx < iovcnt) {
+                iov[idx].iov_base =
+                    static_cast<uint8_t*>(iov[idx].iov_base) + rem;
+                iov[idx].iov_len -= rem;
+            }
+            continue;
+        }
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            struct pollfd pfd{fd, POLLOUT, 0};
+            if (::poll(&pfd, 1, 5000) <= 0) return false;
+            continue;
+        }
+        return false;
+    }
+    return true;
+}
+#endif
 
 // Fast thread-local xoshiro256** PRNG seeded once per thread from batched CSPRNG.
 // Used strictly for random prefix/suffix obfuscation padding.
@@ -1199,6 +1232,98 @@ public:
         return adopted_uplink_error_;
     }
 
+#if KERLICO_HAS_LINUX_IO_URING
+    std::mutex& rx_mutex_for_batch() noexcept { return rx_mu_; }
+
+    int prepare_adopted_uplink_uring_rx_locked(struct iovec out_iov[2],
+                                               uint32_t& out_iovcnt) noexcept {
+        out_iovcnt = 0;
+        if (adopted_fd_ < 0 || adopted_uplink_error_ ||
+            adopted_uplink_waiting_write_ || pipe_.empty()) {
+            return -1;
+        }
+        const uint8_t* p0 = nullptr;
+        const uint8_t* p1 = nullptr;
+        size_t n0 = 0;
+        size_t n1 = 0;
+        const size_t nspans = pipe_.peek_read_spans(p0, n0, p1, n1);
+        if (nspans == 0 || n0 == 0) return -1;
+        out_iov[0].iov_base = const_cast<uint8_t*>(p0);
+        out_iov[0].iov_len = n0;
+        out_iovcnt = 1;
+        if (nspans == 2 && n1 > 0) {
+            out_iov[1].iov_base = const_cast<uint8_t*>(p1);
+            out_iov[1].iov_len = n1;
+            out_iovcnt = 2;
+        }
+        return adopted_fd_;
+    }
+
+    void commit_adopted_uplink_uring_rx_locked(
+        int32_t cqe_res, bool& out_send_win_update,
+        AdoptedTargetCallbacks& out_close_cb) noexcept {
+        out_send_win_update = false;
+        out_close_cb = {};
+        if (adopted_fd_ < 0 || adopted_uplink_error_) return;
+
+        if (cqe_res > 0) {
+            const size_t sent = static_cast<size_t>(cqe_res);
+            pipe_.consume(sent);
+            credit_traffic_uplink(adopted_counters_, sent);
+            const int64_t now_ns = steady_now_ns();
+            last_activity_ns_.store(now_ns, std::memory_order_relaxed);
+            if (adopted_activity_ns_) {
+                adopted_activity_ns_->store(now_ns, std::memory_order_relaxed);
+            }
+            refresh_advertised_window_locked();
+            if (!is_tcp_ && zero_window_advertised_ &&
+                pipe_.size() + held_.held_bytes() < kMaxPipeBytes / 2) {
+                zero_window_advertised_ = false;
+                out_send_win_update = true;
+            }
+            if (!pipe_.empty()) {
+                bool nw = false;
+                bool ferr = false;
+                drain_adopted_uplink_rx_locked(false, out_send_win_update, nw,
+                                               ferr, true);
+                if (ferr) out_close_cb = adopted_cb_;
+                return;
+            }
+            if (remote_eof_.load(std::memory_order_acquire) &&
+                !adopted_uplink_fin_sent_) {
+                if (aborted_.load(std::memory_order_acquire)) {
+                    adopted_uplink_error_ = true;
+                    out_close_cb = adopted_cb_;
+                } else {
+                    adopted_uplink_fin_sent_ = true;
+                    (void)::shutdown(adopted_fd_, SHUT_WR);
+                }
+            }
+            return;
+        }
+
+        if (cqe_res == -EINTR) {
+            bool nw = false;
+            bool ferr = false;
+            drain_adopted_uplink_rx_locked(false, out_send_win_update, nw, ferr,
+                                           true);
+            if (ferr) out_close_cb = adopted_cb_;
+            return;
+        }
+        if (cqe_res == -EAGAIN || cqe_res == -EWOULDBLOCK) {
+            adopted_uplink_waiting_write_ = true;
+            if (adopted_cb_.on_need_writable) {
+                adopted_cb_.on_need_writable(adopted_cb_.shard,
+                                             adopted_cb_.entry_id);
+            }
+            return;
+        }
+        adopted_uplink_error_ = true;
+        pipe_.clear_and_release();
+        out_close_cb = adopted_cb_;
+    }
+#endif
+
     int detach_adopted_fd() noexcept {
         std::lock_guard<std::mutex> lock(rx_mu_);
         const int fd = adopted_fd_;
@@ -1234,7 +1359,11 @@ public:
                     size_t payload_len, bool in_udp_batch = false,
                     int64_t now_ns = 0, bool plain_in_wire_buf = false);
     // Returns true if this session now holds an armed reactor-local delayed ACK.
-    bool flush_batch_ack(int64_t now_ns, bool& out_deferred_uplink);
+    // When `out_ready_uplink != nullptr`, immediate adopted-target uplink flushes
+    // are reported via `*out_ready_uplink = true` instead of issuing an inline
+    // `::writev` so the caller can batch them into `io_uring`.
+    bool flush_batch_ack(int64_t now_ns, bool& out_deferred_uplink,
+                         bool* out_ready_uplink = nullptr);
     int64_t delayed_ack_deadline_ns() const noexcept {
         return delayed_ack_deadline_ns_.load(std::memory_order_relaxed);
     }
@@ -2971,6 +3100,16 @@ public:
             }
             udp_slot_cv_.notify_all();
         }
+#if defined(__linux__) && KERLICO_HAS_LINUX_IO_URING
+        {
+            std::lock_guard<std::mutex> slock(udp_socket_send_mu_);
+            // Closing `ring_fd_` inside `shutdown()` synchronously drains all
+            // kernel `SENDMSG_ZC` page refs BEFORE `udp_zc_slabs_.clear()`
+            // releases `RefWireSlabHandle`s back to `wire_slab_pool_`.
+            udp_tx_uring_.shutdown();
+            udp_zc_slabs_.clear();
+        }
+#endif
         wire_slab_pool_->clear_and_release();
 
         std::vector<std::shared_ptr<MieruSession>> live;
@@ -3178,7 +3317,343 @@ public:
         return true;
     }
 
+#if defined(__linux__) && KERLICO_HAS_LINUX_IO_URING
+    struct TcpDownlinkUringItem {
+        uint64_t entry_id{0};
+        int target_fd{-1};
+        MieruSession* sess{nullptr};
+        ssize_t n_plain{0};
+        bool got_eagain{false};
+        bool ok{false};
+    };
+
+    // Linux `io_uring` multi-stream batched TCP downlink reader & in-place sealer:
+    //   - Reserves disjoint 2 x 32 KiB headroom regions inside `tcp_tx_buf_` for
+    //     `count` ready target TCP sockets sharing this carrier link, submits ALL
+    //     `count` `IORING_OP_READV` operations in ONE `io_uring_enter` transition,
+    //     seals every filled fragment 100% in-place, and scatters all sealed
+    //     regions (+ any prior `tcp_cork_filled_`) to `carrier_fd` in ONE `::writev`!
+    void recv_and_seal_tcp_downlink_uring_batch(m::LinuxIoUring& ring,
+                                                TcpDownlinkUringItem* items,
+                                                size_t count) {
+        if (count == 0) return;
+        if (!is_tcp_ || !is_alive() || !ring.available()) {
+            for (size_t i = 0; i < count; ++i) items[i].ok = false;
+            return;
+        }
+
+        static constexpr size_t kMaxStreamsPerBatch = 8;
+        static constexpr size_t kSegsPerStream = 2;
+        static constexpr uint64_t kBatchReadTag = 0x7264'0000'0000'0000ULL;
+
+        bool link_dead = false;
+        {
+            std::lock_guard<std::mutex> slock(send_mutex_);
+            const int carrier_fd = fd_.load(std::memory_order_acquire);
+            if (!is_alive() || carrier_fd < 0 || !tcp_send_ready_) {
+                for (size_t i = 0; i < count; ++i) items[i].ok = false;
+                return;
+            }
+
+            size_t pos = 0;
+            while (pos < count && !link_dead) {
+                const size_t batch =
+                    std::min<size_t>(kMaxStreamsPerBatch, count - pos);
+                if (tcp_cork_filled_ >= kFlatCombineFlushCap) {
+                    const size_t pending = tcp_cork_filled_;
+                    tcp_cork_filled_ = 0;
+                    if (!write_all_fd(carrier_fd, tcp_tx_buf_.data(),
+                                      pending)) {
+                        close_link_locked_fd();
+                        link_dead = true;
+                        break;
+                    }
+                    last_wire_activity_ns_.store(steady_now_ns(),
+                                                 std::memory_order_relaxed);
+                }
+
+                // If `tcp_send_` has not yet bound its first 24B stream nonce,
+                // handle the very first stream via the single-stream path so
+                // all batched regions have deterministic 0-byte nonce headers.
+                if (!tcp_send_.has_nonce()) {
+                    ++tcp_cork_depth_;
+                    items[pos].ok = recv_and_seal_tcp_downlink_direct_locked(
+                        carrier_fd, items[pos].target_fd, *items[pos].sess,
+                        items[pos].n_plain, items[pos].got_eagain, link_dead);
+                    --tcp_cork_depth_;
+                    ++pos;
+                    continue;
+                }
+
+                SegmentPadding pads[kMaxStreamsPerBatch][kSegsPerStream];
+                size_t frame_off[kMaxStreamsPerBatch][kSegsPerStream + 1];
+                size_t payload_off[kMaxStreamsPerBatch][kSegsPerStream];
+                size_t cursor = (tcp_cork_filled_ + 63u) & ~size_t(63u);
+                for (size_t s = 0; s < batch; ++s) {
+                    frame_off[s][0] = cursor;
+                    for (size_t b = 0; b < kSegsPerStream; ++b) {
+                        choose_padding(true, mtu_, m::DATA_FRAGMENT_MAX, false,
+                                       pads[s][b]);
+                        payload_off[s][b] = frame_off[s][b] + m::METADATA_LEN +
+                                            m::TAG_LEN + pads[s][b].prefix_len;
+                        frame_off[s][b + 1] = payload_off[s][b] +
+                                              m::DATA_FRAGMENT_MAX +
+                                              m::TAG_LEN +
+                                              pads[s][b].suffix_len;
+                    }
+                    cursor = (frame_off[s][kSegsPerStream] + 63u) & ~size_t(63u);
+                }
+
+                tcp_tx_buf_.ensure_capacity(
+                    std::max<size_t>(cursor, kFlatCombineFlushCap + 140000),
+                    tcp_cork_filled_);
+                uint8_t* base_ptr = tcp_tx_buf_.data();
+
+                struct iovec read_iovs[kMaxStreamsPerBatch][kSegsPerStream];
+                size_t queued_reads = 0;
+                for (size_t s = 0; s < batch; ++s) {
+                    for (size_t b = 0; b < kSegsPerStream; ++b) {
+                        read_iovs[s][b].iov_base =
+                            base_ptr + payload_off[s][b];
+                        read_iovs[s][b].iov_len = m::DATA_FRAGMENT_MAX;
+                    }
+                    if (ring.prep_readv(items[pos + s].target_fd, read_iovs[s],
+                                        static_cast<uint32_t>(kSegsPerStream),
+                                        kBatchReadTag | s)) {
+                        ++queued_reads;
+                    }
+                }
+
+                int32_t cqe_res[kMaxStreamsPerBatch];
+                for (size_t s = 0; s < batch; ++s) cqe_res[s] = -EIO;
+                const bool drained = ring.submit_and_drain_matching(
+                    queued_reads,
+                    [&](const m::uring_abi::Cqe& c) noexcept {
+                        return (c.user_data & 0xFFFF'0000'0000'0000ULL) ==
+                               kBatchReadTag;
+                    },
+                    [&](const m::uring_abi::Cqe& c) noexcept {
+                        const size_t idx =
+                            static_cast<size_t>(c.user_data & 0xFFu);
+                        if (idx < batch) cqe_res[idx] = c.res;
+                    },
+                    [&](const m::uring_abi::Cqe& c) noexcept {
+                        defer_shard_cqe(c);
+                    });
+                if (!drained) {
+                    for (size_t s = pos; s < count; ++s) items[s].ok = false;
+                    close_link_locked_fd();
+                    link_dead = true;
+                    break;
+                }
+
+                struct iovec out_iov[kMaxStreamsPerBatch + 1];
+                size_t out_iov_cnt = 0;
+                if (tcp_cork_filled_ > 0) {
+                    out_iov[out_iov_cnt++] =
+                        iovec{base_ptr, tcp_cork_filled_};
+                    tcp_cork_filled_ = 0;
+                }
+
+                const int64_t now_ns = steady_now_ns();
+                const uint32_t now_min = minutes_now_at(now_ns);
+                uint8_t meta32[m::METADATA_LEN];
+
+                for (size_t s = 0; s < batch; ++s) {
+                    auto& it = items[pos + s];
+                    const int32_t r = cqe_res[s];
+                    if (r == 0) {
+                        it.ok = true;
+                        it.n_plain = 0;
+                        continue;
+                    }
+                    if (r < 0) {
+                        if (r == -EAGAIN || r == -EWOULDBLOCK ||
+                            r == -EINTR) {
+                            it.ok = true;
+                            it.got_eagain = true;
+                        } else {
+                            it.ok = false;
+                        }
+                        continue;
+                    }
+
+                    const size_t total_plain = static_cast<size_t>(r);
+                    const size_t used_segs =
+                        (total_plain + m::DATA_FRAGMENT_MAX - 1) /
+                        m::DATA_FRAGMENT_MAX;
+                    uint8_t proto = 0;
+                    uint32_t base_seq = 0;
+                    uint32_t unack = 0;
+                    uint16_t win = 0;
+                    if (!it.sess->claim_tcp_downlink_batch(
+                            static_cast<uint32_t>(used_segs), now_ns, proto,
+                            base_seq, unack, win)) {
+                        it.ok = false;
+                        continue;
+                    }
+
+                    const uint32_t sid = it.sess->id();
+                    const m::UserHintHasher& hint = it.sess->user_hint();
+                    uint8_t* region_start = base_ptr + frame_off[s][0];
+                    uint8_t* frame_end = region_start;
+                    size_t rem = total_plain;
+                    for (size_t b = 0; b < used_segs; ++b) {
+                        const size_t chunk_len =
+                            std::min<size_t>(m::DATA_FRAGMENT_MAX, rem);
+                        rem -= chunk_len;
+                        encode_plain_data_meta32(
+                            proto, now_min, sid,
+                            base_seq + static_cast<uint32_t>(b), unack, win, 0,
+                            pads[s][b].prefix_len,
+                            static_cast<uint16_t>(chunk_len),
+                            pads[s][b].suffix_len, meta32);
+                        if (!tcp_send_.seal_frame_inplace(
+                                hint, meta32, pads[s][b].prefix,
+                                pads[s][b].prefix_len, chunk_len,
+                                pads[s][b].suffix, pads[s][b].suffix_len,
+                                base_ptr + frame_off[s][b], frame_end)) {
+                            close_link_locked_fd();
+                            link_dead = true;
+                            break;
+                        }
+                    }
+                    if (link_dead) break;
+                    it.ok = true;
+                    it.n_plain = static_cast<ssize_t>(total_plain);
+                    out_iov[out_iov_cnt++] = iovec{
+                        region_start,
+                        static_cast<size_t>(frame_end - region_start)};
+                }
+
+                if (!link_dead && out_iov_cnt > 0) {
+                    if (!write_all_iov_fd(carrier_fd, out_iov, out_iov_cnt)) {
+                        close_link_locked_fd();
+                        link_dead = true;
+                    } else {
+                        last_wire_activity_ns_.store(
+                            now_ns, std::memory_order_relaxed);
+                    }
+                }
+                if (link_dead) {
+                    for (size_t s = pos; s < count; ++s) items[s].ok = false;
+                    break;
+                }
+                pos += batch;
+            }
+        }
+        if (link_dead) {
+            close_link();
+        }
+    }
+
+    static inline thread_local m::SmallVec<m::uring_abi::Cqe, 32>*
+        tls_deferred_shard_cqes_ = nullptr;
+    static void defer_shard_cqe(const m::uring_abi::Cqe& c) noexcept {
+        if (tls_deferred_shard_cqes_) {
+            tls_deferred_shard_cqes_->push_back(c);
+        }
+    }
+#endif
+
 private:
+#if defined(__linux__) && KERLICO_HAS_LINUX_IO_URING
+    bool recv_and_seal_tcp_downlink_direct_locked(int carrier_fd,
+                                                  int target_fd,
+                                                  MieruSession& sess,
+                                                  ssize_t& out_plain_bytes,
+                                                  bool& out_eagain,
+                                                  bool& out_link_dead) {
+        out_plain_bytes = 0;
+        out_eagain = false;
+        static constexpr size_t kDirectSegs = 4;
+        SegmentPadding pads[kDirectSegs];
+        size_t frame_off[kDirectSegs + 1];
+        size_t payload_off[kDirectSegs];
+        frame_off[0] = tcp_cork_filled_;
+        for (size_t b = 0; b < kDirectSegs; ++b) {
+            choose_padding(true, mtu_, m::DATA_FRAGMENT_MAX, false, pads[b]);
+            const size_t nonce_hdr =
+                (b == 0 && !tcp_send_.has_nonce()) ? m::NONCE_LEN : 0;
+            payload_off[b] = frame_off[b] + nonce_hdr + m::METADATA_LEN +
+                             m::TAG_LEN + pads[b].prefix_len;
+            frame_off[b + 1] = payload_off[b] + m::DATA_FRAGMENT_MAX +
+                               m::TAG_LEN + pads[b].suffix_len;
+        }
+        tcp_tx_buf_.ensure_capacity(
+            std::max<size_t>(frame_off[kDirectSegs],
+                             kFlatCombineFlushCap + 140000),
+            tcp_cork_filled_);
+        uint8_t* base_ptr = tcp_tx_buf_.data();
+        struct iovec iov[kDirectSegs];
+        for (size_t b = 0; b < kDirectSegs; ++b) {
+            iov[b].iov_base = base_ptr + payload_off[b];
+            iov[b].iov_len = m::DATA_FRAGMENT_MAX;
+        }
+        ssize_t n = 0;
+        do {
+            n = ::readv(target_fd, iov, static_cast<int>(kDirectSegs));
+        } while (n < 0 && errno == EINTR);
+        if (n == 0) return true;
+        if (n < 0) {
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                out_eagain = true;
+                return true;
+            }
+            return false;
+        }
+        const size_t total_plain = static_cast<size_t>(n);
+        const size_t used_segs =
+            (total_plain + m::DATA_FRAGMENT_MAX - 1) / m::DATA_FRAGMENT_MAX;
+        const int64_t now_ns = steady_now_ns();
+        uint8_t proto = 0;
+        uint32_t base_seq = 0;
+        uint32_t unack = 0;
+        uint16_t win = 0;
+        if (!sess.claim_tcp_downlink_batch(static_cast<uint32_t>(used_segs),
+                                           now_ns, proto, base_seq, unack,
+                                           win)) {
+            return false;
+        }
+        const uint32_t now_min = minutes_now_at(now_ns);
+        const uint32_t sid = sess.id();
+        const m::UserHintHasher& hint = sess.user_hint();
+        uint8_t meta32[m::METADATA_LEN];
+        uint8_t* frame_end = base_ptr + tcp_cork_filled_;
+        size_t rem = total_plain;
+        for (size_t b = 0; b < used_segs; ++b) {
+            const size_t chunk_len =
+                std::min<size_t>(m::DATA_FRAGMENT_MAX, rem);
+            rem -= chunk_len;
+            encode_plain_data_meta32(
+                proto, now_min, sid, base_seq + static_cast<uint32_t>(b), unack,
+                win, 0, pads[b].prefix_len, static_cast<uint16_t>(chunk_len),
+                pads[b].suffix_len, meta32);
+            if (!tcp_send_.seal_frame_inplace(
+                    hint, meta32, pads[b].prefix, pads[b].prefix_len, chunk_len,
+                    pads[b].suffix, pads[b].suffix_len, base_ptr + frame_off[b],
+                    frame_end)) {
+                close_link_locked_fd();
+                out_link_dead = true;
+                return false;
+            }
+        }
+        tcp_cork_filled_ = static_cast<size_t>(frame_end - base_ptr);
+        out_plain_bytes = n;
+        if (tcp_cork_filled_ >= kFlatCombineFlushCap || tcp_cork_depth_ == 0) {
+            const size_t flush_n = tcp_cork_filled_;
+            tcp_cork_filled_ = 0;
+            if (!write_all_fd(carrier_fd, base_ptr, flush_n)) {
+                close_link_locked_fd();
+                out_link_dead = true;
+                return false;
+            }
+            last_wire_activity_ns_.store(now_ns, std::memory_order_relaxed);
+        }
+        return true;
+    }
+#endif
+
     struct TcpCombineNode {
         const TcpSegmentSpec* specs{nullptr};
         size_t count{0};
@@ -3337,6 +3812,7 @@ private:
                         PeerKey peer;
                         uint8_t* ptr;
                         uint16_t len;
+                        const m::RefWireSlabHandle* slab_ref;
                     };
                     std::array<FlatPkt, kUdpIoBatchSize> pkts{};
                     std::array<sockaddr_storage, kUdpIoBatchSize> addrs{};
@@ -3344,8 +3820,189 @@ private:
                     std::array<struct mmsghdr, kUdpIoBatchSize> msgs{};
                     size_t pcnt = 0;
 
+#if KERLICO_HAS_LINUX_IO_URING
+                    if (!udp_tx_uring_probed_) {
+                        udp_tx_uring_probed_ = true;
+                        // Multiple threads take turns acting as the mutex-serialized
+                        // flat combiner under `udp_socket_send_mu_`, so disable
+                        // `IORING_SETUP_SINGLE_ISSUER` while keeping `COOP_TASKRUN`.
+                        (void)udp_tx_uring_.init(256, /*single_issuer=*/false);
+                    }
+#endif
+
                     auto flush_flat_linux = [&]() {
                         if (pcnt == 0) return;
+#if KERLICO_HAS_LINUX_IO_URING
+                        if (udp_tx_uring_.available()) {
+                            m::uring_abi::Cqe notif_cqe;
+                            while (udp_tx_uring_.pop_cqe(notif_cqe)) {
+                                if (m::UringZcSlabTable<64, 48>::is_zc_user_data(
+                                        notif_cqe.user_data)) {
+                                    (void)udp_zc_slabs_.on_cqe(notif_cqe);
+                                }
+                            }
+
+                            static constexpr uint64_t kNormTag =
+                                0x5554'0000'0000'0000ULL;
+                            static constexpr size_t kCmsgSp =
+                                CMSG_SPACE(sizeof(uint16_t));
+                            struct UringMsgDesc {
+                                size_t pkt_start{0};
+                                size_t pkt_run{0};
+                                uint64_t user_data{0};
+                                bool is_gso{false};
+                                bool is_zc{false};
+                                int32_t res{-EIO};
+                            };
+                            std::array<struct msghdr, kUdpIoBatchSize> uhdrs{};
+                            alignas(cmsghdr) uint8_t
+                                ucbufs[kUdpIoBatchSize][kCmsgSp]{};
+                            std::array<UringMsgDesc, kUdpIoBatchSize> udescs{};
+                            size_t ucnt = 0;
+                            size_t u_idx = 0;
+                            const bool try_gso = g_linux_udp_gso_ok.load(
+                                std::memory_order_relaxed);
+
+                            while (u_idx < pcnt) {
+                                const uint16_t gso_sz = pkts[u_idx].len;
+                                size_t run = 1;
+                                size_t total_b = gso_sz;
+                                if (try_gso && gso_sz >= 256) {
+                                    while (u_idx + run < pcnt && run < 44 &&
+                                           pkts[u_idx + run].peer ==
+                                               pkts[u_idx].peer &&
+                                           pkts[u_idx + run].len <= gso_sz &&
+                                           total_b + pkts[u_idx + run].len <=
+                                               61440) {
+                                        const uint16_t cl =
+                                            pkts[u_idx + run].len;
+                                        total_b += cl;
+                                        ++run;
+                                        if (cl < gso_sz) break;
+                                    }
+                                }
+
+                                socklen_t peer_len = 0;
+                                pkts[u_idx].peer.to_sockaddr(addrs[ucnt],
+                                                             peer_len);
+                                for (size_t k = 0; k < run; ++k) {
+                                    iovs[u_idx + k].iov_base =
+                                        pkts[u_idx + k].ptr;
+                                    iovs[u_idx + k].iov_len =
+                                        pkts[u_idx + k].len;
+                                }
+
+                                struct msghdr& mh = uhdrs[ucnt];
+                                mh.msg_name = &addrs[ucnt];
+                                mh.msg_namelen = peer_len;
+                                mh.msg_iov = &iovs[u_idx];
+                                mh.msg_iovlen = run;
+
+                                UringMsgDesc& d = udescs[ucnt];
+                                d.pkt_start = u_idx;
+                                d.pkt_run = run;
+                                d.is_gso = (run >= 2 && gso_sz >= 256);
+                                if (d.is_gso) {
+                                    mh.msg_control = ucbufs[ucnt];
+                                    mh.msg_controllen = kCmsgSp;
+                                    struct cmsghdr* cm = CMSG_FIRSTHDR(&mh);
+                                    cm->cmsg_level = SOL_UDP;
+                                    cm->cmsg_type = UDP_SEGMENT;
+                                    cm->cmsg_len = CMSG_LEN(sizeof(uint16_t));
+                                    std::memcpy(CMSG_DATA(cm), &gso_sz,
+                                                sizeof(uint16_t));
+                                }
+
+                                // Pin `RefWireSlabHandle`s for `IORING_OP_SENDMSG_ZC`
+                                // DMA zero-copy on >= 16 KiB super-datagrams!
+                                if (d.is_gso && total_b >= 16384 &&
+                                    udp_tx_uring_.sendmsg_zc_supported() &&
+                                    udp_zc_slabs_.has_free_slot()) {
+                                    m::RefWireSlabHandle pin[48];
+                                    for (size_t k = 0; k < run; ++k) {
+                                        pin[k] = *pkts[u_idx + k].slab_ref;
+                                    }
+                                    if (udp_zc_slabs_.acquire(pin, run,
+                                                              d.user_data)) {
+                                        d.is_zc = true;
+                                    }
+                                }
+                                if (!d.is_zc) {
+                                    d.user_data = kNormTag | ucnt;
+                                }
+                                (void)udp_tx_uring_.prep_sendmsg(
+                                    fd, &mh, send_flags(), d.user_data,
+                                    d.is_zc);
+                                ++ucnt;
+                                u_idx += run;
+                            }
+
+                            const bool ok_drain =
+                                udp_tx_uring_.submit_and_drain_matching(
+                                    ucnt,
+                                    [&](const m::uring_abi::Cqe& c) noexcept {
+                                        if (m::UringZcSlabTable<
+                                                64, 48>::is_zc_user_data(
+                                                c.user_data)) {
+                                            return udp_zc_slabs_.on_cqe(c);
+                                        }
+                                        return (c.user_data &
+                                                0xFFFF'0000'0000'0000ULL) ==
+                                               kNormTag;
+                                    },
+                                    [&](const m::uring_abi::Cqe& c) noexcept {
+                                        for (size_t m = 0; m < ucnt; ++m) {
+                                            if (udescs[m].user_data ==
+                                                c.user_data) {
+                                                udescs[m].res = c.res;
+                                                break;
+                                            }
+                                        }
+                                    },
+                                    [&](const m::uring_abi::Cqe&) noexcept {});
+
+                            if (ok_drain) {
+                                for (size_t m = 0; m < ucnt; ++m) {
+                                    const auto& d = udescs[m];
+                                    if (d.res >= 0) continue;
+                                    if (d.is_zc &&
+                                        (d.res == -EOPNOTSUPP ||
+                                         d.res == -ENOSYS ||
+                                         d.res == -EINVAL ||
+                                         d.res == -EBADR)) {
+                                        udp_tx_uring_.disable_sendmsg_zc();
+                                        if (::sendmsg(fd, &uhdrs[m],
+                                                      send_flags()) >= 0) {
+                                            continue;
+                                        }
+                                    }
+                                    if (d.is_gso &&
+                                        (d.res == -EIO || d.res == -EINVAL ||
+                                         d.res == -ENOPROTOOPT ||
+                                         d.res == -EMSGSIZE)) {
+                                        g_linux_udp_gso_ok.store(
+                                            false, std::memory_order_relaxed);
+                                        for (size_t k = 0; k < d.pkt_run; ++k) {
+                                            const auto& pk =
+                                                pkts[d.pkt_start + k];
+                                            sockaddr_storage fss{};
+                                            socklen_t flen = 0;
+                                            pk.peer.to_sockaddr(fss, flen);
+                                            (void)::sendto(
+                                                fd, pk.ptr, pk.len,
+                                                send_flags(),
+                                                reinterpret_cast<
+                                                    const sockaddr*>(&fss),
+                                                flen);
+                                        }
+                                    }
+                                }
+                                pcnt = 0;
+                                return;
+                            }
+                            udp_zc_slabs_.clear();
+                        }
+#endif
                         size_t idx = 0;
                         if (g_linux_udp_gso_ok.load(std::memory_order_relaxed)) {
                             while (idx < pcnt) {
@@ -3437,7 +4094,8 @@ private:
                         for (size_t i = 0; i < it->count; ++i) {
                             if (pcnt >= kUdpIoBatchSize) flush_flat_linux();
                             m::RefWireSlab* ws = it->slabs[i].get();
-                            pkts[pcnt] = FlatPkt{it->peer, ws->wire, ws->wire_len};
+                            pkts[pcnt] = FlatPkt{it->peer, ws->wire,
+                                                 ws->wire_len, &it->slabs[i]};
                             ++pcnt;
                         }
                     }
@@ -4175,6 +4833,149 @@ private:
         (void)nonces16;
     }
 
+#if defined(__linux__) && KERLICO_HAS_LINUX_IO_URING
+    // Batches N adopted UDP session `writev(target_fd)` calls + M outgoing ACK
+    // `sendmsg(carrier_fd)` calls into ONE single `io_uring_enter` transition!
+    void flush_uplinks_and_reactor_tx_uring(
+        m::LinuxIoUring& ring, MieruSession** raw_sessions,
+        size_t sess_cnt) noexcept {
+        if (!ring.available()) {
+            for (size_t i = 0; i < sess_cnt; ++i) {
+                raw_sessions[i]->flush_adopted_uplink(false);
+            }
+            flush_reactor_tx_queue();
+            return;
+        }
+
+        // Deduplicate & sort session pointers in global `std::less` total order
+        // so locking `rx_mu_` across the batch is 100% deadlock-free.
+        MieruSession* uniq[kUdpIoBatchSize];
+        size_t ucnt = 0;
+        for (size_t i = 0; i < sess_cnt && ucnt < kUdpIoBatchSize; ++i) {
+            if (raw_sessions[i] && !raw_sessions[i]->is_closed()) {
+                uniq[ucnt++] = raw_sessions[i];
+            }
+        }
+        std::sort(uniq, uniq + ucnt, std::less<MieruSession*>{});
+        ucnt = static_cast<size_t>(std::unique(uniq, uniq + ucnt) - uniq);
+
+        if (ucnt + reactor_tx_count_ <= 1) {
+            for (size_t i = 0; i < ucnt; ++i) {
+                uniq[i]->flush_adopted_uplink(false);
+            }
+            flush_reactor_tx_queue();
+            return;
+        }
+
+        static constexpr uint64_t kUpTag = 0x5550'0000'0000'0000ULL;
+        static constexpr uint64_t kAckTag = 0x414B'0000'0000'0000ULL;
+
+        std::unique_lock<std::mutex> rx_locks[kUdpIoBatchSize];
+        struct iovec up_iovs[kUdpIoBatchSize][2];
+        int32_t up_res[kUdpIoBatchSize];
+        bool up_submitted[kUdpIoBatchSize]{};
+        size_t total_sqes = 0;
+
+        for (size_t i = 0; i < ucnt; ++i) {
+            rx_locks[i] =
+                std::unique_lock<std::mutex>(uniq[i]->rx_mutex_for_batch());
+            uint32_t iovcnt = 0;
+            const int afd =
+                uniq[i]->prepare_adopted_uplink_uring_rx_locked(up_iovs[i],
+                                                                iovcnt);
+            if (afd >= 0 && iovcnt > 0 &&
+                ring.prep_writev(afd, up_iovs[i], iovcnt, kUpTag | i)) {
+                up_submitted[i] = true;
+                up_res[i] = -EIO;
+                ++total_sqes;
+            }
+        }
+
+        const size_t ack_cnt = reactor_tx_count_;
+        const int cfd = fd_.load(std::memory_order_acquire);
+        std::array<sockaddr_storage, kUdpIoBatchSize> ack_addrs{};
+        std::array<struct iovec, kUdpIoBatchSize> ack_iovs{};
+        std::array<struct msghdr, kUdpIoBatchSize> ack_hdrs{};
+        std::unique_lock<std::mutex> udp_tx_lock;
+        if (ack_cnt > 0) {
+            reactor_tx_count_ = 0;
+            if (cfd >= 0) {
+                materialize_deferred_reactor_acks(ack_cnt);
+                udp_tx_lock =
+                    std::unique_lock<std::mutex>(udp_socket_send_mu_);
+                for (size_t a = 0; a < ack_cnt; ++a) {
+                    ack_iovs[a].iov_base =
+                        reactor_tx_slab_.data() + a * kReactorTxSlotBytes;
+                    ack_iovs[a].iov_len = reactor_tx_meta_[a].len;
+                    if (role_ == Role::Client) {
+                        if (ring.prep_send(cfd, ack_iovs[a].iov_base,
+                                           static_cast<uint32_t>(
+                                               ack_iovs[a].iov_len),
+                                           send_flags(), kAckTag | a)) {
+                            ++total_sqes;
+                        }
+                    } else {
+                        socklen_t alen = 0;
+                        reactor_tx_meta_[a].peer.to_sockaddr(ack_addrs[a],
+                                                             alen);
+                        ack_hdrs[a].msg_name = &ack_addrs[a];
+                        ack_hdrs[a].msg_namelen = alen;
+                        ack_hdrs[a].msg_iov = &ack_iovs[a];
+                        ack_hdrs[a].msg_iovlen = 1;
+                        if (ring.prep_sendmsg(cfd, &ack_hdrs[a], send_flags(),
+                                              kAckTag | a, false)) {
+                            ++total_sqes;
+                        }
+                    }
+                }
+            } else {
+                for (size_t a = 0; a < ack_cnt; ++a) {
+                    reactor_tx_meta_[a].deferred_ack = false;
+                    reactor_tx_meta_[a].ack_sess.reset();
+                }
+            }
+        }
+
+        if (total_sqes > 0) {
+            (void)ring.submit_and_drain_matching(
+                total_sqes,
+                [&](const m::uring_abi::Cqe& c) noexcept {
+                    const uint64_t hi = c.user_data & 0xFFFF'0000'0000'0000ULL;
+                    return hi == kUpTag || hi == kAckTag;
+                },
+                [&](const m::uring_abi::Cqe& c) noexcept {
+                    if ((c.user_data & 0xFFFF'0000'0000'0000ULL) == kUpTag) {
+                        const size_t idx =
+                            static_cast<size_t>(c.user_data & 0xFFu);
+                        if (idx < ucnt) up_res[idx] = c.res;
+                    }
+                },
+                [&](const m::uring_abi::Cqe&) noexcept {});
+        }
+        if (udp_tx_lock.owns_lock()) udp_tx_lock.unlock();
+
+        bool win_updates[kUdpIoBatchSize]{};
+        AdoptedTargetCallbacks close_cbs[kUdpIoBatchSize]{};
+        for (size_t i = 0; i < ucnt; ++i) {
+            if (up_submitted[i]) {
+                uniq[i]->commit_adopted_uplink_uring_rx_locked(
+                    up_res[i], win_updates[i], close_cbs[i]);
+            }
+            rx_locks[i].unlock();
+        }
+        for (size_t i = 0; i < ucnt; ++i) {
+            if (win_updates[i]) (void)uniq[i]->send_ack();
+            if (close_cbs[i].on_session_closed) {
+                close_cbs[i].on_session_closed(close_cbs[i].shard,
+                                               close_cbs[i].entry_id);
+            }
+        }
+        if (reactor_tx_count_ > 0) {
+            flush_reactor_tx_queue();
+        }
+    }
+#endif
+
     void flush_reactor_tx_queue() noexcept {
         if (reactor_tx_count_ == 0) return;
         const size_t cnt_sz = reactor_tx_count_;
@@ -4657,6 +5458,10 @@ private:
         static constexpr size_t kMaxUdpSubPkts = 384;
         static constexpr size_t kGroCmsgSpace = CMSG_SPACE(sizeof(uint16_t));
         static constexpr size_t kMaxConsecutiveUdpDrains = 8;
+#if KERLICO_HAS_LINUX_IO_URING
+        m::LinuxIoUring rx_uring;
+        (void)rx_uring.init(128);
+#endif
         m::AlignedRawBuf rx_slab{kLinuxGroMsgs * kLinuxGroSlotBytes};
         m::AlignedRawBuf rx_cmsgs{kLinuxGroMsgs * kGroCmsgSpace};
         std::array<sockaddr_storage, kLinuxGroMsgs> rx_addrs{};
@@ -5100,14 +5905,38 @@ private:
 
                 // Coalesce reader/uplink wakeups & ACKs across all dirty sessions!
                 const int64_t flush_ns = steady_now_ns();
+#if defined(__linux__) && KERLICO_HAS_LINUX_IO_URING
+                m::SmallVec<std::shared_ptr<MieruSession>, 32> imm_uring_uplinks;
+                MieruSession* imm_uring_raw[kUdpIoBatchSize];
+                size_t imm_uring_cnt = 0;
+#endif
                 for (auto& s : batch_dirty) {
                     s->batch_dirty_flag = false;
                     bool defer_up = false;
+#if defined(__linux__) && KERLICO_HAS_LINUX_IO_URING
+                    bool ready_up = false;
+                    const bool want_batch_up =
+                        rx_uring.available() &&
+                        imm_uring_cnt < kUdpIoBatchSize;
+                    if (s->flush_batch_ack(
+                            flush_ns, defer_up,
+                            want_batch_up ? &ready_up : nullptr) &&
+                        !s->in_reactor_delack_list) {
+                        s->in_reactor_delack_list = true;
+                        pending_delack.push_back(s);
+                    }
+                    if (ready_up) {
+                        imm_uring_raw[imm_uring_cnt++] = s.get();
+                        imm_uring_uplinks.push_back(std::move(s));
+                        continue;
+                    }
+#else
                     if (s->flush_batch_ack(flush_ns, defer_up) &&
                         !s->in_reactor_delack_list) {
                         s->in_reactor_delack_list = true;
                         pending_delack.push_back(s);
                     }
+#endif
                     if (defer_up && !s->in_reactor_uplink_coalesce) {
                         s->in_reactor_uplink_coalesce = true;
                         s->uplink_coalesce_deadline_ns =
@@ -5116,13 +5945,27 @@ private:
                     }
                 }
                 batch_dirty.clear();
+#if defined(__linux__) && KERLICO_HAS_LINUX_IO_URING
+                if (imm_uring_cnt > 0) {
+                    flush_uplinks_and_reactor_tx_uring(rx_uring, imm_uring_raw,
+                                                       imm_uring_cnt);
+                } else {
+                    flush_reactor_tx_queue();
+                }
+#else
                 flush_reactor_tx_queue();
+#endif
             }
 
-            // 1a. Adaptive 250us / 32KiB UDP uplink `::writev` micro-coalesce sweep.
+            // 1a. Adaptive 1ms / 64KiB UDP uplink `::writev` micro-coalesce sweep.
             if (!pending_uplink_coalesce.empty()) {
                 const int64_t check_ns = steady_now_ns();
                 size_t wi = 0;
+#if defined(__linux__) && KERLICO_HAS_LINUX_IO_URING
+                m::SmallVec<std::shared_ptr<MieruSession>, 32> due_uplinks;
+                MieruSession* due_raw[kUdpIoBatchSize];
+                size_t due_cnt = 0;
+#endif
                 for (size_t ri = 0; ri < pending_uplink_coalesce.size(); ++ri) {
                     auto& s = pending_uplink_coalesce[ri];
                     if (s->is_closed() || !s->in_reactor_uplink_coalesce) {
@@ -5132,6 +5975,14 @@ private:
                     if (check_ns >= s->uplink_coalesce_deadline_ns ||
                         !s->should_defer_adopted_udp_uplink(true)) {
                         s->in_reactor_uplink_coalesce = false;
+#if defined(__linux__) && KERLICO_HAS_LINUX_IO_URING
+                        if (rx_uring.available() &&
+                            due_cnt < kUdpIoBatchSize) {
+                            due_raw[due_cnt++] = s.get();
+                            due_uplinks.push_back(std::move(s));
+                            continue;
+                        }
+#endif
                         s->flush_adopted_uplink(false);
                         continue;
                     }
@@ -5139,7 +5990,16 @@ private:
                     ++wi;
                 }
                 pending_uplink_coalesce.resize_truncate(wi);
+#if defined(__linux__) && KERLICO_HAS_LINUX_IO_URING
+                if (due_cnt > 0) {
+                    flush_uplinks_and_reactor_tx_uring(rx_uring, due_raw,
+                                                       due_cnt);
+                } else {
+                    flush_reactor_tx_queue();
+                }
+#else
                 flush_reactor_tx_queue();
+#endif
             }
 
             // 1b. Zero-lock reactor-local delayed-ACK sweep (0 `sessions_mutex_` /
@@ -5282,6 +6142,11 @@ private:
     bool udp_combiner_busy_{false};
     std::atomic<bool> udp_tx_fatal_{false};
     std::mutex udp_socket_send_mu_;
+#if defined(__linux__) && KERLICO_HAS_LINUX_IO_URING
+    m::LinuxIoUring udp_tx_uring_;
+    m::UringZcSlabTable<64, 48> udp_zc_slabs_;
+    bool udp_tx_uring_probed_{false};
+#endif
 
     // UDP Reactor pre-allocated zero-alloc TX slab (reactor-thread-only)
     m::AlignedRawBuf reactor_tx_slab_;
@@ -5489,8 +6354,10 @@ bool MieruSession::send_ack() {
     return emit_segment(proto, seq, 0, nullptr, 0, false);
 }
 
-bool MieruSession::flush_batch_ack(int64_t now_ns, bool& out_deferred_uplink) {
+bool MieruSession::flush_batch_ack(int64_t now_ns, bool& out_deferred_uplink,
+                                   bool* out_ready_uplink) {
     out_deferred_uplink = false;
+    if (out_ready_uplink) *out_ready_uplink = false;
     if (is_tcp_ || is_closed()) return false;
     if (rx_pending_batch_notify_.exchange(false, std::memory_order_relaxed)) {
         if (has_adopted_target_.load(std::memory_order_acquire)) {
@@ -5506,7 +6373,11 @@ bool MieruSession::flush_batch_ack(int64_t now_ns, bool& out_deferred_uplink) {
                 out_deferred_uplink = true;
             } else {
                 in_reactor_uplink_coalesce = false;
-                flush_adopted_uplink(false);
+                if (out_ready_uplink) {
+                    *out_ready_uplink = true;
+                } else {
+                    flush_adopted_uplink(false);
+                }
             }
         } else {
             rx_cv_.notify_one();
@@ -6624,6 +7495,9 @@ public:
 #if defined(__APPLE__) || defined(__FreeBSD__)
         return kq_fd_ >= 0;
 #elif defined(__linux__)
+#if KERLICO_HAS_LINUX_IO_URING
+        if (use_uring_.load(std::memory_order_acquire)) return true;
+#endif
         return ep_fd_ >= 0;
 #else
         return true;
@@ -6718,6 +7592,12 @@ public:
         if (th.joinable()) {
             th.join();
         }
+#if defined(__linux__) && KERLICO_HAS_LINUX_IO_URING
+        // Close `ring_fd_` immediately after `thread_` joins so `close_entry`
+        // below never pushes `POLL_REMOVE` SQEs from a non-issuer thread.
+        uring_.shutdown();
+        use_uring_.store(false, std::memory_order_release);
+#endif
 
         std::vector<std::unique_ptr<Entry>> rem_in;
         {
@@ -6777,6 +7657,14 @@ private:
         bool read_enabled{false};
         bool write_enabled{false};
         bool initial_need_write{false};
+#if defined(__linux__) && KERLICO_HAS_LINUX_IO_URING
+        uint16_t uring_gen{1};
+        bool uring_read_armed{false};
+        bool uring_write_armed{false};
+        bool in_uring_read_batch{false};
+        uint64_t uring_read_ud{0};
+        uint64_t uring_write_ud{0};
+#endif
     };
 
     struct PendingOp {
@@ -6823,6 +7711,56 @@ private:
         }
     }
 
+#if defined(__linux__) && KERLICO_HAS_LINUX_IO_URING
+    static constexpr uint64_t kUringTagShift = 61;
+    static constexpr uint64_t kUringGenShift = 48;
+    static constexpr uint64_t kUringIdMask = (1ULL << 48) - 1ULL;
+    static constexpr uint64_t kUringWakeTag = 0ULL;
+    static constexpr uint64_t kUringPollReadKind = 1ULL;
+    static constexpr uint64_t kUringPollWriteKind = 2ULL;
+    static constexpr uint64_t kUringCancelIgnoreTag = (3ULL << kUringTagShift);
+    static constexpr uint64_t kUringUdpRecvTag = (4ULL << kUringTagShift);
+
+    static uint64_t make_uring_poll_ud(uint64_t kind, uint16_t gen,
+                                       uint64_t id) noexcept {
+        return (kind << kUringTagShift) |
+               (static_cast<uint64_t>(gen & 0x1FFFu) << kUringGenShift) |
+               (id & kUringIdMask);
+    }
+
+    void sync_uring_entry_polls(Entry& e) noexcept {
+        if (e.fd < 0) return;
+        if (e.read_enabled && !e.uring_read_armed) {
+            e.uring_read_ud =
+                make_uring_poll_ud(kUringPollReadKind, e.uring_gen, e.id);
+            if (uring_.prep_poll_add(e.fd, POLLIN | POLLHUP | POLLERR,
+                                     e.uring_read_ud)) {
+                e.uring_read_armed = true;
+            }
+        } else if (!e.read_enabled && e.uring_read_armed) {
+            (void)uring_.prep_poll_remove(e.uring_read_ud,
+                                          kUringCancelIgnoreTag);
+            e.uring_read_armed = false;
+            ++e.uring_gen;
+            if ((e.uring_gen & 0x1FFFu) == 0) e.uring_gen = 1;
+        }
+
+        if (e.write_enabled && !e.uring_write_armed) {
+            e.uring_write_ud =
+                make_uring_poll_ud(kUringPollWriteKind, e.uring_gen, e.id);
+            if (uring_.prep_poll_add(e.fd, POLLOUT, e.uring_write_ud)) {
+                e.uring_write_armed = true;
+            }
+        } else if (!e.write_enabled && e.uring_write_armed) {
+            (void)uring_.prep_poll_remove(e.uring_write_ud,
+                                          kUringCancelIgnoreTag);
+            e.uring_write_armed = false;
+            ++e.uring_gen;
+            if ((e.uring_gen & 0x1FFFu) == 0) e.uring_gen = 1;
+        }
+    }
+#endif
+
     void register_entry_events(Entry& e, bool want_read, bool want_write) noexcept {
         if (e.fd < 0) return;
 #if defined(__APPLE__) || defined(__FreeBSD__)
@@ -6837,12 +7775,18 @@ private:
         e.read_enabled = want_read;
         e.write_enabled = want_write;
 #elif defined(__linux__)
+        e.read_enabled = want_read;
+        e.write_enabled = want_write;
+#if KERLICO_HAS_LINUX_IO_URING
+        if (use_uring_.load(std::memory_order_relaxed)) {
+            sync_uring_entry_polls(e);
+            return;
+        }
+#endif
         struct epoll_event ev{};
         ev.events = (want_read ? EPOLLIN : 0u) | (want_write ? EPOLLOUT : 0u);
         ev.data.u64 = e.id;
         (void)::epoll_ctl(ep_fd_, EPOLL_CTL_ADD, e.fd, &ev);
-        e.read_enabled = want_read;
-        e.write_enabled = want_write;
 #else
         e.read_enabled = want_read;
         e.write_enabled = want_write;
@@ -6871,6 +7815,12 @@ private:
 #elif defined(__linux__)
         e.read_enabled = want_read;
         e.write_enabled = want_write;
+#if KERLICO_HAS_LINUX_IO_URING
+        if (use_uring_.load(std::memory_order_relaxed)) {
+            sync_uring_entry_polls(e);
+            return;
+        }
+#endif
         struct epoll_event ev{};
         ev.events = (want_read ? EPOLLIN : 0u) | (want_write ? EPOLLOUT : 0u);
         ev.data.u64 = e.id;
@@ -6889,7 +7839,28 @@ private:
         EV_SET(&kev[1], static_cast<uintptr_t>(e.fd), EVFILT_WRITE, EV_DELETE, 0, 0, nullptr);
         (void)::kevent(kq_fd_, kev, 2, nullptr, 0, nullptr);
 #elif defined(__linux__)
-        (void)::epoll_ctl(ep_fd_, EPOLL_CTL_DEL, e.fd, nullptr);
+#if KERLICO_HAS_LINUX_IO_URING
+        if (use_uring_.load(std::memory_order_relaxed)) {
+            if (e.uring_read_armed) {
+                (void)uring_.prep_poll_remove(e.uring_read_ud,
+                                              kUringCancelIgnoreTag);
+                e.uring_read_armed = false;
+            }
+            if (e.uring_write_armed) {
+                (void)uring_.prep_poll_remove(e.uring_write_ud,
+                                              kUringCancelIgnoreTag);
+                e.uring_write_armed = false;
+            }
+            ++e.uring_gen;
+            if ((e.uring_gen & 0x1FFFu) == 0) e.uring_gen = 1;
+            e.read_enabled = false;
+            e.write_enabled = false;
+            return;
+        }
+#endif
+        if (ep_fd_ >= 0) {
+            (void)::epoll_ctl(ep_fd_, EPOLL_CTL_DEL, e.fd, nullptr);
+        }
 #endif
         e.read_enabled = false;
         e.write_enabled = false;
@@ -7098,6 +8069,204 @@ private:
         }
     }
 
+#if defined(__linux__) && KERLICO_HAS_LINUX_IO_URING
+    void service_uring_readable_batch(const uint64_t* ids, size_t count,
+                                      m::AlignedRawBuf& io_buf,
+                                      m::AlignedRawBuf& udp_batch_slab,
+                                      CorkList& corked_links) {
+        if (count == 0) return;
+        if (count == 1) {
+            service_readable(ids[0], io_buf, &corked_links);
+            if (auto* f = entries_.find(ids[0]); f && *f) {
+                sync_uring_entry_polls(**f);
+            }
+            return;
+        }
+
+        // Partition ready streams into TCP-carrier (grouped by MieruLink) and
+        // UDP-carrier (harvested via batched `IORING_OP_RECV`).
+        struct TcpGroup {
+            std::shared_ptr<MieruLink> link;
+            m::SmallVec<MieruLink::TcpDownlinkUringItem, 16> items;
+        };
+        m::SmallVec<TcpGroup, 4> tcp_groups;
+        m::SmallVec<uint64_t, 32> udp_ids;
+
+        for (size_t i = 0; i < count; ++i) {
+            auto* found = entries_.find(ids[i]);
+            if (!found || !*found) continue;
+            Entry& e = **found;
+            if (!e.sess || e.sess->is_closed() || e.sess->is_aborted()) {
+                close_entry(ids[i], false);
+                continue;
+            }
+            if (e.sess->is_tcp()) {
+                auto lk = e.sess->carrier_link();
+                if (!lk || !lk->is_alive()) {
+                    close_entry(ids[i], false);
+                    continue;
+                }
+                size_t g_idx = SIZE_MAX;
+                for (size_t g = 0; g < tcp_groups.size(); ++g) {
+                    if (tcp_groups[g].link.get() == lk.get()) {
+                        g_idx = g;
+                        break;
+                    }
+                }
+                if (g_idx == SIZE_MAX) {
+                    g_idx = tcp_groups.size();
+                    auto& ng = tcp_groups.emplace_back();
+                    ng.link = std::move(lk);
+                }
+                tcp_groups[g_idx].items.push_back(
+                    MieruLink::TcpDownlinkUringItem{
+                        ids[i], e.fd, e.sess.get(), 0, false, false});
+            } else {
+                udp_ids.push_back(ids[i]);
+            }
+        }
+
+        // 1. Service TCP-carrier groups: >= 2 streams on the same MieruLink
+        //    read all target sockets in ONE `io_uring_enter`!
+        for (size_t g = 0; g < tcp_groups.size(); ++g) {
+            auto& grp = tcp_groups[g];
+            if (grp.items.size() == 1) {
+                const uint64_t eid = grp.items[0].entry_id;
+                service_readable(eid, io_buf, &corked_links);
+                if (auto* f = entries_.find(eid); f && *f) {
+                    sync_uring_entry_polls(**f);
+                }
+                continue;
+            }
+            grp.link->recv_and_seal_tcp_downlink_uring_batch(
+                uring_, grp.items.data(), grp.items.size());
+            const int64_t now_ns = steady_now_ns();
+            for (const auto& it : grp.items) {
+                if (!it.ok) {
+                    close_entry(it.entry_id, false);
+                    continue;
+                }
+                if (it.n_plain > 0) {
+                    if (auto* f = entries_.find(it.entry_id); f && *f) {
+                        (*f)->last_activity_ns->store(
+                            now_ns, std::memory_order_relaxed);
+                        credit_traffic_downlink(
+                            (*f)->counters, static_cast<size_t>(it.n_plain));
+                        sync_uring_entry_polls(**f);
+                    }
+                } else if (it.got_eagain) {
+                    if (auto* f = entries_.find(it.entry_id); f && *f) {
+                        sync_uring_entry_polls(**f);
+                    }
+                } else {
+                    close_entry(it.entry_id, /*clean_down_eof=*/true);
+                }
+            }
+        }
+
+        // 2. Service UDP-carrier ready streams in 16-socket `IORING_OP_RECV` batches!
+        if (udp_ids.size() == 1) {
+            service_readable(udp_ids[0], io_buf, &corked_links);
+            if (auto* f = entries_.find(udp_ids[0]); f && *f) {
+                sync_uring_entry_polls(**f);
+            }
+        } else if (udp_ids.size() > 1) {
+            static constexpr size_t kUdpBatchSlots = 16;
+            static constexpr size_t kUdpSlotBytes = 65536;
+            udp_batch_slab.ensure_capacity(kUdpBatchSlots * kUdpSlotBytes);
+
+            size_t pos = 0;
+            while (pos < udp_ids.size()) {
+                const size_t chunk =
+                    std::min<size_t>(kUdpBatchSlots, udp_ids.size() - pos);
+                uint64_t slot_id[kUdpBatchSlots];
+                int32_t slot_res[kUdpBatchSlots];
+                size_t queued = 0;
+
+                for (size_t s = 0; s < chunk; ++s) {
+                    const uint64_t uid = udp_ids[pos + s];
+                    auto* f = entries_.find(uid);
+                    if (!f || !*f) continue;
+                    Entry& e = **f;
+                    int64_t retry_ns = 0;
+                    bool budget_fatal = false;
+                    const size_t budget = e.sess->query_downlink_budget_bytes(
+                        retry_ns, budget_fatal);
+                    if (budget_fatal) {
+                        close_entry(uid, false);
+                        continue;
+                    }
+                    if (budget == 0) {
+                        update_entry_events(e, false, e.write_enabled);
+                        resume_timers_.schedule(
+                            uid, steady_now_ns() +
+                                     std::max<int64_t>(200'000LL, retry_ns));
+                        continue;
+                    }
+                    const uint32_t ask =
+                        static_cast<uint32_t>(std::min(kUdpSlotBytes, budget));
+                    uint8_t* dst =
+                        udp_batch_slab.data() + queued * kUdpSlotBytes;
+                    if (uring_.prep_recv(e.fd, dst, ask, 0,
+                                         kUringUdpRecvTag | queued)) {
+                        slot_id[queued] = uid;
+                        slot_res[queued] = -EIO;
+                        ++queued;
+                    }
+                }
+
+                if (queued > 0) {
+                    (void)uring_.submit_and_drain_matching(
+                        queued,
+                        [&](const m::uring_abi::Cqe& c) noexcept {
+                            return (c.user_data & (7ULL << kUringTagShift)) ==
+                                   kUringUdpRecvTag;
+                        },
+                        [&](const m::uring_abi::Cqe& c) noexcept {
+                            const size_t idx =
+                                static_cast<size_t>(c.user_data & 0xFFu);
+                            if (idx < queued) slot_res[idx] = c.res;
+                        },
+                        [&](const m::uring_abi::Cqe& c) noexcept {
+                            MieruLink::defer_shard_cqe(c);
+                        });
+
+                    const int64_t now_ns = steady_now_ns();
+                    for (size_t q = 0; q < queued; ++q) {
+                        const uint64_t uid = slot_id[q];
+                        const int32_t r = slot_res[q];
+                        auto* f = entries_.find(uid);
+                        if (!f || !*f) continue;
+                        Entry& e = **f;
+                        if (r > 0) {
+                            e.last_activity_ns->store(
+                                now_ns, std::memory_order_relaxed);
+                            const uint8_t* src =
+                                udp_batch_slab.data() + q * kUdpSlotBytes;
+                            if (!e.sess->write_app_nonblocking(
+                                    src, static_cast<size_t>(r))) {
+                                close_entry(uid, false);
+                                continue;
+                            }
+                            credit_traffic_downlink(e.counters,
+                                                    static_cast<size_t>(r));
+                            sync_uring_entry_polls(e);
+                        } else if (r == 0) {
+                            close_entry(uid, /*clean_down_eof=*/true);
+                        } else if (r == -EAGAIN || r == -EWOULDBLOCK ||
+                                   r == -EINTR) {
+                            sync_uring_entry_polls(e);
+                        } else {
+                            close_entry(uid, false);
+                        }
+                    }
+                }
+                pos += chunk;
+            }
+        }
+    }
+#endif
+
     void run_loop() {
         m::AlignedRawBuf io_buf{131072};
         CorkList corked_links;
@@ -7113,6 +8282,26 @@ private:
         std::array<struct kevent, 64> events{};
 #elif defined(__linux__)
         std::array<struct epoll_event, 64> events{};
+#if KERLICO_HAS_LINUX_IO_URING
+        // Initialize `uring_` ON the dedicated shard worker thread so Linux 6.0+
+        // `IORING_SETUP_SINGLE_ISSUER` binds `ctx->submitter_task = current`.
+        if (wake_pipe_[0] >= 0 && uring_.init(256, /*single_issuer=*/true)) {
+            use_uring_.store(true, std::memory_order_release);
+            if (ep_fd_ >= 0) {
+                ::close(ep_fd_);
+                ep_fd_ = -1;
+            }
+            (void)uring_.prep_poll_add(wake_pipe_[0], POLLIN, kUringWakeTag);
+        }
+        m::AlignedRawBuf uring_udp_slab;
+        m::SmallVec<m::uring_abi::Cqe, 32> deferred_cqes;
+        MieruLink::tls_deferred_shard_cqes_ = &deferred_cqes;
+        struct DeferredTlsGuard {
+            ~DeferredTlsGuard() {
+                MieruLink::tls_deferred_shard_cqes_ = nullptr;
+            }
+        } deferred_guard;
+#endif
 #else
         std::vector<struct pollfd> pfds;
         std::vector<uint64_t> pfd_ids;
@@ -7164,34 +8353,112 @@ private:
             }
             flush_corked();
 #elif defined(__linux__)
-            int timeout_ms = -1;
-            if (wait_ns == 0) {
-                timeout_ms = 0;
-            } else if (wait_ns > 0) {
-                timeout_ms = static_cast<int>(
-                    std::max<int64_t>(1, (wait_ns + 999'999LL) / 1'000'000LL));
-            }
-            const int nev = ::epoll_wait(
-                ep_fd_, events.data(), static_cast<int>(events.size()), timeout_ms);
-            if (nev < 0) {
-                if (errno == EINTR) continue;
-                break;
-            }
-            for (int i = 0; i < nev; ++i) {
-                const auto& ev = events[static_cast<size_t>(i)];
-                if (ev.data.u64 == 0) {
-                    drain_wake();
-                    continue;
+#if KERLICO_HAS_LINUX_IO_URING
+            if (use_uring_.load(std::memory_order_relaxed)) {
+                if (!deferred_cqes.empty()) {
+                    wait_ns = 0;
                 }
-                const uint64_t id = ev.data.u64;
-                if ((ev.events & EPOLLOUT) != 0) {
-                    service_writable(id);
+                const int urc = uring_.submit_and_wait_ns(wait_ns);
+                if (urc < 0 && errno != ETIME && errno != EINTR) {
+                    break;
                 }
-                if ((ev.events & (EPOLLIN | EPOLLHUP | EPOLLERR)) != 0) {
-                    service_readable(id, io_buf, &corked_links);
+                m::SmallVec<uint64_t, 64> ready_reads;
+                m::SmallVec<uint64_t, 32> ready_writes;
+
+                auto classify_cqe = [&](const m::uring_abi::Cqe& c) noexcept {
+                    if (c.user_data == kUringWakeTag) {
+                        drain_wake();
+                        if (wake_pipe_[0] >= 0) {
+                            (void)uring_.prep_poll_add(wake_pipe_[0], POLLIN,
+                                                       kUringWakeTag);
+                        }
+                        return;
+                    }
+                    const uint64_t kind = c.user_data >> kUringTagShift;
+                    if (kind != kUringPollReadKind &&
+                        kind != kUringPollWriteKind) {
+                        return;
+                    }
+                    const uint64_t id = c.user_data & kUringIdMask;
+                    const uint16_t gen = static_cast<uint16_t>(
+                        (c.user_data >> kUringGenShift) & 0x1FFFu);
+                    auto* found = entries_.find(id);
+                    if (!found || !*found) return;
+                    Entry& e = **found;
+                    if ((e.uring_gen & 0x1FFFu) != gen) return;
+                    if (kind == kUringPollReadKind) {
+                        e.uring_read_armed = false;
+                        if (c.res >= 0 && e.read_enabled &&
+                            !e.in_uring_read_batch) {
+                            e.in_uring_read_batch = true;
+                            ready_reads.push_back(id);
+                        }
+                    } else {
+                        e.uring_write_armed = false;
+                        if (c.res >= 0 && e.write_enabled) {
+                            ready_writes.push_back(id);
+                        }
+                    }
+                };
+
+                for (const auto& dc : deferred_cqes) classify_cqe(dc);
+                deferred_cqes.clear();
+
+                m::uring_abi::Cqe cqe;
+                while (uring_.pop_cqe(cqe)) {
+                    classify_cqe(cqe);
                 }
+
+                for (uint64_t rid : ready_reads) {
+                    if (auto* f = entries_.find(rid); f && *f) {
+                        (*f)->in_uring_read_batch = false;
+                    }
+                }
+
+                for (uint64_t wid : ready_writes) {
+                    service_writable(wid);
+                    if (auto* f = entries_.find(wid); f && *f) {
+                        sync_uring_entry_polls(**f);
+                    }
+                }
+                if (!ready_reads.empty()) {
+                    service_uring_readable_batch(
+                        ready_reads.data(), ready_reads.size(), io_buf,
+                        uring_udp_slab, corked_links);
+                }
+                flush_corked();
+            } else
+#endif
+            {
+                int timeout_ms = -1;
+                if (wait_ns == 0) {
+                    timeout_ms = 0;
+                } else if (wait_ns > 0) {
+                    timeout_ms = static_cast<int>(
+                        std::max<int64_t>(1, (wait_ns + 999'999LL) / 1'000'000LL));
+                }
+                const int nev = ::epoll_wait(
+                    ep_fd_, events.data(), static_cast<int>(events.size()), timeout_ms);
+                if (nev < 0) {
+                    if (errno == EINTR) continue;
+                    break;
+                }
+                for (int i = 0; i < nev; ++i) {
+                    const auto& ev = events[static_cast<size_t>(i)];
+                    if (ev.data.u64 == 0) {
+                        drain_wake();
+                        continue;
+                    }
+                    const uint64_t id = ev.data.u64;
+                    if ((ev.events & EPOLLOUT) != 0) {
+                        service_writable(id);
+                    }
+                    if ((ev.events & (EPOLLIN | EPOLLHUP | EPOLLERR)) != 0) {
+                        service_readable(id, io_buf, &corked_links);
+                    }
+                }
+                flush_corked();
             }
-            flush_corked();
 #else
             pfds.clear();
             pfd_ids.clear();
@@ -7261,6 +8528,10 @@ private:
     int kq_fd_{-1};
 #elif defined(__linux__)
     int ep_fd_{-1};
+#if KERLICO_HAS_LINUX_IO_URING
+    m::LinuxIoUring uring_;
+    std::atomic<bool> use_uring_{false};
+#endif
 #endif
     int wake_pipe_[2]{-1, -1};
     std::mutex wake_mu_;
