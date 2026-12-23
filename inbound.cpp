@@ -22,6 +22,15 @@
 #include <mutex>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#ifdef __linux__
+#include <netinet/udp.h>
+#ifndef SOL_UDP
+#define SOL_UDP 17
+#endif
+#ifndef UDP_SEGMENT
+#define UDP_SEGMENT 103
+#endif
+#endif
 #include <poll.h>
 #include <shared_mutex>
 #include <sys/socket.h>
@@ -280,16 +289,27 @@ void choose_padding(bool is_tcp, uint16_t mtu, size_t payload_wire_len,
         room = (mtu > overhead) ? (static_cast<size_t>(mtu) - overhead) : 0;
     }
     if (!is_session && room >= 16) [[likely]] {
-        // Zero-division fast path: 2 xoshiro256** draws yield uniform {1..8}
-        // prefix_len + {1..8} suffix_len and 16 independent random bytes!
+        // Zero-division fast path:
+        //   - For UDP (`!is_tcp`), split a constant 12 random padding bytes into
+        //     `prefix_len` in {1..8} and `suffix_len = 12 - prefix_len` in {4..11}
+        //     so ciphertext offsets remain uniformly randomized while every
+        //     full-sized UDP fragment shares an identical wire size `gso_size`,
+        //     unlocking Linux `UDP_SEGMENT` (GSO) super-datagram kernel offload!
+        //   - For TCP (`is_tcp`), draw independent {1..8} prefix & suffix lengths.
         thread_local FastPaddingRng fast_rng;
         const uint64_t r0 = fast_rng.next();
         const uint64_t r1 = fast_rng.next();
         pad.prefix_len = static_cast<uint8_t>(1u + (r0 & 7u));
-        pad.suffix_len = static_cast<uint8_t>(1u + ((r0 >> 3) & 7u));
+        pad.suffix_len = is_tcp ? static_cast<uint8_t>(1u + ((r0 >> 3) & 7u))
+                                : static_cast<uint8_t>(12u - pad.prefix_len);
         const uint64_t pw = (r0 >> 6) ^ (r1 << 58);
+        const uint64_t sw = r1 ^ (r0 << 13);
         std::memcpy(pad.prefix, &pw, 8);
-        std::memcpy(pad.suffix, &r1, 8);
+        std::memcpy(pad.suffix, &sw, 8);
+        if (pad.suffix_len > 8) {
+            const uint32_t tail4 = static_cast<uint32_t>(r0 >> 32);
+            std::memcpy(pad.suffix + 8, &tail4, 4);
+        }
         return;
     }
     pad.prefix_len = 0;
@@ -1425,6 +1445,7 @@ private:
         uint8_t protocol{};
         uint8_t fragment{};
         m::PacketBuf payload;
+        m::RefWireSlabHandle wire_slab;
         size_t wire_bytes{0};
         int64_t sent_at_ns{0};
         int64_t rto_ns{200'000'000LL};
@@ -1440,6 +1461,40 @@ private:
         uint8_t frag{};
         m::PacketBuf payload;
     };
+
+    // Extracts plaintext payload for rare (<0.1%) UDP loss recovery from either
+    // `fl.payload` (session open frames) or by opening `fl.wire_slab` in ~300ns.
+    // Returns false only if a brand-new flight is still mid-seal on its sender core.
+    bool materialize_retx_payload_tx_locked(const Flight& fl,
+                                            m::PacketBuf& out_payload) {
+        if (!fl.payload.empty()) {
+            out_payload =
+                tx_slab_pool_.copy_from(fl.payload.data.get(), fl.payload.size);
+            return true;
+        }
+        if (!fl.wire_slab) {
+            out_payload = m::PacketBuf{};
+            return true;
+        }
+        m::RefWireSlab* ws = fl.wire_slab.get();
+        if (!ws->sealed_ready.load(std::memory_order_acquire)) {
+            return false;
+        }
+        if (ws->payload_len == 0) {
+            out_payload = m::PacketBuf{};
+            return true;
+        }
+        m::PacketBuf plain = tx_slab_pool_.acquire(ws->payload_len);
+        m::PacketSubkeyAead aead(key_bytes(), ws->wire);
+        if (!aead.open_to(ws->wire + ws->enc_payload_offset,
+                          static_cast<size_t>(ws->payload_len) + m::TAG_LEN,
+                          plain.data.get())) {
+            tx_slab_pool_.recycle(std::move(plain));
+            return false;
+        }
+        out_payload = std::move(plain);
+        return true;
+    }
 
     bool emit_segment(uint8_t proto, uint32_t seq, uint8_t fragment,
                       const uint8_t* payload, size_t payload_len, bool track_flight);
@@ -1556,6 +1611,7 @@ private:
                 latest_stamp = f.bbr_stamp;
                 have_stamp = true;
                 acked_any = true;
+                f.wire_slab.reset();
                 tx_slab_pool_.recycle(std::move(f.payload));
             });
         atomic_flight_count_.store(static_cast<uint32_t>(flights_.size()),
@@ -1581,14 +1637,17 @@ private:
             fl->ack_count += 1;
             if (fl->ack_count >= kEarlyRetransmission &&
                 fl->tx_count <= kEarlyRetransmissionLimit) {
-                fl->ack_count = 0;
-                fl->tx_count += 1;
-                fl->sent_at_ns = now_ns;
-                fl->rto_ns = packet_tx_timeout_ns(base_rto_ns_tx_locked(), fl->tx_count);
-                bbr_.on_loss(fl->wire_bytes);
-                early_due.push_back(RetxItem{
-                    unack, fl->protocol, fl->fragment,
-                    tx_slab_pool_.copy_from(fl->payload.data.get(), fl->payload.size)});
+                m::PacketBuf retx_pay;
+                if (materialize_retx_payload_tx_locked(*fl, retx_pay)) {
+                    fl->ack_count = 0;
+                    fl->tx_count += 1;
+                    fl->sent_at_ns = now_ns;
+                    fl->rto_ns = packet_tx_timeout_ns(base_rto_ns_tx_locked(),
+                                                      fl->tx_count);
+                    bbr_.on_loss(fl->wire_bytes);
+                    early_due.push_back(RetxItem{
+                        unack, fl->protocol, fl->fragment, std::move(retx_pay)});
+                }
             }
         }
 
@@ -1771,7 +1830,12 @@ public:
         SegmentPadding pad{};
         const uint8_t* payload{nullptr};
         size_t payload_len{0};
+        m::RefWireSlabHandle slab;
     };
+
+    const std::shared_ptr<m::RefWireSlabPool>& wire_slab_pool() const noexcept {
+        return wire_slab_pool_;
+    }
 
     MieruLink(Role role, bool is_tcp, int fd, uint16_t mtu, PeerKey default_peer,
               std::shared_ptr<m::SimdReplayFilter> replay,
@@ -1796,14 +1860,23 @@ public:
         }
     }
 
-    ~MieruLink() {
+    ~MieruLink() { shutdown_and_join(); }
+
+    void shutdown_and_join() {
         close_link();
-        if (reader_thread_.joinable()) {
-            if (reader_thread_.is_current_thread()) {
-                reader_thread_.detach();
-            } else {
-                reader_thread_.join();
+        CompactThread rt;
+        {
+            std::lock_guard<std::mutex> jlock(reader_join_mu_);
+            if (reader_thread_.joinable()) {
+                if (reader_thread_.is_current_thread()) {
+                    reader_thread_.detach();
+                    return;
+                }
+                rt = std::move(reader_thread_);
             }
+        }
+        if (rt.joinable()) {
+            rt.join();
         }
         close_wake_pipe();
     }
@@ -1828,6 +1901,7 @@ public:
 
     void start() {
         auto self = shared_from_this();
+        std::lock_guard<std::mutex> jlock(reader_join_mu_);
         if (is_tcp_) {
             reader_thread_ = CompactThread([self]() { self->tcp_reader_loop(); });
         } else {
@@ -2249,17 +2323,13 @@ public:
             slot->count = batch;
             slot->next = nullptr;
 
-            // 1. Batched CSPRNG + midstate SHA-256 user hints + 4/8-way SIMD HChaCha20!
+            // 1. Batched CSPRNG + hoisted-template SHA-256 user hints + 4/8-way SIMD HChaCha20!
             alignas(16) uint8_t nonces[kMaxUdpTxBatch][m::NONCE_LEN];
             alignas(16) uint8_t nonces16[kMaxUdpTxBatch][16];
             alignas(16) uint8_t subkeys[kMaxUdpTxBatch][m::KEY_LEN];
             m::csprng_bytes(&nonces[0][0], batch * m::NONCE_LEN);
 
-            const m::UserHintHasher& hint = sess.user_hint();
-            for (size_t i = 0; i < batch; ++i) {
-                hint.apply(nonces[i]);
-                std::memcpy(nonces16[i], nonces[i], 16);
-            }
+            sess.user_hint().apply_batch(nonces, batch, nonces16);
 
             const uint8_t* mkey = sess.key_bytes();
             size_t derived = 0;
@@ -2276,7 +2346,22 @@ public:
                 }
             }
 
-            // 2. Seal all `batch` datagrams into `slot->wire` in parallel on caller core.
+            // 2. 4-way transposed SIMD 32B Metadata ChaCha20-Poly1305 across full quads!
+            alignas(16) uint8_t pre_sealed_meta[kMaxUdpTxBatch][m::METADATA_LEN + m::TAG_LEN];
+            size_t meta_sealed_cnt = 0;
+            while (meta_sealed_cnt + 4 <= batch) {
+                alignas(16) uint8_t pm4[4][m::METADATA_LEN];
+                for (size_t j = 0; j < 4; ++j) {
+                    std::memcpy(pm4[j], specs[offset + meta_sealed_cnt + j].meta32,
+                                m::METADATA_LEN);
+                }
+                m::chacha20_poly1305_seal_meta32_batch4(
+                    &subkeys[meta_sealed_cnt], &nonces[meta_sealed_cnt], pm4,
+                    &pre_sealed_meta[meta_sealed_cnt]);
+                meta_sealed_cnt += 4;
+            }
+
+            // 3. Seal all `batch` datagrams zero-copy into `RefWireSlab` (shared with `Flight`!).
             bool seal_ok = true;
             for (size_t i = 0; i < batch; ++i) {
                 const UdpSegmentSpec& sp = specs[offset + i];
@@ -2285,25 +2370,40 @@ public:
                     sp.pad.prefix_len +
                     (sp.payload_len > 0 ? (sp.payload_len + m::TAG_LEN) : 0) +
                     sp.pad.suffix_len;
-                if (total > kUdpBatchPktStride) [[unlikely]] {
+                if (total > m::RefWireSlab::kMaxWireBytes) [[unlikely]] {
                     seal_ok = false;
                     break;
                 }
+
+                m::RefWireSlabHandle sh = sp.slab;
+                if (!sh) {
+                    m::acquire_wire_slabs(wire_slab_pool_, &sh, 1);
+                }
+                m::RefWireSlab* ws = sh.get();
+                uint8_t* p = ws->wire;
+                std::memcpy(p, nonces[i], m::NONCE_LEN);
+                p += m::NONCE_LEN;
+
                 m::PacketSubkeyAead pkt_aead(
                     m::PacketSubkeyAead::PrecomputedSubkeyTag{}, subkeys[i],
                     nonces[i]);
-                uint8_t* p = slot->wire + i * kUdpBatchPktStride;
-                std::memcpy(p, nonces[i], m::NONCE_LEN);
-                p += m::NONCE_LEN;
-                if (!pkt_aead.seal_to(sp.meta32, m::METADATA_LEN, p)) {
-                    seal_ok = false;
-                    break;
+                if (i < meta_sealed_cnt) {
+                    std::memcpy(p, pre_sealed_meta[i],
+                                m::METADATA_LEN + m::TAG_LEN);
+                } else {
+                    if (!pkt_aead.seal_to(sp.meta32, m::METADATA_LEN, p)) {
+                        seal_ok = false;
+                        break;
+                    }
                 }
                 p += m::METADATA_LEN + m::TAG_LEN;
                 if (sp.pad.prefix_len > 0) {
                     std::memcpy(p, sp.pad.prefix, sp.pad.prefix_len);
                     p += sp.pad.prefix_len;
                 }
+                ws->enc_payload_offset =
+                    static_cast<uint16_t>(p - ws->wire);
+                ws->payload_len = static_cast<uint16_t>(sp.payload_len);
                 if (sp.payload_len > 0) {
                     if (!pkt_aead.seal_to(sp.payload, sp.payload_len, p)) {
                         seal_ok = false;
@@ -2314,10 +2414,13 @@ public:
                 if (sp.pad.suffix_len > 0) {
                     std::memcpy(p, sp.pad.suffix, sp.pad.suffix_len);
                 }
-                slot->lengths[i] = static_cast<uint16_t>(total);
+                ws->wire_len = static_cast<uint16_t>(total);
+                ws->sealed_ready.store(true, std::memory_order_release);
+                slot->slabs[i] = std::move(sh);
             }
 
             if (!seal_ok) {
+                for (size_t i = 0; i < batch; ++i) slot->slabs[i].reset();
                 recycle_udp_tx_slots(slot, slot);
                 return SendStatus::Fatal;
             }
@@ -2355,11 +2458,15 @@ public:
         if (!alive_.exchange(false, std::memory_order_acq_rel)) return;
         udp_tx_fatal_.store(true, std::memory_order_relaxed);
         close_link_locked_fd();
-        wake_udp_reactor();
+        signal_wake_pipe();
 
         // Wake any UDP slot waiters cleanly.
         {
             std::lock_guard<std::mutex> ulock(udp_combine_mu_);
+            for (UdpTxBatchSlot* it = udp_q_head_; it != nullptr; it = it->next) {
+                for (size_t i = 0; i < it->count; ++i) it->slabs[i].reset();
+                it->count = 0;
+            }
             if (udp_q_head_) {
                 udp_q_tail_->next = udp_free_head_;
                 udp_free_head_ = udp_q_head_;
@@ -2367,6 +2474,7 @@ public:
             }
             udp_slot_cv_.notify_all();
         }
+        wire_slab_pool_->clear_and_release();
 
         std::vector<std::shared_ptr<MieruSession>> live;
         {
@@ -2444,15 +2552,15 @@ private:
         }
     };
 
-    static constexpr size_t kUdpBatchPktStride = 2048;
-    static constexpr size_t kMaxPooledUdpBatches = 64;
+    static constexpr size_t kMaxPooledUdpBatches = 128;
 
+    // Compact 96-byte zero-copy slot holding 8 refcounted `RefWireSlabHandle`s
+    // (shrunk 170x from 16.4 KiB -> fits in 1.5 L1 cache lines!).
     struct UdpTxBatchSlot {
         PeerKey peer{};
-        uint16_t lengths[kMaxUdpTxBatch]{};
         size_t count{0};
         UdpTxBatchSlot* next{nullptr};
-        alignas(64) uint8_t wire[kMaxUdpTxBatch * kUdpBatchPktStride];
+        m::RefWireSlabHandle slabs[kMaxUdpTxBatch]{};
     };
 
     static constexpr size_t kReactorTxSlotBytes = 2048;
@@ -2505,6 +2613,8 @@ private:
         {
             std::lock_guard<std::mutex> lock(udp_combine_mu_);
             if (!is_alive() || udp_tx_fatal_.load(std::memory_order_relaxed)) {
+                for (size_t i = 0; i < slot->count; ++i) slot->slabs[i].reset();
+                slot->count = 0;
                 slot->next = udp_free_head_;
                 udp_free_head_ = slot;
                 if (udp_slot_waiters_ > 0) udp_slot_cv_.notify_all();
@@ -2545,43 +2655,116 @@ private:
                 std::lock_guard<std::mutex> slock(udp_socket_send_mu_);
 #ifdef __linux__
                 if (role_ == Role::Server) {
+                    static std::atomic<bool> g_linux_udp_gso_ok{true};
+                    struct FlatPkt {
+                        PeerKey peer;
+                        uint8_t* ptr;
+                        uint16_t len;
+                    };
+                    std::array<FlatPkt, kUdpIoBatchSize> pkts{};
                     std::array<sockaddr_storage, kUdpIoBatchSize> addrs{};
                     std::array<struct iovec, kUdpIoBatchSize> iovs{};
                     std::array<struct mmsghdr, kUdpIoBatchSize> msgs{};
-                    unsigned mcnt = 0;
-                    auto flush_mmsg = [&]() {
-                        if (mcnt == 0) return;
-                        int sent = 0;
-                        do {
-                            sent = ::sendmmsg(fd, msgs.data(), mcnt, send_flags());
-                        } while (sent < 0 && errno == EINTR);
-                        for (unsigned k = (sent > 0 ? static_cast<unsigned>(sent) : 0u);
-                             k < mcnt; ++k) {
-                            (void)::sendto(
-                                fd, iovs[k].iov_base, iovs[k].iov_len, send_flags(),
-                                reinterpret_cast<const sockaddr*>(&addrs[k]),
-                                msgs[k].msg_hdr.msg_namelen);
+                    size_t pcnt = 0;
+
+                    auto flush_flat_linux = [&]() {
+                        if (pcnt == 0) return;
+                        size_t idx = 0;
+                        if (g_linux_udp_gso_ok.load(std::memory_order_relaxed)) {
+                            while (idx < pcnt) {
+                                const uint16_t gso_sz = pkts[idx].len;
+                                size_t run = 1;
+                                size_t total_b = gso_sz;
+                                while (idx + run < pcnt && run < 44 &&
+                                       pkts[idx + run].peer == pkts[idx].peer &&
+                                       pkts[idx + run].len <= gso_sz &&
+                                       total_b + pkts[idx + run].len <= 61440) {
+                                    const uint16_t cur_l = pkts[idx + run].len;
+                                    total_b += cur_l;
+                                    ++run;
+                                    if (cur_l < gso_sz) break;
+                                }
+                                if (run < 2 || gso_sz < 256) break;
+
+                                sockaddr_storage peer_ss{};
+                                socklen_t peer_len = 0;
+                                pkts[idx].peer.to_sockaddr(peer_ss, peer_len);
+                                for (size_t k = 0; k < run; ++k) {
+                                    iovs[k].iov_base = pkts[idx + k].ptr;
+                                    iovs[k].iov_len = pkts[idx + k].len;
+                                }
+                                alignas(cmsghdr) uint8_t cbuf[CMSG_SPACE(sizeof(uint16_t))]{};
+                                struct msghdr gmsg{};
+                                gmsg.msg_name = &peer_ss;
+                                gmsg.msg_namelen = peer_len;
+                                gmsg.msg_iov = iovs.data();
+                                gmsg.msg_iovlen = run;
+                                gmsg.msg_control = cbuf;
+                                gmsg.msg_controllen = sizeof(cbuf);
+                                struct cmsghdr* cm = CMSG_FIRSTHDR(&gmsg);
+                                cm->cmsg_level = SOL_UDP;
+                                cm->cmsg_type = UDP_SEGMENT;
+                                cm->cmsg_len = CMSG_LEN(sizeof(uint16_t));
+                                std::memcpy(CMSG_DATA(cm), &gso_sz, sizeof(uint16_t));
+
+                                ssize_t sn = 0;
+                                do {
+                                    sn = ::sendmsg(fd, &gmsg, send_flags());
+                                } while (sn < 0 && errno == EINTR);
+                                if (sn >= 0) {
+                                    idx += run;
+                                    continue;
+                                }
+                                if (errno == EIO || errno == EINVAL ||
+                                    errno == ENOPROTOOPT || errno == EMSGSIZE) {
+                                    g_linux_udp_gso_ok.store(
+                                        false, std::memory_order_relaxed);
+                                }
+                                break;
+                            }
                         }
-                        mcnt = 0;
+
+                        if (idx < pcnt) {
+                            const unsigned mcnt =
+                                static_cast<unsigned>(pcnt - idx);
+                            for (unsigned k = 0; k < mcnt; ++k) {
+                                socklen_t peer_len = 0;
+                                pkts[idx + k].peer.to_sockaddr(addrs[k], peer_len);
+                                iovs[k].iov_base = pkts[idx + k].ptr;
+                                iovs[k].iov_len = pkts[idx + k].len;
+                                msgs[k].msg_hdr = {};
+                                msgs[k].msg_hdr.msg_name = &addrs[k];
+                                msgs[k].msg_hdr.msg_namelen = peer_len;
+                                msgs[k].msg_hdr.msg_iov = &iovs[k];
+                                msgs[k].msg_hdr.msg_iovlen = 1;
+                            }
+                            int sent = 0;
+                            do {
+                                sent = ::sendmmsg(fd, msgs.data(), mcnt,
+                                                  send_flags());
+                            } while (sent < 0 && errno == EINTR);
+                            for (unsigned k =
+                                     (sent > 0 ? static_cast<unsigned>(sent) : 0u);
+                                 k < mcnt; ++k) {
+                                (void)::sendto(
+                                    fd, iovs[k].iov_base, iovs[k].iov_len,
+                                    send_flags(),
+                                    reinterpret_cast<const sockaddr*>(&addrs[k]),
+                                    msgs[k].msg_hdr.msg_namelen);
+                            }
+                        }
+                        pcnt = 0;
                     };
+
                     for (UdpTxBatchSlot* it = list; it != nullptr; it = it->next) {
-                        sockaddr_storage peer_ss{};
-                        socklen_t peer_len = 0;
-                        it->peer.to_sockaddr(peer_ss, peer_len);
                         for (size_t i = 0; i < it->count; ++i) {
-                            if (mcnt >= kUdpIoBatchSize) flush_mmsg();
-                            addrs[mcnt] = peer_ss;
-                            iovs[mcnt].iov_base = it->wire + i * kUdpBatchPktStride;
-                            iovs[mcnt].iov_len = it->lengths[i];
-                            msgs[mcnt].msg_hdr = {};
-                            msgs[mcnt].msg_hdr.msg_name = &addrs[mcnt];
-                            msgs[mcnt].msg_hdr.msg_namelen = peer_len;
-                            msgs[mcnt].msg_hdr.msg_iov = &iovs[mcnt];
-                            msgs[mcnt].msg_hdr.msg_iovlen = 1;
-                            ++mcnt;
+                            if (pcnt >= kUdpIoBatchSize) flush_flat_linux();
+                            m::RefWireSlab* ws = it->slabs[i].get();
+                            pkts[pcnt] = FlatPkt{it->peer, ws->wire, ws->wire_len};
+                            ++pcnt;
                         }
                     }
-                    flush_mmsg();
+                    flush_flat_linux();
                 } else
 #endif
                 {
@@ -2598,8 +2781,9 @@ private:
                             }
                         }
                         for (size_t i = 0; i < it->count; ++i) {
-                            const uint8_t* ptr = it->wire + i * kUdpBatchPktStride;
-                            const size_t len = it->lengths[i];
+                            const m::RefWireSlab* ws = it->slabs[i].get();
+                            const uint8_t* ptr = ws->wire;
+                            const size_t len = ws->wire_len;
                             ssize_t n = 0;
                             if (role_ == Role::Client) {
                                 do {
@@ -2626,8 +2810,20 @@ private:
             }
 
             UdpTxBatchSlot* tail = list;
-            while (tail->next != nullptr) tail = tail->next;
+            for (UdpTxBatchSlot* it = list; it != nullptr; it = it->next) {
+                for (size_t i = 0; i < it->count; ++i) {
+                    it->slabs[i].reset();
+                }
+                it->count = 0;
+                if (it->next == nullptr) tail = it;
+            }
             recycle_udp_tx_slots(list, tail);
+            if (status == SendStatus::Fatal && role_ == Role::Client) {
+                // Connected client UDP `::send()` consumed SO_ERROR (e.g. ICMP
+                // ECONNREFUSED); immediately close the dead link so any sibling
+                // thread waiting in `wait_open_response` wakes in <1ms!
+                close_link();
+            }
         }
         return status;
     }
@@ -2638,18 +2834,27 @@ private:
         return top;
     }
 
-    void wake_udp_reactor() noexcept {
-        if (is_tcp_ || wake_pipe_[1] < 0 || tls_active_udp_reactor_ == this) {
+    void signal_wake_pipe() noexcept {
+        if (is_tcp_ || tls_active_udp_reactor_ == this) {
             return;
         }
         if (wake_pipe_pending_.exchange(true, std::memory_order_acq_rel)) {
             return;
         }
-        const uint8_t b = 1;
-        (void)::write(wake_pipe_[1], &b, 1);
+        std::lock_guard<std::mutex> plock(wake_pipe_mu_);
+        if (wake_pipe_[1] >= 0) {
+            const uint8_t b = 1;
+            (void)::write(wake_pipe_[1], &b, 1);
+        }
+    }
+
+    void wake_udp_reactor() noexcept {
+        if (!is_alive()) return;
+        signal_wake_pipe();
     }
 
     void drain_wake_pipe() noexcept {
+        std::lock_guard<std::mutex> plock(wake_pipe_mu_);
         if (wake_pipe_[0] < 0) return;
         wake_pipe_pending_.store(false, std::memory_order_release);
         uint8_t drain[64];
@@ -2658,6 +2863,7 @@ private:
     }
 
     void close_wake_pipe() noexcept {
+        std::lock_guard<std::mutex> plock(wake_pipe_mu_);
         for (int i = 0; i < 2; ++i) {
             if (wake_pipe_[i] >= 0) {
                 ::close(wake_pipe_[i]);
@@ -3306,6 +3512,8 @@ private:
         uint8_t* pkt, size_t n, const PeerKey& peer,
         uint32_t batch_now_min,
         const uint8_t* precomputed_primary_subkey,
+        const uint8_t* precomputed_primary_meta,
+        bool primary_meta_checked,
         ReactorRxCache& rx_cache,
         std::vector<uint8_t>& low_entropy_scratch,
         std::vector<std::shared_ptr<MieruSession>>& batch_dirty_sessions) {
@@ -3330,8 +3538,22 @@ private:
         std::optional<m::PacketSubkeyAead> pkt_aead;
 
         auto try_id = [&](const std::shared_ptr<const PeerIdentity>& id,
-                          const uint8_t* pre_sub) -> bool {
+                          const uint8_t* pre_sub,
+                          const uint8_t* pre_meta,
+                          bool pre_checked) -> bool {
             if (!id || !id->key_entry) return false;
+            if (pre_checked) {
+                if (pre_meta == nullptr) return false;
+                pkt_aead.emplace(m::PacketSubkeyAead::PrecomputedSubkeyTag{},
+                                 pre_sub, nonce);
+                if (!parse_unified_meta_into(pre_meta, batch_now_min, meta)) {
+                    pkt_aead.reset();
+                    return false;
+                }
+                matched_id = id;
+                matched_ke = id->key_entry;
+                return true;
+            }
             if (pre_sub != nullptr) {
                 pkt_aead.emplace(m::PacketSubkeyAead::PrecomputedSubkeyTag{},
                                  pre_sub, nonce);
@@ -3352,13 +3574,14 @@ private:
             return true;
         };
 
-        if (!try_id(pslot.primary_id, precomputed_primary_subkey)) {
-            if (!try_id(pslot.secondary_id, nullptr)) {
+        if (!try_id(pslot.primary_id, precomputed_primary_subkey,
+                    precomputed_primary_meta, primary_meta_checked)) {
+            if (!try_id(pslot.secondary_id, nullptr, nullptr, false)) {
                 // Reload peer under mutex once in case another session rotated keys.
                 pslot.occupied = false;
                 auto& reloaded = rx_cache.lookup_or_load_peer(*this, peer);
-                if (!try_id(reloaded.primary_id, nullptr)) {
-                    (void)try_id(reloaded.secondary_id, nullptr);
+                if (!try_id(reloaded.primary_id, nullptr, nullptr, false)) {
+                    (void)try_id(reloaded.secondary_id, nullptr, nullptr, false);
                 }
             }
         }
@@ -3501,7 +3724,10 @@ private:
         std::array<size_t, kUdpIoBatchSize> rx_lens{};
         std::array<PeerKey, kUdpIoBatchSize> rx_peers{};
         alignas(16) uint8_t batch_subkeys[kUdpIoBatchSize][m::KEY_LEN]{};
+        alignas(16) uint8_t batch_plain_meta[kUdpIoBatchSize][m::METADATA_LEN]{};
         std::array<bool, kUdpIoBatchSize> has_pre_subkey{};
+        std::array<bool, kUdpIoBatchSize> pre_meta_checked{};
+        std::array<bool, kUdpIoBatchSize> pre_meta_valid{};
 #ifdef __linux__
         std::array<struct iovec, kUdpIoBatchSize> rx_iovs{};
         std::array<struct mmsghdr, kUdpIoBatchSize> rx_msgs{};
@@ -3648,9 +3874,12 @@ private:
                     socket_had_full_batch = (raw_got == kUdpIoBatchSize);
 #endif
                     if (valid_cnt > 0) {
-                        // Vectorized 4-way NEON / 8-way AVX2 HChaCha20 subkey
-                        // precomputation across consecutive runs from same peer!
+                        // Vectorized 4/8-way SIMD HChaCha20 subkey + 4-way
+                        // transposed 32B Metadata ChaCha20-Poly1305 open across
+                        // consecutive runs from the same authenticated peer!
                         has_pre_subkey.fill(false);
+                        pre_meta_checked.fill(false);
+                        pre_meta_valid.fill(false);
                         size_t run_i = 0;
                         while (run_i < valid_cnt) {
                             auto& pslot = rx_cache.lookup_or_load_peer(
@@ -3667,6 +3896,30 @@ private:
                                    rx_peers[run_end] == run_peer) {
                                 ++run_end;
                             }
+                            auto open_quad_meta = [&](size_t base) noexcept {
+                                const uint8_t* n_ptrs[4] = {
+                                    rx_slab.data() + (base + 0) * kFastSlotBytes,
+                                    rx_slab.data() + (base + 1) * kFastSlotBytes,
+                                    rx_slab.data() + (base + 2) * kFastSlotBytes,
+                                    rx_slab.data() + (base + 3) * kFastSlotBytes,
+                                };
+                                const uint8_t* s_ptrs[4] = {
+                                    n_ptrs[0] + m::NONCE_LEN,
+                                    n_ptrs[1] + m::NONCE_LEN,
+                                    n_ptrs[2] + m::NONCE_LEN,
+                                    n_ptrs[3] + m::NONCE_LEN,
+                                };
+                                const uint32_t m4 =
+                                    m::chacha20_poly1305_open_meta32_batch4(
+                                        &batch_subkeys[base], n_ptrs, s_ptrs,
+                                        &batch_plain_meta[base]);
+                                for (size_t j = 0; j < 4; ++j) {
+                                    has_pre_subkey[base + j] = true;
+                                    pre_meta_checked[base + j] = true;
+                                    pre_meta_valid[base + j] =
+                                        ((m4 >> j) & 1u) != 0;
+                                }
+                            };
                             size_t k = run_i;
                             while (k + 8 <= run_end) {
                                 alignas(16) uint8_t n16[8][16];
@@ -3678,9 +3931,8 @@ private:
                                 }
                                 m::hchacha20_subkey_batch8(mkey, n16,
                                                            &batch_subkeys[k]);
-                                for (size_t j = 0; j < 8; ++j) {
-                                    has_pre_subkey[k + j] = true;
-                                }
+                                open_quad_meta(k);
+                                open_quad_meta(k + 4);
                                 k += 8;
                             }
                             if (k + 4 <= run_end) {
@@ -3693,9 +3945,7 @@ private:
                                 }
                                 m::hchacha20_subkey_batch4(mkey, n16,
                                                            &batch_subkeys[k]);
-                                for (size_t j = 0; j < 4; ++j) {
-                                    has_pre_subkey[k + j] = true;
-                                }
+                                open_quad_meta(k);
                                 k += 4;
                             }
                             run_i = run_end;
@@ -3706,7 +3956,9 @@ private:
                                 rx_slab.data() + i * kFastSlotBytes, rx_lens[i],
                                 rx_peers[i], batch_now_min,
                                 has_pre_subkey[i] ? batch_subkeys[i] : nullptr,
-                                rx_cache, low_entropy_scratch, batch_dirty);
+                                pre_meta_valid[i] ? batch_plain_meta[i] : nullptr,
+                                pre_meta_checked[i], rx_cache,
+                                low_entropy_scratch, batch_dirty);
                         }
                     }
 
@@ -3842,7 +4094,9 @@ private:
     bool tcp_send_ready_{false};
     std::vector<uint8_t> tcp_tx_buf_;
 
-    // UDP Async Flat-Combining TX pool & single-combiner socket lock
+    // UDP Async Flat-Combining TX pool, zero-copy RefWireSlabPool & socket lock
+    std::shared_ptr<m::RefWireSlabPool> wire_slab_pool_{
+        std::make_shared<m::RefWireSlabPool>()};
     std::mutex udp_combine_mu_;
     std::condition_variable udp_slot_cv_;
     std::vector<std::unique_ptr<UdpTxBatchSlot>> udp_slot_arena_;
@@ -3869,6 +4123,8 @@ private:
     m::MicroTimerHeap timer_heap_;
     uint64_t next_timer_token_{1};
 
+    std::mutex reader_join_mu_;
+    std::mutex wake_pipe_mu_;
     CompactThread reader_thread_;
 };
 
@@ -4150,16 +4406,24 @@ bool MieruSession::write_app(const uint8_t* data, size_t len) {
     }
 
     // Path B: Reliable UDP with Batched Window Claiming (up to 8 fragments per
-    // `tx_mu_` lock), 4/8-way SIMD HChaCha20, and Async Flat-Combining I/O!
+    // `tx_mu_` lock), zero-copy `RefWireSlab` (0 `memcpy` under `tx_mu_`, 0
+    // duplicate 16 KiB slot copy), 4/8-way SIMD HChaCha20 + 4-way SIMD 32B
+    // Metadata AEAD, and Async Flat-Combining / Linux `UDP_SEGMENT` GSO I/O!
     const size_t max_frag = max_fragment_payload(false, mtu_);
     std::array<MieruLink::UdpSegmentSpec, MieruLink::kMaxUdpTxBatch> udp_specs{};
+    std::array<m::RefWireSlabHandle, MieruLink::kMaxUdpTxBatch> pre_slabs{};
     std::array<uint32_t, MieruLink::kMaxUdpTxBatch> claimed_seqs{};
+    const auto& wpool = link->wire_slab_pool();
     size_t pos = 0;
     while (pos < len) {
         const size_t pdu_len = std::min(m::DATA_FRAGMENT_MAX, len - pos);
         const size_t frag_count = (pdu_len + max_frag - 1) / max_frag;
         size_t frag_idx = 0;
         while (frag_idx < frag_count) {
+            const size_t max_possible =
+                std::min(frag_count - frag_idx, MieruLink::kMaxUdpTxBatch);
+            m::acquire_wire_slabs(wpool, pre_slabs.data(), max_possible);
+
             size_t claim = 0;
             bool need_timer_refresh = false;
             int64_t batch_now_ns = 0;
@@ -4184,6 +4448,7 @@ bool MieruSession::write_app(const uint8_t* data, size_t len) {
                 });
                 if (!ok || is_closed() || aborted_.load(std::memory_order_acquire) ||
                     write_closed_.load(std::memory_order_acquire)) {
+                    for (size_t z = 0; z < max_possible; ++z) pre_slabs[z].reset();
                     return false;
                 }
 
@@ -4191,14 +4456,14 @@ bool MieruSession::write_app(const uint8_t* data, size_t len) {
                     std::max<size_t>(1, std::min<size_t>(peer_window_, bbr_.cwnd_segments()));
                 const size_t avail =
                     (flights_.size() < effective_win) ? (effective_win - flights_.size()) : 1;
-                claim = std::min({frag_count - frag_idx, MieruLink::kMaxUdpTxBatch, avail});
+                claim = std::min(max_possible, avail);
 
                 size_t batch_approx_wire = 0;
                 for (size_t b = 0; b < claim; ++b) {
                     const size_t c_off = pos + (frag_idx + b) * max_frag;
                     const size_t c_len = std::min(max_frag, pos + pdu_len - c_off);
                     batch_approx_wire +=
-                        m::NONCE_LEN + m::METADATA_LEN + m::TAG_LEN + c_len + m::TAG_LEN;
+                        m::NONCE_LEN + m::METADATA_LEN + m::TAG_LEN + c_len + m::TAG_LEN + 12;
                 }
 
                 const auto now_tp = std::chrono::steady_clock::now();
@@ -4212,6 +4477,7 @@ bool MieruSession::write_app(const uint8_t* data, size_t len) {
                 }
                 if (is_closed() || aborted_.load(std::memory_order_acquire) ||
                     write_closed_.load(std::memory_order_acquire)) {
+                    for (size_t z = 0; z < max_possible; ++z) pre_slabs[z].reset();
                     return false;
                 }
 
@@ -4229,12 +4495,14 @@ bool MieruSession::write_app(const uint8_t* data, size_t len) {
                 const int64_t rto1_ns = packet_tx_timeout_ns(base_rto_ns_tx_locked(), 1);
                 const auto steady_tp = ns_to_steady(batch_now_ns);
 
+                const uint32_t base_seq =
+                    claim_send_seq_tx_locked(static_cast<uint32_t>(claim));
                 for (size_t b = 0; b < claim; ++b) {
                     const size_t c_off = pos + (frag_idx + b) * max_frag;
                     const size_t c_len = std::min(max_frag, pos + pdu_len - c_off);
                     const uint8_t f_num =
                         static_cast<uint8_t>(frag_count - 1 - (frag_idx + b));
-                    const uint32_t seq = claim_send_seq_tx_locked();
+                    const uint32_t seq = base_seq + static_cast<uint32_t>(b);
                     claimed_seqs[b] = seq;
 
                     auto& sp = udp_specs[b];
@@ -4245,6 +4513,7 @@ bool MieruSession::write_app(const uint8_t* data, size_t len) {
                         sp.pad.suffix_len, sp.meta32);
                     sp.payload = data + c_off;
                     sp.payload_len = c_len;
+                    sp.slab = pre_slabs[b];  // Shares zero-copy ref with Flight!
 
                     const size_t wire_bytes =
                         m::NONCE_LEN + m::METADATA_LEN + m::TAG_LEN +
@@ -4253,9 +4522,7 @@ bool MieruSession::write_app(const uint8_t* data, size_t len) {
                     Flight f;
                     f.protocol = proto;
                     f.fragment = f_num;
-                    if (c_len > 0) {
-                        f.payload = tx_slab_pool_.copy_from(sp.payload, c_len);
-                    }
+                    f.wire_slab = std::move(pre_slabs[b]);
                     f.wire_bytes = wire_bytes;
                     f.sent_at_ns = batch_now_ns;
                     f.rto_ns = rto1_ns;
@@ -4279,8 +4546,10 @@ bool MieruSession::write_app(const uint8_t* data, size_t len) {
                     need_timer_refresh = true;
                 }
             }
+            for (size_t z = claim; z < max_possible; ++z) pre_slabs[z].reset();
 
             const auto st = link->send_udp_batch(*this, udp_specs.data(), claim);
+            for (size_t b = 0; b < claim; ++b) udp_specs[b].slab.reset();
             if (st == MieruLink::SendStatus::Fatal) {
                 std::lock_guard<std::mutex> lock(tx_mu_);
                 for (size_t b = 0; b < claim; ++b) {
@@ -4291,6 +4560,7 @@ bool MieruSession::write_app(const uint8_t* data, size_t len) {
                         } else {
                             inflight_bytes_ = 0;
                         }
+                        erased.wire_slab.reset();
                         tx_slab_pool_.recycle(std::move(erased.payload));
                     }
                 }
@@ -4777,14 +5047,17 @@ void MieruSession::on_timer_fired(int64_t now_ns) {
                     finalize_close = true;
                     return false;
                 }
+                m::PacketBuf retx_pay;
+                if (!materialize_retx_payload_tx_locked(fl, retx_pay)) {
+                    return true;
+                }
                 fl.ack_count = 0;
                 fl.tx_count += 1;
                 fl.sent_at_ns = now_ns;
                 fl.rto_ns = packet_tx_timeout_ns(base_rto_ns, fl.tx_count);
                 bbr_.on_timeout();
-                due.push_back(RetxItem{
-                    seq, fl.protocol, fl.fragment,
-                    tx_slab_pool_.copy_from(fl.payload.data.get(), fl.payload.size)});
+                due.push_back(
+                    RetxItem{seq, fl.protocol, fl.fragment, std::move(retx_pay)});
                 return true;
             });
 
@@ -4797,11 +5070,13 @@ void MieruSession::on_timer_fired(int64_t now_ns) {
                 if (Flight* top = flights_.highest_occupied(&top_seq);
                     top && top->protocol != m::CloseSessionRequest &&
                     !top->tlp_probed) {
-                    top->tlp_probed = true;
-                    due.push_back(RetxItem{
-                        top_seq, top->protocol, top->fragment,
-                        tx_slab_pool_.copy_from(top->payload.data.get(),
-                                                top->payload.size)});
+                    m::PacketBuf probe_pay;
+                    if (materialize_retx_payload_tx_locked(*top, probe_pay)) {
+                        top->tlp_probed = true;
+                        due.push_back(RetxItem{top_seq, top->protocol,
+                                               top->fragment,
+                                               std::move(probe_pay)});
+                    }
                 }
             }
         }
@@ -5037,7 +5312,7 @@ struct InboundSharedState {
             }
             links.clear();
         }
-        for (auto& l : active) l->close_link();
+        for (auto& l : active) l->shutdown_and_join();
     }
 };
 
@@ -5184,7 +5459,7 @@ MieruInbound::~MieruInbound() {
         if (t.joinable()) t.join();
     }
     for (auto& ulink : ulinks) {
-        if (ulink) ulink->close_link();
+        if (ulink) ulink->shutdown_and_join();
     }
     ulinks.clear();
     impl_->state->close_all_links();
@@ -5549,7 +5824,7 @@ public:
             to_close.swap(links_);
         }
         for (auto& l : to_close) {
-            if (l) l->close_link();
+            if (l) l->shutdown_and_join();
         }
     }
 

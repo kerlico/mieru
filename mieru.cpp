@@ -740,6 +740,224 @@ inline bool direct_ietf_open_gather(const uint8_t subkey[KEY_LEN],
     return true;
 }
 
+#if defined(__SIZEOF_INT128__) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+// Unrolled constant-time 3-block radix-2^44 Poly1305 MAC specialized for
+// fixed 32-byte ciphertext with empty AAD (`ad_len = 0, cipher_len = 32`).
+inline void poly1305_mac_32b_ad0(const uint8_t poly_key[32],
+                                 const uint8_t cipher32[32],
+                                 uint8_t out_tag[16]) noexcept {
+    using u128 = unsigned __int128;
+    static constexpr uint64_t kMask44 = (1ULL << 44) - 1ULL;
+    static constexpr uint64_t kMask42 = (1ULL << 42) - 1ULL;
+
+    uint64_t t0 = 0, t1 = 0;
+    std::memcpy(&t0, poly_key, 8);
+    std::memcpy(&t1, poly_key + 8, 8);
+    t0 &= 0x0ffffffc0fffffffULL;
+    t1 &= 0x0ffffffc0ffffffcULL;
+
+    const uint64_t r0 = t0 & kMask44;
+    const uint64_t r1 = ((t0 >> 44) | (t1 << 20)) & kMask44;
+    const uint64_t r2 = (t1 >> 24) & kMask42;
+    const uint64_t s1_20 = r1 * 20ULL;
+    const uint64_t s2_20 = r2 * 20ULL;
+
+    auto mul_reduce = [&](uint64_t& h0, uint64_t& h1, uint64_t& h2) noexcept {
+        const u128 d0 = static_cast<u128>(h0) * r0 +
+                        static_cast<u128>(h1) * s2_20 +
+                        static_cast<u128>(h2) * s1_20;
+        u128 d1 = static_cast<u128>(h0) * r1 +
+                  static_cast<u128>(h1) * r0 +
+                  static_cast<u128>(h2) * s2_20;
+        u128 d2 = static_cast<u128>(h0) * r2 +
+                  static_cast<u128>(h1) * r1 +
+                  static_cast<u128>(h2) * r0;
+
+        uint64_t c = static_cast<uint64_t>(d0 >> 44);
+        h0 = static_cast<uint64_t>(d0) & kMask44;
+        d1 += c;
+        c = static_cast<uint64_t>(d1 >> 44);
+        h1 = static_cast<uint64_t>(d1) & kMask44;
+        d2 += c;
+        c = static_cast<uint64_t>(d2 >> 42);
+        h2 = static_cast<uint64_t>(d2) & kMask42;
+        h0 += c * 5ULL;
+        c = h0 >> 44;
+        h0 &= kMask44;
+        h1 += c;
+    };
+
+    // Block 0: cipher32[0..16) + 2^128 hibit
+    uint64_t m0 = 0, m1 = 0;
+    std::memcpy(&m0, cipher32, 8);
+    std::memcpy(&m1, cipher32 + 8, 8);
+    uint64_t h0 = m0 & kMask44;
+    uint64_t h1 = ((m0 >> 44) | (m1 << 20)) & kMask44;
+    uint64_t h2 = ((m1 >> 24) & 0xffffffffffULL) | (1ULL << 40);
+    mul_reduce(h0, h1, h2);
+
+    // Block 1: cipher32[16..32) + 2^128 hibit
+    std::memcpy(&m0, cipher32 + 16, 8);
+    std::memcpy(&m1, cipher32 + 24, 8);
+    h0 += m0 & kMask44;
+    h1 += ((m0 >> 44) | (m1 << 20)) & kMask44;
+    h2 += ((m1 >> 24) & 0xffffffffffULL) | (1ULL << 40);
+    mul_reduce(h0, h1, h2);
+
+    // Block 2: [LE64(0), LE64(32)] + 2^128 hibit -> m0 = 0, m1 = 32
+    h1 += (32ULL << 20);
+    h2 += (1ULL << 40);
+    mul_reduce(h0, h1, h2);
+
+    // Final canonical modular reduction mod (2^130 - 5)
+    uint64_t c = h1 >> 44;
+    h1 &= kMask44;
+    h2 += c;
+    c = h2 >> 42;
+    h2 &= kMask42;
+    h0 += c * 5ULL;
+    c = h0 >> 44;
+    h0 &= kMask44;
+    h1 += c;
+    c = h1 >> 44;
+    h1 &= kMask44;
+    h2 += c;
+    c = h2 >> 42;
+    h2 &= kMask42;
+    h0 += c * 5ULL;
+    c = h0 >> 44;
+    h0 &= kMask44;
+    h1 += c;
+
+    uint64_t g0 = h0 + 5ULL;
+    c = g0 >> 44;
+    g0 &= kMask44;
+    uint64_t g1 = h1 + c;
+    c = g1 >> 44;
+    g1 &= kMask44;
+    const uint64_t g2 = h2 + c - (1ULL << 42);
+
+    const uint64_t sel = (g2 >> 63) - 1ULL;  // ~0ULL if h + 5 >= 2^130, else 0
+    h0 = (h0 & ~sel) | (g0 & sel);
+    h1 = (h1 & ~sel) | (g1 & sel);
+    h2 = (h2 & ~sel) | (g2 & sel);
+
+    const uint64_t f0 = (h0 | (h1 << 44));
+    const uint64_t f1 = ((h1 >> 20) | (h2 << 24));
+    uint64_t pad0 = 0, pad1 = 0;
+    std::memcpy(&pad0, poly_key + 16, 8);
+    std::memcpy(&pad1, poly_key + 24, 8);
+    const u128 tag128 =
+        ((static_cast<u128>(f1) << 64) | f0) +
+        ((static_cast<u128>(pad1) << 64) | pad0);
+    const uint64_t out0 = static_cast<uint64_t>(tag128);
+    const uint64_t out1 = static_cast<uint64_t>(tag128 >> 64);
+    std::memcpy(out_tag, &out0, 8);
+    std::memcpy(out_tag + 8, &out1, 8);
+}
+#endif
+
+#if (defined(__aarch64__) || defined(_M_ARM64)) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+// Generates both `counter = 0` (32B Poly1305 keys) and `counter = 1` (32B
+// ChaCha20 keystream) across 4 independent `(subkey, nonce_tail8)` pairs in
+// one fused transposed NEON register pass.
+inline void chacha20_meta32_dual_x4_neon(
+    const uint8_t subkeys[4][KEY_LEN],
+    const uint8_t nonce_tails[4][8],
+    uint8_t out_poly_keys[4][32],
+    uint8_t out_keystreams[4][32]) noexcept {
+    uint32x4_t init[16];
+    init[0] = vdupq_n_u32(kChaChaSigma[0]);
+    init[1] = vdupq_n_u32(kChaChaSigma[1]);
+    init[2] = vdupq_n_u32(kChaChaSigma[2]);
+    init[3] = vdupq_n_u32(kChaChaSigma[3]);
+
+    // Transpose 4 x 32-byte subkeys into init[4..7] and init[8..11] via vld4q_u32.
+    alignas(16) uint32_t k_lo[4][4];
+    alignas(16) uint32_t k_hi[4][4];
+    alignas(16) uint32_t n_t[4][2];
+    for (int p = 0; p < 4; ++p) {
+        std::memcpy(k_lo[p], subkeys[p], 16);
+        std::memcpy(k_hi[p], subkeys[p] + 16, 16);
+        std::memcpy(n_t[p], nonce_tails[p], 8);
+    }
+    const uint32x4x4_t kv_lo = vld4q_u32(&k_lo[0][0]);
+    const uint32x4x4_t kv_hi = vld4q_u32(&k_hi[0][0]);
+    init[4] = kv_lo.val[0];
+    init[5] = kv_lo.val[1];
+    init[6] = kv_lo.val[2];
+    init[7] = kv_lo.val[3];
+    init[8] = kv_hi.val[0];
+    init[9] = kv_hi.val[1];
+    init[10] = kv_hi.val[2];
+    init[11] = kv_hi.val[3];
+    init[12] = vdupq_n_u32(0);
+    init[13] = vdupq_n_u32(0);  // XChaCha20 IETF nonce[0..4) == 0
+
+    const uint32_t n14[4] = {n_t[0][0], n_t[1][0], n_t[2][0], n_t[3][0]};
+    const uint32_t n15[4] = {n_t[0][1], n_t[1][1], n_t[2][1], n_t[3][1]};
+    init[14] = vld1q_u32(n14);
+    init[15] = vld1q_u32(n15);
+
+    alignas(16) static constexpr uint8_t kRot8Idx[16] = {
+        3, 0, 1, 2, 7, 4, 5, 6, 11, 8, 9, 10, 15, 12, 13, 14};
+    const uint8x16_t rot8_tbl = vld1q_u8(kRot8Idx);
+
+    auto run_halfblock = [&](uint32_t counter, uint8_t out32[4][32]) noexcept {
+        uint32x4_t x[16];
+        for (int i = 0; i < 16; ++i) x[i] = init[i];
+        x[12] = vdupq_n_u32(counter);
+
+        auto qr = [&](int a, int b, int c, int d) noexcept {
+            x[a] = vaddq_u32(x[a], x[b]);
+            x[d] = vreinterpretq_u32_u16(
+                vrev32q_u16(vreinterpretq_u16_u32(veorq_u32(x[d], x[a]))));
+
+            x[c] = vaddq_u32(x[c], x[d]);
+            const uint32x4_t t12 = veorq_u32(x[b], x[c]);
+            x[b] = vsliq_n_u32(vshrq_n_u32(t12, 20), t12, 12);
+
+            x[a] = vaddq_u32(x[a], x[b]);
+            x[d] = vreinterpretq_u32_u8(
+                vqtbl1q_u8(vreinterpretq_u8_u32(veorq_u32(x[d], x[a])),
+                           rot8_tbl));
+
+            x[c] = vaddq_u32(x[c], x[d]);
+            const uint32x4_t t7 = veorq_u32(x[b], x[c]);
+            x[b] = vsliq_n_u32(vshrq_n_u32(t7, 25), t7, 7);
+        };
+
+        for (int r = 0; r < 10; ++r) {
+            qr(0, 4, 8, 12);
+            qr(1, 5, 9, 13);
+            qr(2, 6, 10, 14);
+            qr(3, 7, 11, 15);
+            qr(0, 5, 10, 15);
+            qr(1, 6, 11, 12);
+            qr(2, 7, 8, 13);
+            qr(3, 4, 9, 14);
+        }
+
+        for (int i = 0; i < 8; ++i) {
+            x[i] = vaddq_u32(x[i], init[i]);
+        }
+        const uint32x4x4_t w_lo{{x[0], x[1], x[2], x[3]}};
+        const uint32x4x4_t w_hi{{x[4], x[5], x[6], x[7]}};
+        alignas(16) uint32_t dst_lo[4][4];
+        alignas(16) uint32_t dst_hi[4][4];
+        vst4q_u32(&dst_lo[0][0], w_lo);
+        vst4q_u32(&dst_hi[0][0], w_hi);
+        for (int p = 0; p < 4; ++p) {
+            std::memcpy(out32[p], dst_lo[p], 16);
+            std::memcpy(out32[p] + 16, dst_hi[p], 16);
+        }
+    };
+
+    run_halfblock(0, out_poly_keys);
+    run_halfblock(1, out_keystreams);
+}
+#endif
+
 #if (defined(__aarch64__) || defined(_M_ARM64)) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
 // 4-way transposed ARM64 NEON HChaCha20: processes 4 independent packets in
 // parallel across all 4 NEON SIMD execution pipes with ZERO diagonal row
@@ -1113,6 +1331,24 @@ void UserHintHasher::apply(uint8_t nonce[NONCE_LEN]) const noexcept {
     store_be32(nonce + NONCE_LEN - USER_HINT_SUFFIX, h0);
 }
 
+void UserHintHasher::apply_batch(uint8_t (*nonces)[NONCE_LEN], size_t count,
+                                 uint8_t (*out_nonces16)[16]) const noexcept {
+    if (count == 0) return;
+    alignas(64) uint8_t blk[128];
+    const size_t copy_bytes = static_cast<size_t>(tail_blocks_) * 64;
+    std::memcpy(blk, tpl_, copy_bytes);
+    for (size_t i = 0; i < count; ++i) {
+        uint32_t st[8];
+        std::memcpy(st, midstate_, sizeof(st));
+        std::memcpy(blk + nonce_offset_, nonces[i], USER_HINT_PREFIX);
+        if (out_nonces16 != nullptr) {
+            std::memcpy(out_nonces16[i], nonces[i], 16);
+        }
+        SHA256_TransformBlocks(st, blk, tail_blocks_);
+        store_be32(nonces[i] + NONCE_LEN - USER_HINT_SUFFIX, st[0]);
+    }
+}
+
 bool UserHintHasher::check(const uint8_t nonce[NONCE_LEN]) const noexcept {
     return compute_be32(nonce) == load_be32(nonce + NONCE_LEN - USER_HINT_SUFFIX);
 }
@@ -1182,6 +1418,86 @@ bool PacketSubkeyAead::open_gather(const uint8_t* ciphertext, size_t cipher_len,
     std::memcpy(expected_tag, tag, TAG_LEN);
     return direct_ietf_open_gather(subkey_, ietf_nonce_, ciphertext, cipher_len,
                                    expected_tag, out);
+}
+
+void chacha20_poly1305_seal_meta32_batch4(
+    const uint8_t subkeys[4][KEY_LEN],
+    const uint8_t nonces[4][NONCE_LEN],
+    const uint8_t plain_meta[4][METADATA_LEN],
+    uint8_t out_sealed[4][METADATA_LEN + TAG_LEN]) noexcept {
+#if (defined(__aarch64__) || defined(_M_ARM64)) && defined(__SIZEOF_INT128__) && \
+    (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+    uint8_t tails[4][8];
+    for (int p = 0; p < 4; ++p) {
+        std::memcpy(tails[p], nonces[p] + 16, 8);
+    }
+    alignas(16) uint8_t poly_keys[4][32];
+    alignas(16) uint8_t keystreams[4][32];
+    chacha20_meta32_dual_x4_neon(subkeys, tails, poly_keys, keystreams);
+    for (int p = 0; p < 4; ++p) {
+        const uint8x16_t m0 = vld1q_u8(plain_meta[p]);
+        const uint8x16_t m1 = vld1q_u8(plain_meta[p] + 16);
+        const uint8x16_t c0 = veorq_u8(m0, vld1q_u8(keystreams[p]));
+        const uint8x16_t c1 = veorq_u8(m1, vld1q_u8(keystreams[p] + 16));
+        vst1q_u8(out_sealed[p], c0);
+        vst1q_u8(out_sealed[p] + 16, c1);
+        poly1305_mac_32b_ad0(poly_keys[p], out_sealed[p],
+                             out_sealed[p] + METADATA_LEN);
+    }
+#else
+    for (int p = 0; p < 4; ++p) {
+        uint8_t ietf_n[IETF_NONCE_LEN]{};
+        std::memcpy(ietf_n + 4, nonces[p] + 16, 8);
+        direct_ietf_seal_scatter(subkeys[p], ietf_n, plain_meta[p],
+                                 METADATA_LEN, out_sealed[p],
+                                 out_sealed[p] + METADATA_LEN);
+    }
+#endif
+}
+
+uint32_t chacha20_poly1305_open_meta32_batch4(
+    const uint8_t subkeys[4][KEY_LEN],
+    const uint8_t* const nonce_ptrs[4],
+    const uint8_t* const sealed_ptrs[4],
+    uint8_t out_plain[4][METADATA_LEN]) noexcept {
+    uint32_t ok_mask = 0;
+#if (defined(__aarch64__) || defined(_M_ARM64)) && defined(__SIZEOF_INT128__) && \
+    (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+    uint8_t tails[4][8];
+    for (int p = 0; p < 4; ++p) {
+        std::memcpy(tails[p], nonce_ptrs[p] + 16, 8);
+    }
+    alignas(16) uint8_t poly_keys[4][32];
+    alignas(16) uint8_t keystreams[4][32];
+    chacha20_meta32_dual_x4_neon(subkeys, tails, poly_keys, keystreams);
+    for (int p = 0; p < 4; ++p) {
+        uint8_t calc_tag[TAG_LEN];
+        poly1305_mac_32b_ad0(poly_keys[p], sealed_ptrs[p], calc_tag);
+        if (CRYPTO_memcmp(calc_tag, sealed_ptrs[p] + METADATA_LEN, TAG_LEN) == 0)
+            [[likely]] {
+            const uint8x16_t c0 = vld1q_u8(sealed_ptrs[p]);
+            const uint8x16_t c1 = vld1q_u8(sealed_ptrs[p] + 16);
+            vst1q_u8(out_plain[p], veorq_u8(c0, vld1q_u8(keystreams[p])));
+            vst1q_u8(out_plain[p] + 16,
+                     veorq_u8(c1, vld1q_u8(keystreams[p] + 16)));
+            ok_mask |= (1u << p);
+        } else {
+            std::memset(out_plain[p], 0, METADATA_LEN);
+        }
+    }
+#else
+    for (int p = 0; p < 4; ++p) {
+        uint8_t ietf_n[IETF_NONCE_LEN]{};
+        std::memcpy(ietf_n + 4, nonce_ptrs[p] + 16, 8);
+        if (direct_ietf_open_gather(subkeys[p], ietf_n, sealed_ptrs[p],
+                                    METADATA_LEN,
+                                    sealed_ptrs[p] + METADATA_LEN,
+                                    out_plain[p])) {
+            ok_mask |= (1u << p);
+        }
+    }
+#endif
+    return ok_mask;
 }
 
 // ------------------------------ StreamAead ----------------------------------

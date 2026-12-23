@@ -114,6 +114,10 @@ public:
     // (i.e. hint_byte[0] << 24 | hint_byte[1] << 16 | hint_byte[2] << 8 | hint_byte[3]).
     uint32_t compute_be32(const uint8_t nonce16[USER_HINT_PREFIX]) const noexcept;
     void apply(uint8_t nonce[NONCE_LEN]) const noexcept;
+    // Applies user hints across `count` 24-byte nonces while hoisting template
+    // setup out of the per-packet loop and optionally extracting `nonces16`.
+    void apply_batch(uint8_t (*nonces)[NONCE_LEN], size_t count,
+                     uint8_t (*out_nonces16)[16] = nullptr) const noexcept;
     bool check(const uint8_t nonce[NONCE_LEN]) const noexcept;
 
     bool is_single_tail_block() const noexcept { return tail_blocks_ == 1; }
@@ -158,6 +162,24 @@ private:
     uint8_t ietf_nonce_[IETF_NONCE_LEN]{};
     bool ok_{false};
 };
+
+// 4-packet transposed SIMD ChaCha20-Poly1305 specialized for fixed 32-byte
+// mieru metadata (`ad_len = 0`, 100% SIMD lane occupancy across 4 packets +
+// unrolled 3-block 128-bit radix-2^44 Poly1305).
+void chacha20_poly1305_seal_meta32_batch4(
+    const uint8_t subkeys[4][KEY_LEN],
+    const uint8_t nonces[4][NONCE_LEN],
+    const uint8_t plain_meta[4][METADATA_LEN],
+    uint8_t out_sealed[4][METADATA_LEN + TAG_LEN]) noexcept;
+
+// Authenticates & decrypts 4 independent 48-byte (`32B + 16B tag`) metadata
+// headers in parallel; returns a 4-bit mask (`0..15`) where bit `p` is 1 iff
+// packet `p` passed Poly1305 verification (unverified lanes in `out_plain` are zeroed).
+uint32_t chacha20_poly1305_open_meta32_batch4(
+    const uint8_t subkeys[4][KEY_LEN],
+    const uint8_t* const nonce_ptrs[4],
+    const uint8_t* const sealed_ptrs[4],
+    uint8_t out_plain[4][METADATA_LEN]) noexcept;
 
 // Implicit-nonce stream AEAD for one direction of a TCP carrier. Caches the
 // 32-byte HChaCha20 subkey across 2^64 increments and calls BoringSSL's fused

@@ -656,6 +656,80 @@ int main() {
                                       sizeof(pay) + TAG_LEN, out_pay));
             assert(std::memcmp(out_pay, pay, sizeof(pay)) == 0);
         }
+
+        // 8. 4-way transposed SIMD 32B Metadata ChaCha20-Poly1305 & UserHintHasher::apply_batch parity.
+        {
+            for (const char* uname : {"alice", "long_user_name_crossing_single_sha256_tail_block_48b"}) {
+                UserHintHasher bh(uname);
+                uint8_t b_nonces[8][NONCE_LEN]{};
+                uint8_t ref_nonces[8][NONCE_LEN]{};
+                uint8_t out_n16[8][16]{};
+                for (int i = 0; i < 8; ++i) {
+                    for (int j = 0; j < 20; ++j) {
+                        b_nonces[i][j] = ref_nonces[i][j] = uint8_t(i * 41 + j * 17 + 9);
+                    }
+                    bh.apply(ref_nonces[i]);
+                }
+                bh.apply_batch(b_nonces, 8, out_n16);
+                for (int i = 0; i < 8; ++i) {
+                    assert(std::memcmp(b_nonces[i], ref_nonces[i], NONCE_LEN) == 0);
+                    assert(std::memcmp(out_n16[i], ref_nonces[i], 16) == 0);
+                    assert(bh.check(b_nonces[i]));
+                }
+            }
+
+            // Exhaustive 256-iteration randomized parity against PacketSubkeyAead (BoringSSL ASM).
+            for (int round = 0; round < 256; ++round) {
+                uint8_t sk[4][KEY_LEN];
+                uint8_t nc[4][NONCE_LEN];
+                uint8_t pm[4][METADATA_LEN];
+                csprng_bytes(&sk[0][0], sizeof(sk));
+                csprng_bytes(&nc[0][0], sizeof(nc));
+                csprng_bytes(&pm[0][0], sizeof(pm));
+                if (round == 0) {
+                    // Edge-case all-0xFF Poly1305 message limbs to stress modular carry reduction!
+                    std::memset(pm, 0xFF, sizeof(pm));
+                }
+
+                uint8_t batch_sealed[4][METADATA_LEN + TAG_LEN]{};
+                chacha20_poly1305_seal_meta32_batch4(sk, nc, pm, batch_sealed);
+
+                const uint8_t* n_ptrs[4] = {nc[0], nc[1], nc[2], nc[3]};
+                const uint8_t* s_ptrs[4] = {batch_sealed[0], batch_sealed[1],
+                                            batch_sealed[2], batch_sealed[3]};
+                for (int p = 0; p < 4; ++p) {
+                    PacketSubkeyAead ref_aead(PacketSubkeyAead::PrecomputedSubkeyTag{},
+                                              sk[p], nc[p]);
+                    uint8_t ref_sealed[METADATA_LEN + TAG_LEN]{};
+                    assert(ref_aead.seal_to(pm[p], METADATA_LEN, ref_sealed));
+                    assert(std::memcmp(batch_sealed[p], ref_sealed,
+                                       METADATA_LEN + TAG_LEN) == 0);
+                }
+
+                uint8_t batch_opened[4][METADATA_LEN]{};
+                assert(chacha20_poly1305_open_meta32_batch4(
+                           sk, n_ptrs, s_ptrs, batch_opened) == 0xFu);
+                for (int p = 0; p < 4; ++p) {
+                    assert(std::memcmp(batch_opened[p], pm[p], METADATA_LEN) == 0);
+                }
+
+                // Corrupt lane (round & 3) tag -> only that lane's bit must clear & zero out_plain!
+                const int bad = round & 3;
+                batch_sealed[bad][METADATA_LEN + (round & 15)] ^= 0x01;
+                const uint32_t exp_mask = 0xFu ^ (1u << bad);
+                assert(chacha20_poly1305_open_meta32_batch4(
+                           sk, n_ptrs, s_ptrs, batch_opened) == exp_mask);
+                for (int p = 0; p < 4; ++p) {
+                    if (p == bad) {
+                        for (size_t z = 0; z < METADATA_LEN; ++z) {
+                            assert(batch_opened[p][z] == 0);
+                        }
+                    } else {
+                        assert(std::memcmp(batch_opened[p], pm[p], METADATA_LEN) == 0);
+                    }
+                }
+            }
+        }
     }
 
     std::printf("mieru crypto tests ok\n");

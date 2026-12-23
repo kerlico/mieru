@@ -446,6 +446,175 @@ private:
     std::vector<std::unique_ptr<uint8_t[]>> free_;
 };
 
+// Intrusive reference-counted 2 KiB wire datagram slab shared zero-copy between
+// `MieruSession::flights_` (for rare <0.1% loss recovery via AEAD open) and
+// `MieruLink`'s async UDP Flat-Combiner / Linux `UDP_SEGMENT` GSO writer,
+// eliminating the per-packet plaintext backup `memcpy` under `tx_mu_` and the
+// 16 KiB `UdpTxBatchSlot` duplicate buffer.
+class RefWireSlabPool;
+
+struct alignas(64) RefWireSlab {
+    static constexpr size_t kMaxWireBytes = 2048;
+
+    std::shared_ptr<RefWireSlabPool> owner;
+    RefWireSlab* next_free{nullptr};
+    std::atomic<uint32_t> refs{1};
+    std::atomic<bool> sealed_ready{false};
+    uint16_t wire_len{0};
+    uint16_t enc_payload_offset{0};
+    uint16_t payload_len{0};
+    alignas(16) uint8_t wire[kMaxWireBytes];
+};
+
+class RefWireSlabPool : public std::enable_shared_from_this<RefWireSlabPool> {
+public:
+    static constexpr size_t kMaxCached = 1024;
+
+    ~RefWireSlabPool() noexcept { clear_and_release(); }
+
+    void acquire_batch(RefWireSlab** out, size_t count) {
+        size_t got = 0;
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            while (got < count && free_head_ != nullptr) {
+                RefWireSlab* s = free_head_;
+                free_head_ = s->next_free;
+                --free_count_;
+                s->next_free = nullptr;
+                s->refs.store(1, std::memory_order_relaxed);
+                s->sealed_ready.store(false, std::memory_order_relaxed);
+                s->wire_len = 0;
+                s->enc_payload_offset = 0;
+                s->payload_len = 0;
+                out[got++] = s;
+            }
+        }
+        if (got < count) {
+            auto self = shared_from_this();
+            while (got < count) {
+                auto* s = new RefWireSlab();
+                s->owner = self;
+                out[got++] = s;
+            }
+        }
+    }
+
+    void release_one(RefWireSlab* s) noexcept {
+        if (!s) return;
+        // Break `owner` shared_ptr before caching in `free_head_` so there is
+        // zero reference cycle keeping `RefWireSlabPool` alive after teardown!
+        std::shared_ptr<RefWireSlabPool> keep_alive = std::move(s->owner);
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            if (free_count_ < kMaxCached && !closed_) {
+                s->next_free = free_head_;
+                free_head_ = s;
+                ++free_count_;
+                return;
+            }
+        }
+        delete s;
+    }
+
+    void attach_owner(RefWireSlab* s) noexcept {
+        if (s && !s->owner) {
+            s->owner = shared_from_this();
+        }
+    }
+
+    void clear_and_release() noexcept {
+        RefWireSlab* list = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            closed_ = true;
+            list = free_head_;
+            free_head_ = nullptr;
+            free_count_ = 0;
+        }
+        while (list != nullptr) {
+            RefWireSlab* nxt = list->next_free;
+            delete list;
+            list = nxt;
+        }
+    }
+
+private:
+    std::mutex mu_;
+    RefWireSlab* free_head_{nullptr};
+    size_t free_count_{0};
+    bool closed_{false};
+};
+
+class RefWireSlabHandle {
+public:
+    RefWireSlabHandle() noexcept = default;
+    explicit RefWireSlabHandle(RefWireSlab* s) noexcept : ptr_(s) {}
+
+    RefWireSlabHandle(const RefWireSlabHandle& o) noexcept : ptr_(o.ptr_) {
+        if (ptr_) ptr_->refs.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    RefWireSlabHandle& operator=(const RefWireSlabHandle& o) noexcept {
+        if (this != &o) {
+            reset();
+            ptr_ = o.ptr_;
+            if (ptr_) ptr_->refs.fetch_add(1, std::memory_order_relaxed);
+        }
+        return *this;
+    }
+
+    RefWireSlabHandle(RefWireSlabHandle&& o) noexcept : ptr_(o.ptr_) {
+        o.ptr_ = nullptr;
+    }
+
+    RefWireSlabHandle& operator=(RefWireSlabHandle&& o) noexcept {
+        if (this != &o) {
+            reset();
+            ptr_ = o.ptr_;
+            o.ptr_ = nullptr;
+        }
+        return *this;
+    }
+
+    ~RefWireSlabHandle() noexcept { reset(); }
+
+    void reset() noexcept {
+        if (!ptr_) return;
+        RefWireSlab* s = ptr_;
+        ptr_ = nullptr;
+        if (s->refs.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+            if (auto pool = s->owner) {
+                pool->release_one(s);
+            } else {
+                delete s;
+            }
+        }
+    }
+
+    explicit operator bool() const noexcept { return ptr_ != nullptr; }
+    RefWireSlab* get() const noexcept { return ptr_; }
+    RefWireSlab* operator->() const noexcept { return ptr_; }
+
+private:
+    RefWireSlab* ptr_{nullptr};
+};
+
+inline void acquire_wire_slabs(const std::shared_ptr<RefWireSlabPool>& pool,
+                               RefWireSlabHandle* out_handles, size_t count) {
+    if (count == 0) return;
+    RefWireSlab* raw[16];
+    size_t pos = 0;
+    while (pos < count) {
+        const size_t chunk = std::min<size_t>(16, count - pos);
+        pool->acquire_batch(raw, chunk);
+        for (size_t i = 0; i < chunk; ++i) {
+            pool->attach_owner(raw[i]);
+            out_handles[pos + i] = RefWireSlabHandle(raw[i]);
+        }
+        pos += chunk;
+    }
+}
+
 // ------------- 4. Power-of-2 Dynamic Circular Sequence Rings ----------------
 
 // Wrap-safe 32-bit sequence helpers.
