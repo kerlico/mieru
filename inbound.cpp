@@ -3460,7 +3460,9 @@ public:
             return;
         }
 
-        static constexpr uint64_t kPbufWriteTag = 0x7772'0000'0000'0000ULL;
+        static constexpr size_t kDummy = 0;
+        (void)kDummy;
+        (void)ring;
         bool link_dead = false;
         {
             std::lock_guard<std::mutex> slock(send_mutex_);
@@ -3484,51 +3486,15 @@ public:
                 tcp_cork_filled_ = 0;
             }
 
+            // Write directly on the shard thread via `::writev` instead of a
+            // synchronous `IORING_OP_WRITEV + submit_and_drain_matching` on
+            // the blocking `carrier_fd`, which avoids extra `io_uring_enter`
+            // syscalls and `io-wq` kernel-worker punting under real-WAN
+            // TCP send-buffer backpressure.
             auto flush_iovs = [&]() -> bool {
                 if (niov == 0 || total_wire == 0) return true;
-                int32_t wres = -EIO;
-                bool submitted = false;
-                if (ring.prep_writev(carrier_fd, iovs,
-                                     static_cast<uint32_t>(niov),
-                                     kPbufWriteTag)) {
-                    submitted = ring.submit_and_drain_matching(
-                        1,
-                        [&](const m::uring_abi::Cqe& c) noexcept {
-                            return c.user_data == kPbufWriteTag;
-                        },
-                        [&](const m::uring_abi::Cqe& c) noexcept {
-                            wres = c.res;
-                        },
-                        [&](const m::uring_abi::Cqe& c) noexcept {
-                            defer_shard_cqe(c);
-                        });
-                }
-                if (submitted && wres == static_cast<int32_t>(total_wire)) {
-                    last_wire_activity_ns_.store(now_ns,
-                                                 std::memory_order_relaxed);
-                    niov = 0;
-                    total_wire = 0;
-                    return true;
-                }
-                // Partial write or EAGAIN/fallback: finish remainder in exact order.
-                size_t done = (submitted && wres > 0)
-                                  ? static_cast<size_t>(wres)
-                                  : 0u;
-                if (submitted && wres < 0 && wres != -EINTR && wres != -EAGAIN &&
-                    wres != -EWOULDBLOCK) {
+                if (!write_all_iov_fd(carrier_fd, iovs, niov)) {
                     return false;
-                }
-                size_t idx = 0;
-                while (idx < niov && done >= iovs[idx].iov_len) {
-                    done -= iovs[idx].iov_len;
-                    ++idx;
-                }
-                for (size_t k = idx; k < niov; ++k) {
-                    const uint8_t* p =
-                        static_cast<const uint8_t*>(iovs[k].iov_base) + done;
-                    const size_t l = iovs[k].iov_len - done;
-                    done = 0;
-                    if (!write_all_fd(carrier_fd, p, l)) return false;
                 }
                 last_wire_activity_ns_.store(now_ns, std::memory_order_relaxed);
                 niov = 0;
@@ -7375,22 +7341,26 @@ size_t MieruSession::query_downlink_budget_bytes(int64_t& retry_after_ns,
         const int64_t lead_ns =
             std::chrono::duration_cast<std::chrono::nanoseconds>(next_tp - now_tp)
                 .count();
-        if (lead_ns > 2'000'000LL) {
+        if (lead_ns > 400'000LL) {
             retry_after_ns = lead_ns;
             return 0;
         }
     }
-    size_t avail_segs = std::min<size_t>(effective_win - flights_.size(), 104);
+    // Cap per-burst downlink emission to <= 24 datagrams (~30 KiB, ~0.5 ms
+    // pacing quantum) so concurrent streams do not overflow default Linux
+    // client `net.core.rmem_max` (212 KiB) over real WAN while retaining
+    // full `UDP_SEGMENT` GSO batching.
+    size_t avail_segs = std::min<size_t>(effective_win - flights_.size(), 24);
     const uint64_t rate_bps = bbr_.pacing_rate_bps_u64();
     if (rate_bps > 0) {
         const size_t wire_per_seg = max_frag + 84;
         const size_t paced_bytes =
-            static_cast<size_t>((rate_bps * 2500ULL) / 1'000'000ULL);
+            static_cast<size_t>((rate_bps * 500ULL) / 1'000'000ULL);
         const size_t paced_segs = std::clamp<size_t>(
-            paced_bytes / wire_per_seg, MieruLink::kMaxUdpTxBatch * 2, 104);
+            paced_bytes / wire_per_seg, MieruLink::kMaxUdpTxBatch, 24);
         avail_segs = std::min(avail_segs, paced_segs);
     }
-    return std::min<size_t>(131072, avail_segs * max_frag);
+    return std::min<size_t>(32768, avail_segs * max_frag);
 }
 
 bool MieruSession::write_app_nonblocking(const uint8_t* data, size_t len) {
@@ -8498,7 +8468,9 @@ private:
         e.write_enabled = want_write;
 #if KERLICO_HAS_LINUX_IO_URING
         if (use_uring_.load(std::memory_order_relaxed)) {
-            e.fixed_idx = uring_.register_fixed_fd(e.fd);
+            if (e.fixed_idx < 0) {
+                e.fixed_idx = uring_.register_fixed_fd(e.fd);
+            }
             sync_uring_entry_polls(e);
             return;
         }
@@ -8537,7 +8509,9 @@ private:
         e.write_enabled = want_write;
 #if KERLICO_HAS_LINUX_IO_URING
         if (use_uring_.load(std::memory_order_relaxed)) {
-            e.fixed_idx = uring_.register_fixed_fd(e.fd);
+            if (e.fixed_idx < 0) {
+                e.fixed_idx = uring_.register_fixed_fd(e.fd);
+            }
             sync_uring_entry_polls(e);
             return;
         }
@@ -9068,7 +9042,8 @@ private:
             wake_fixed_idx = uring_.register_fixed_fd(wake_pipe_[0]);
             // 128B headroom (nonce24+meta32+tag16+prefix<=32) + 16384B payload
             // + 64B tailroom (tag16+suffix<=32) for 100% in-place TCP sealing!
-            (void)uring_.init_pbuf_ring(/*count=*/64u, /*headroom=*/128u,
+            // 32 × 16576B = 518 KiB stays resident inside a 512 KiB per-core L2.
+            (void)uring_.init_pbuf_ring(/*count=*/32u, /*headroom=*/128u,
                                         /*data_len=*/m::DATA_FRAGMENT_MAX,
                                         /*tailroom=*/64u);
             (void)uring_.prep_poll_add_fixed(wake_pipe_[0], wake_fixed_idx,
@@ -9402,15 +9377,36 @@ private:
             } else
 #endif
             {
-                int timeout_ms = -1;
-                if (wait_ns == 0) {
-                    timeout_ms = 0;
-                } else if (wait_ns > 0) {
-                    timeout_ms = static_cast<int>(
-                        std::max<int64_t>(1, (wait_ns + 999'999LL) / 1'000'000LL));
+                int nev = -1;
+#ifdef __NR_epoll_pwait2
+                static std::atomic<bool> epoll_pwait2_ok{true};
+                if (wait_ns > 0 && wait_ns < 10'000'000LL &&
+                    epoll_pwait2_ok.load(std::memory_order_relaxed)) {
+                    struct timespec ets{
+                        static_cast<time_t>(wait_ns / 1'000'000'000LL),
+                        static_cast<long>(wait_ns % 1'000'000'000LL)};
+                    nev = static_cast<int>(::syscall(
+                        __NR_epoll_pwait2, ep_fd_, events.data(),
+                        static_cast<int>(events.size()), &ets, nullptr,
+                        size_t{0}));
+                    if (nev < 0 && errno == ENOSYS) {
+                        epoll_pwait2_ok.store(false, std::memory_order_relaxed);
+                    }
                 }
-                const int nev = ::epoll_wait(
-                    ep_fd_, events.data(), static_cast<int>(events.size()), timeout_ms);
+                if (nev < 0 && (wait_ns <= 0 || wait_ns >= 10'000'000LL ||
+                                !epoll_pwait2_ok.load(std::memory_order_relaxed)))
+#endif
+                {
+                    int timeout_ms = -1;
+                    if (wait_ns == 0) {
+                        timeout_ms = 0;
+                    } else if (wait_ns > 0) {
+                        timeout_ms = static_cast<int>(
+                            std::max<int64_t>(1, (wait_ns + 999'999LL) / 1'000'000LL));
+                    }
+                    nev = ::epoll_wait(
+                        ep_fd_, events.data(), static_cast<int>(events.size()), timeout_ms);
+                }
                 if (nev < 0) {
                     if (errno == EINTR) continue;
                     break;

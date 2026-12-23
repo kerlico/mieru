@@ -311,7 +311,8 @@ public:
 
         // BBRv3 ProbeBW_UP inflight_hi exponential probing when pipeline fills ceiling.
         if (inflight_hi_ < kMaxCwndSegs * mss_ && state_ == State::ProbeBW &&
-            (cycle_index_ & 7u) == 0 && inflight_bytes + acked_bytes >= inflight_hi_) {
+            (cycle_index_ & 7u) == 0 &&
+            (inflight_bytes + acked_bytes) * 10 >= inflight_hi_ * 9) {
             inflight_hi_ = std::min(kMaxCwndSegs * mss_,
                                     inflight_hi_ + probe_up_cnt_ * mss_);
             if (probe_up_cnt_ < 64) probe_up_cnt_ <<= 1;
