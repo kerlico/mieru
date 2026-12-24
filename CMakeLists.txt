@@ -22,6 +22,7 @@ if(PROJECT_IS_TOP_LEVEL)
 endif()
 
 if(KERLICO_BUILD_TESTS)
+  target_compile_definitions(kerlico-mieru PRIVATE KERLICO_MIERU_TESTS)
   kerlico_add_test(mieru SOURCES tests/mieru.cpp LIBS kerlico-mieru kerlico-crypto)
   kerlico_add_test(mieru_inbound SOURCES tests/inbound.cpp LIBS kerlico-mieru kerlico-crypto)
   kerlico_add_test(mieru_stress SOURCES tests/stress_boundary.cpp LIBS kerlico-mieru kerlico-crypto)

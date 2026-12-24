@@ -36,6 +36,10 @@
 using namespace kerlico;
 namespace m = kerlico::mieru;
 
+namespace kerlico {
+void test_mieru_reader_release();
+}
+
 namespace {
 
 size_t count_open_fds() noexcept {
@@ -253,6 +257,9 @@ int main() {
         m::csprng_bytes(warm, sizeof(warm));
     }
     const size_t baseline_fds = count_open_fds();
+
+    test_mieru_reader_release();
+    assert(count_open_fds() == baseline_fds);
 
     {
         ScopedEchoServers echo;

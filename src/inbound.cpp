@@ -20,6 +20,10 @@
 #include <deque>
 #include <fcntl.h>
 #include <functional>
+#ifdef KERLICO_MIERU_TESTS
+#include <cassert>
+#include <future>
+#endif
 #include <memory>
 #include <mutex>
 #include <netinet/in.h>
@@ -51,6 +55,10 @@
 namespace kerlico {
 
 namespace m = ::kerlico::mieru;
+
+#ifdef KERLICO_MIERU_TESTS
+void test_mieru_reader_release();
+#endif
 
 namespace {
 
@@ -2524,6 +2532,9 @@ using SessionHandlerFn =
 // ---------- Underlying TCP (Flat-Combining) / UDP (Batch Reactor) Link ------
 
 class MieruLink : public std::enable_shared_from_this<MieruLink> {
+#ifdef KERLICO_MIERU_TESTS
+    friend void ::kerlico::test_mieru_reader_release();
+#endif
 public:
     static constexpr size_t kMaxUdpTxBatch = 8;
     using UserDirGetterFn = const UserDirectory* (*)(void*) noexcept;
@@ -2573,7 +2584,12 @@ public:
         }
     }
 
-    ~MieruLink() { shutdown_and_join(); }
+    ~MieruLink() {
+        shutdown_and_join();
+        // The reader holds self until its loop exits. If it drops the last
+        // reference, it detaches instead of joining and still owns the pipe.
+        close_wake_pipe();
+    }
 
     void shutdown_and_join() {
         close_link();
@@ -2590,8 +2606,9 @@ public:
         }
         if (rt.joinable()) {
             rt.join();
+            // Only the joining caller knows the reader has stopped polling.
+            close_wake_pipe();
         }
-        close_wake_pipe();
     }
 
     void init_client(const std::string& username,
@@ -10593,6 +10610,26 @@ void handle_server_session(const std::shared_ptr<InboundSharedState>& state,
 }
 
 }  // namespace
+
+#ifdef KERLICO_MIERU_TESTS
+// Model the reader dropping the last link reference after the pool evicts it.
+void test_mieru_reader_release() {
+    auto link = std::make_shared<MieruLink>(Role::Client, false, -1, 1400, PeerKey{},
+                                            nullptr, nullptr, nullptr, nullptr);
+    assert(link->wake_pipe_[0] >= 0 && link->wake_pipe_[1] >= 0);
+    std::promise<void> ready, finished;
+    auto done = finished.get_future();
+    link->reader_thread_ = CompactThread([self = link, start = ready.get_future(),
+                                         end = std::move(finished)]() mutable {
+        start.wait();
+        self.reset();
+        end.set_value();
+    });
+    link.reset();
+    ready.set_value();
+    done.get();
+}
+#endif
 
 // ------------------------------------------------------------ MieruInbound --
 

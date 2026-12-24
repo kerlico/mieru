@@ -97,6 +97,8 @@ stateDiagram-v2
     CloseWait --> [*] : CloseSessionResponse
 ```
 
+The UDP reader holds a shared reference to its link until the reactor exits. An external owner closes the wake pipe after joining the reader. If the client pool evicts a dead link and the reader releases the last reference, the reader detaches during destruction and the destructor closes both pipe ends. The pipe lock protects closure and each closed descriptor is reset to -1.
+
 ## 6. Data plane
 
 - TCP: implicit-nonce stream AEAD; `K_sub = HChaCha20(K, nonce[0..16))` cached across 2^64 counter increments, re-derived only on carry wrap.
@@ -136,7 +138,7 @@ Landing `settings`:
 |---|---|
 | `mieru` | crypto, metadata, nonce and low-entropy codec against the official formulas and test vectors |
 | `mieru_inbound` | raw official wire TCP client (open/data/ACK/close, rotation, padding, wrong password, nonce replay); inbound ↔ landing TCP and UDP; official UDP carrier |
-| `mieru_stress` | capped boundary, fuzz, RACK-TLP, out-of-order permutations, user churn, teardown races, FD / memory leak checks, micro-benchmarks (≤ 4 workers, ≤ 16 MiB transfers) |
+| `mieru_stress` | last UDP link reference released on its reader thread, capped boundary, fuzz, RACK-TLP, out-of-order permutations, user churn, teardown races, FD / memory leak checks, micro-benchmarks (≤ 4 workers, ≤ 16 MiB transfers) |
 
 ## 10. Performance
 
