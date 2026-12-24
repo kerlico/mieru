@@ -1332,7 +1332,7 @@ public:
             std::lock_guard<std::mutex> lock(mu_);
             if (stopped_) return;
             queue_.push_back(std::move(task));
-            if (idle_workers_ == 0) {
+            if (queue_.size() > idle_workers_) {
                 ++live_workers_;
                 need_spawn = true;
             }
@@ -1340,7 +1340,7 @@ public:
         if (need_spawn) {
             spawn_worker();
         } else {
-            cv_.notify_one();
+            cv_.notify_all();
         }
     }
 
