@@ -1,0 +1,24 @@
+{
+  "inbounds": [
+    {
+      "tag": "mieru-tcp",
+      "protocol": "mieru",
+      "listen": "0.0.0.0",
+      "port": 2012,
+      "settings": { "transport": "tcp", "mtu": 1400 },
+      "users": [
+        { "email": "alice", "username": "alice", "password": "REPLACE_ME" }
+      ]
+    },
+    {
+      "tag": "mieru-udp",
+      "protocol": "mieru",
+      "listen": "0.0.0.0",
+      "port": 2013,
+      "settings": { "transport": "udp", "mtu": 1400 },
+      "users": [
+        { "email": "alice", "username": "alice", "password": "REPLACE_ME" }
+      ]
+    }
+  ]
+}

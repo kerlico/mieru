@@ -6,8 +6,8 @@
 #include "bbr.hpp"
 #include "containers.hpp"
 #include "uring.hpp"
-#include "../../core/parallel_crypto.hpp"
-#include "../../core/socket_tune.hpp"
+#include "kerlico/core/parallel_crypto.hpp"
+#include "kerlico/core/socket_tune.hpp"
 
 #include <algorithm>
 #include <arpa/inet.h>

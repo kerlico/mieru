@@ -15,9 +15,9 @@
 ///     `0x00 | BE16(len) | socks_udp_pkt | 0xff`).
 ///   - IPv4 and IPv6 (`IPV6_V6ONLY=1`) outer carriers.
 
-#include "../../core/domain.hpp"
-#include "../../dns/dns.hpp"
-#include "../../outbound/outbound.hpp"
+#include "kerlico/core/domain.hpp"
+#include "kerlico/dns/dns.hpp"
+#include "kerlico/outbound/outbound.hpp"
 #include "mieru.hpp"
 
 #include <chrono>

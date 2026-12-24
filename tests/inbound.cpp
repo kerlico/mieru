@@ -14,8 +14,8 @@
 //   5. Outbound landing policy failover [wrong_creds_mieru, good_mieru].
 //   6. IPv6 (::1) MieruInbound <-> make_mieru_landing when ::1 is available.
 
-#include "../inbound.hpp"
-#include "../mieru.hpp"
+#include "inbound.hpp"
+#include "mieru.hpp"
 
 #include <arpa/inet.h>
 #include <atomic>

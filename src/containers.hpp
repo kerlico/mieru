@@ -19,7 +19,7 @@
 ///   - SessionWorkerPool: Bounded LIFO reusable 1 MiB-stack worker pool with
 ///     deterministic shutdown join.
 
-#include "../../core/socket_tune.hpp"
+#include "kerlico/core/socket_tune.hpp"
 
 #if defined(__aarch64__) || defined(_M_ARM64)
 #include <arm_neon.h>

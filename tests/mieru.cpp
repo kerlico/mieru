@@ -1,11 +1,11 @@
 // mieru crypto, metadata, nonce, and low-entropy codec tests against the
 // official formulas and test vectors (enfein/mieru pkg/cipher, pkg/protocol).
 
-#include "../mieru.hpp"
-#include "../bbr.hpp"
-#include "../containers.hpp"
-#include "../uring.hpp"
-#include "../../../core/parallel_crypto.hpp"
+#include "mieru.hpp"
+#include "bbr.hpp"
+#include "containers.hpp"
+#include "uring.hpp"
+#include "kerlico/core/parallel_crypto.hpp"
 
 #include <openssl/aead.h>
 #include <openssl/hmac.h>

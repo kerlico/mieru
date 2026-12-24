@@ -5,10 +5,10 @@
 // Strictly capped to <= 4 concurrent client worker threads, paced bursts, and
 // bounded transfer sizes (<= 16 MiB) so local machines never stall or saturate.
 
-#include "../bbr.hpp"
-#include "../containers.hpp"
-#include "../inbound.hpp"
-#include "../mieru.hpp"
+#include "bbr.hpp"
+#include "containers.hpp"
+#include "inbound.hpp"
+#include "mieru.hpp"
 
 #include <algorithm>
 #include <arpa/inet.h>
