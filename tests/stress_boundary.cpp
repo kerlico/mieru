@@ -8,12 +8,14 @@
 #include "bbr.hpp"
 #include "containers.hpp"
 #include "inbound.hpp"
+#include "kerlico/core/listener.hpp"
 #include "mieru.hpp"
 
 #include <algorithm>
 #include <arpa/inet.h>
 #include <atomic>
 #include <cassert>
+#include <cerrno>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
@@ -88,7 +90,7 @@ uint64_t unix_now() noexcept {
             .count());
 }
 
-// Scoped stoppable TCP & UDP echo servers (cleanly joins all threads & closes all FDs!).
+// The listener loops borrow their sockets until shutdown joins both threads.
 class ScopedEchoServers {
 public:
     ScopedEchoServers() {
@@ -115,15 +117,12 @@ public:
         assert(::getsockname(udp_fd_, reinterpret_cast<sockaddr*>(&uaddr), &ulen) == 0);
         udp_port_ = ntohs(uaddr.sin_port);
 
+        assert(stop_pipe_.open());
+        assert(prepare_listener(tcp_lfd_));
         tcp_accept_ = std::thread([this]() {
-            while (!stop_.load(std::memory_order_acquire)) {
-                struct pollfd pfd{tcp_lfd_, POLLIN, 0};
-                if (::poll(&pfd, 1, 50) <= 0) continue;
-                int cfd = ::accept(tcp_lfd_, nullptr, nullptr);
-                if (cfd < 0) {
-                    if (stop_.load(std::memory_order_acquire)) break;
-                    continue;
-                }
+            for (;;) {
+                int cfd = accept_client(tcp_lfd_, stop_pipe_);
+                if (cfd < 0) break;
                 {
                     std::lock_guard<std::mutex> lock(mu_);
                     if (stop_.load(std::memory_order_acquire)) {
@@ -131,7 +130,6 @@ public:
                         break;
                     }
                     active_fds_.push_back(cfd);
-                    ++active_workers_;
                 }
                 std::thread([this, cfd]() {
                     uint8_t buf[16384];
@@ -151,23 +149,24 @@ public:
                         auto it = std::find(active_fds_.begin(), active_fds_.end(), cfd);
                         if (it != active_fds_.end()) active_fds_.erase(it);
                         ::close(cfd);
-                        if (active_workers_ > 0) --active_workers_;
+                        // Do not touch the fixture after releasing the lock.
+                        if (active_fds_.empty()) drained_cv_.notify_one();
                     }
-                    drained_cv_.notify_all();
                 }).detach();
             }
         });
 
         udp_worker_ = std::thread([this]() {
             uint8_t buf[65535];
-            while (!stop_.load(std::memory_order_acquire)) {
-                struct pollfd pfd{udp_fd_, POLLIN, 0};
-                if (::poll(&pfd, 1, 50) <= 0) continue;
+            while (stop_pipe_.wait_readable(udp_fd_) == 1) {
                 sockaddr_in peer{};
                 socklen_t plen = sizeof(peer);
-                ssize_t n = ::recvfrom(udp_fd_, buf, sizeof(buf), 0,
+                ssize_t n = ::recvfrom(udp_fd_, buf, sizeof(buf), MSG_DONTWAIT,
                                        reinterpret_cast<sockaddr*>(&peer), &plen);
-                if (n < 0) break;
+                if (n < 0) {
+                    if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
+                    break;
+                }
                 (void)::sendto(udp_fd_, buf, static_cast<size_t>(n), 0,
                                reinterpret_cast<sockaddr*>(&peer), plen);
             }
@@ -178,30 +177,17 @@ public:
 
     void shutdown() {
         if (stop_.exchange(true, std::memory_order_acq_rel)) return;
-        if (tcp_lfd_ >= 0) {
-            ::shutdown(tcp_lfd_, SHUT_RDWR);
-            ::close(tcp_lfd_);
-            tcp_lfd_ = -1;
-        }
-        if (udp_fd_ >= 0) {
-            ::close(udp_fd_);
-            udp_fd_ = -1;
-        }
-        std::vector<int> cfds;
-        {
-            std::lock_guard<std::mutex> lock(mu_);
-            cfds = active_fds_;
-        }
-        for (int cfd : cfds) {
-            ::shutdown(cfd, SHUT_RDWR);
-        }
-        if (tcp_accept_.joinable()) tcp_accept_.join();
-        if (udp_worker_.joinable()) udp_worker_.join();
-        {
-            std::unique_lock<std::mutex> lock(mu_);
-            drained_cv_.wait_for(lock, std::chrono::seconds(3),
-                                 [&] { return active_workers_ == 0; });
-        }
+        stop_pipe_.signal();
+        tcp_accept_.join();
+        udp_worker_.join();
+        ::close(tcp_lfd_);
+        ::close(udp_fd_);
+        stop_pipe_.reset();
+
+        // Workers close under the same lock, so shutdown cannot hit a reused fd.
+        std::unique_lock<std::mutex> lock(mu_);
+        for (int cfd : active_fds_) ::shutdown(cfd, SHUT_RDWR);
+        drained_cv_.wait(lock, [&] { return active_fds_.empty(); });
     }
 
     uint16_t tcp_port() const noexcept { return tcp_port_; }
@@ -216,7 +202,7 @@ private:
     std::mutex mu_;
     std::condition_variable drained_cv_;
     std::vector<int> active_fds_;
-    size_t active_workers_{0};
+    StopPipe stop_pipe_;
     std::thread tcp_accept_;
     std::thread udp_worker_;
 };
