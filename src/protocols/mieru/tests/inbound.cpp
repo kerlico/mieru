@@ -825,11 +825,27 @@ int main() {
     //    7d. UDP zero-window advertisement followed by proactive recovery ACK on pipe drain.
     {
         auto hashed_alice = m::hash_password("secret-pass", "alice");
-        uint8_t salt_raw[m::KEY_LEN];
-        m::time_salt_for_window(m::rounded_time_window(unix_now()), salt_raw);
-        auto alice_key = m::derive_key(
-            hashed_alice, std::vector<uint8_t>(salt_raw, salt_raw + m::KEY_LEN));
-        m::Aead alice_aead(alice_key);
+        const uint64_t alice_win0 = m::rounded_time_window(unix_now());
+        struct MultiWinAead {
+            std::vector<std::unique_ptr<m::Aead>> wins;
+            bool open_to(const uint8_t* nonce, const uint8_t* ct, size_t ct_len,
+                         uint8_t* out) const {
+                for (const auto& a : wins) {
+                    if (a->open_to(nonce, ct, ct_len, out)) return true;
+                }
+                return false;
+            }
+            bool seal_to(const uint8_t* nonce, const uint8_t* pt, size_t pt_len,
+                         uint8_t* out) const {
+                return wins[0]->seal_to(nonce, pt, pt_len, out);
+            }
+        } alice_aead;
+        for (int64_t d : {int64_t(0), int64_t(120), int64_t(-120), int64_t(240)}) {
+            uint8_t sr[m::KEY_LEN];
+            m::time_salt_for_window(static_cast<uint64_t>(int64_t(alice_win0) + d), sr);
+            auto k = m::derive_key(hashed_alice, std::vector<uint8_t>(sr, sr + m::KEY_LEN));
+            alice_aead.wins.push_back(std::make_unique<m::Aead>(k));
+        }
 
         auto build_udp_pkt = [&](const uint8_t meta32[m::METADATA_LEN], const uint8_t* payload,
                                  size_t payload_len, uint8_t out_nonce[m::NONCE_LEN]) {
@@ -1879,6 +1895,38 @@ int main() {
                2ULL * kMultiPortBytes);
         assert(zc_stats.get("user>>>zc2@test>>>traffic>>>downlink") ==
                2ULL * kMultiPortBytes);
+
+        // 10c. 4 MiB single-stream Mieru TCP bulk transfer with 256 KiB writes:
+        //      exercises 8/4-way SIMD `seal_meta32_stream_batch` + multi-core
+        //      `ParallelCryptoPool` payload encryption in `send_tcp_batch`,
+        //      8-segment 256 KiB `recv_and_seal_tcp_downlink_direct`, and
+        //      16-frame lookahead header peel + parallel payload decryption in
+        //      `MieruLink::tcp_reader_loop()`.
+        {
+            static constexpr size_t kBulkTcpBytes = 4 * 1024 * 1024;
+            std::vector<uint8_t> bulk_payload(kBulkTcpBytes);
+            for (size_t i = 0; i < bulk_payload.size(); ++i) {
+                bulk_payload[i] =
+                    static_cast<uint8_t>(((i * 97) ^ (i >> 10) ^ 0x5C) & 0xFF);
+            }
+            auto tcp_land = make_mieru_landing(MieruLandingConfig{
+                "127.0.0.1", zc_tcp, Transport::Tcp, "zcuser", "zcpass", nullptr});
+            auto s = tcp_land(Destination{"127.0.0.1", echo_port, Transport::Tcp});
+            assert(s != nullptr);
+            std::vector<uint8_t> bulk_echoed(kBulkTcpBytes);
+            std::thread rth([&]() {
+                read_stream_exact(*s, bulk_echoed.data(), bulk_echoed.size());
+            });
+            size_t off = 0;
+            while (off < bulk_payload.size()) {
+                const size_t step =
+                    std::min<size_t>(262144, bulk_payload.size() - off);
+                write_stream_all(*s, bulk_payload.data() + off, step);
+                off += step;
+            }
+            rth.join();
+            assert(bulk_echoed == bulk_payload);
+        }
     }
 
     std::printf("mieru inbound + landing end-to-end tests ok\n");

@@ -287,11 +287,35 @@ int main() {
         assert(inbound.listen_udp("127.0.0.1", udp_port, 1400));
 
         const auto alice_hashed = m::hash_password("pass-alice-123", "alice");
+        const uint64_t alice_win0 = m::rounded_time_window(unix_now());
         uint8_t salt_raw[m::KEY_LEN];
-        m::time_salt_for_window(m::rounded_time_window(unix_now()), salt_raw);
+        m::time_salt_for_window(alice_win0, salt_raw);
         uint8_t alice_key[m::KEY_LEN];
         m::derive_key_raw(alice_hashed.data(), salt_raw, alice_key);
-        m::Aead alice_aead(alice_key);
+        struct MultiWinAead {
+            std::vector<std::unique_ptr<m::Aead>> wins;
+            bool open_to(const uint8_t* nonce, const uint8_t* ct, size_t ct_len,
+                         uint8_t* out) const {
+                for (const auto& a : wins) {
+                    if (a->open_to(nonce, ct, ct_len, out)) return true;
+                }
+                return false;
+            }
+            bool seal_to(const uint8_t* nonce, const uint8_t* pt, size_t pt_len,
+                         uint8_t* out) const {
+                return wins[0]->seal_to(nonce, pt, pt_len, out);
+            }
+            auto bind_packet(const uint8_t* nonce) const {
+                return wins[0]->bind_packet(nonce);
+            }
+        } alice_aead;
+        for (int64_t d : {int64_t(0), int64_t(120), int64_t(-120), int64_t(240)}) {
+            uint8_t sr[m::KEY_LEN];
+            m::time_salt_for_window(static_cast<uint64_t>(int64_t(alice_win0) + d), sr);
+            uint8_t k[m::KEY_LEN];
+            m::derive_key_raw(alice_hashed.data(), sr, k);
+            alice_aead.wins.push_back(std::make_unique<m::Aead>(k));
+        }
         m::UserHintHasher alice_hint("alice");
 
         // =====================================================================

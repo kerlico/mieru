@@ -5,6 +5,7 @@
 #include "../bbr.hpp"
 #include "../containers.hpp"
 #include "../uring.hpp"
+#include "../../../core/parallel_crypto.hpp"
 
 #include <openssl/aead.h>
 #include <openssl/hmac.h>
@@ -1000,6 +1001,99 @@ int main() {
 
             ::close(u_rx);
             ::close(u_tx);
+        }
+    }
+
+    // Parallel StreamAead reservation (`try_reserve_parallel_nonces` +
+    // `seal_reserved_inplace` + `can_parallel_no_wrap` + `open_reserved_to` +
+    // `commit_parallel_advance`) matches sequential `StreamAead` byte-for-byte
+    // across 16 concurrent frames on `ParallelCryptoPool`!
+    {
+        UserHintHasher hint("alice");
+        StreamAead par_sealer(key_a.data());
+        StreamAead seq_sealer(key_a.data());
+
+        // Frame 0 establishes the random 24B stream nonce on `par_sealer`,
+        // then we bind that exact initial nonce on `seq_sealer`, `par_opener`,
+        // and `seq_opener` to verify 100% wire-format equivalence!
+        uint8_t first_buf[NONCE_LEN + 64 + TAG_LEN]{};
+        uint8_t first_plain[64];
+        for (size_t i = 0; i < sizeof(first_plain); ++i) {
+            first_plain[i] = static_cast<uint8_t>(i ^ 0xA5);
+        }
+        uint8_t* p_dst = first_buf;
+        assert(par_sealer.seal_into(hint, first_plain, sizeof(first_plain), p_dst));
+        assert(static_cast<size_t>(p_dst - first_buf) ==
+               NONCE_LEN + sizeof(first_plain) + TAG_LEN);
+
+        StreamAead par_opener(key_a.data(), first_buf);
+        StreamAead seq_opener(key_a.data(), first_buf);
+        seq_sealer.bind_first_nonce(first_buf);
+        uint8_t open_first_a[sizeof(first_plain)]{};
+        assert(PacketSubkeyAead(key_a.data(), first_buf)
+                   .open_to(first_buf + NONCE_LEN, sizeof(first_plain) + TAG_LEN,
+                            open_first_a));
+        assert(std::memcmp(open_first_a, first_plain, sizeof(first_plain)) == 0);
+
+        static constexpr size_t kParFrames = 16;
+        static constexpr size_t kFramePayload = 4096;
+        std::vector<std::vector<uint8_t>> orig_payloads(kParFrames);
+        std::vector<std::vector<uint8_t>> par_cipher(kParFrames);
+        std::vector<std::vector<uint8_t>> seq_cipher(kParFrames);
+        for (size_t f = 0; f < kParFrames; ++f) {
+            orig_payloads[f].resize(kFramePayload);
+            for (size_t i = 0; i < kFramePayload; ++i) {
+                orig_payloads[f][i] =
+                    static_cast<uint8_t>((i * 37 + f * 71 + 19) & 0xFF);
+            }
+            par_cipher[f].resize(kFramePayload + TAG_LEN);
+            std::memcpy(par_cipher[f].data(), orig_payloads[f].data(), kFramePayload);
+            seq_cipher[f].resize(kFramePayload + TAG_LEN);
+            uint8_t* sdst = seq_cipher[f].data();
+            assert(seq_sealer.seal_into(hint, orig_payloads[f].data(),
+                                        kFramePayload, sdst));
+        }
+
+        uint8_t seal_subkey[KEY_LEN]{};
+        uint64_t seal_first_lo = 0;
+        assert(par_sealer.try_reserve_parallel_nonces(kParFrames, seal_subkey,
+                                                      seal_first_lo));
+        kerlico::ParallelCryptoPool::instance().try_parallel_for(
+            kParFrames, 4, [&](size_t b, size_t e) noexcept {
+                for (size_t f = b; f < e; ++f) {
+                    StreamAead::seal_reserved_inplace(
+                        seal_subkey, seal_first_lo + f,
+                        par_cipher[f].data(), kFramePayload);
+                }
+            });
+
+        for (size_t f = 0; f < kParFrames; ++f) {
+            assert(par_cipher[f] == seq_cipher[f]);
+        }
+
+        uint8_t open_subkey[KEY_LEN]{};
+        uint64_t open_cur_lo = 0;
+        assert(par_opener.can_parallel_no_wrap(kParFrames, open_subkey, open_cur_lo));
+        bool par_ok[kParFrames]{};
+        kerlico::ParallelCryptoPool::instance().try_parallel_for(
+            kParFrames, 4, [&](size_t b, size_t e) noexcept {
+                for (size_t f = b; f < e; ++f) {
+                    par_ok[f] = StreamAead::open_reserved_to(
+                        open_subkey, open_cur_lo + 1 + f,
+                        par_cipher[f].data(), kFramePayload + TAG_LEN,
+                        par_cipher[f].data());
+                }
+            });
+        par_opener.commit_parallel_advance(kParFrames);
+
+        for (size_t f = 0; f < kParFrames; ++f) {
+            assert(par_ok[f]);
+            assert(std::memcmp(par_cipher[f].data(), orig_payloads[f].data(),
+                               kFramePayload) == 0);
+            uint8_t seq_plain[kFramePayload];
+            assert(seq_opener.open_next_to(seq_cipher[f].data(),
+                                           kFramePayload + TAG_LEN, seq_plain));
+            assert(std::memcmp(seq_plain, orig_payloads[f].data(), kFramePayload) == 0);
         }
     }
 

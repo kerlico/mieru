@@ -1218,6 +1218,85 @@ void hchacha20_neon_x4(const uint8_t key[KEY_LEN],
 }
 #endif
 
+#if defined(__x86_64__) || defined(_M_X64)
+// 4-way transposed x86_64 SSE2 HChaCha20: processes 4 independent 16-byte nonces
+// across the 4 32-bit XMM lanes with zero diagonal row shuffles and 8-instruction
+// in-register 4x4 transpose on load/store.
+void hchacha20_sse2_x4(const uint8_t key[KEY_LEN],
+                       const uint8_t nonces16[4][16],
+                       uint8_t out_subkeys[4][KEY_LEN]) noexcept {
+    __m128i x[16];
+    x[0] = _mm_set1_epi32(static_cast<int>(kChaChaSigma[0]));
+    x[1] = _mm_set1_epi32(static_cast<int>(kChaChaSigma[1]));
+    x[2] = _mm_set1_epi32(static_cast<int>(kChaChaSigma[2]));
+    x[3] = _mm_set1_epi32(static_cast<int>(kChaChaSigma[3]));
+    for (int w = 0; w < 8; ++w) {
+        x[4 + w] = _mm_set1_epi32(static_cast<int>(load_le32(key + 4 * w)));
+    }
+
+    const __m128i n0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(nonces16[0]));
+    const __m128i n1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(nonces16[1]));
+    const __m128i n2 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(nonces16[2]));
+    const __m128i n3 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(nonces16[3]));
+    const __m128i nt0 = _mm_unpacklo_epi32(n0, n1);
+    const __m128i nt1 = _mm_unpackhi_epi32(n0, n1);
+    const __m128i nt2 = _mm_unpacklo_epi32(n2, n3);
+    const __m128i nt3 = _mm_unpackhi_epi32(n2, n3);
+    x[12] = _mm_unpacklo_epi64(nt0, nt2);
+    x[13] = _mm_unpackhi_epi64(nt0, nt2);
+    x[14] = _mm_unpacklo_epi64(nt1, nt3);
+    x[15] = _mm_unpackhi_epi64(nt1, nt3);
+
+    auto qr = [&](int a, int b, int c, int d) noexcept {
+        x[a] = _mm_add_epi32(x[a], x[b]);
+        __m128i t16 = _mm_xor_si128(x[d], x[a]);
+        x[d] = _mm_or_si128(_mm_slli_epi32(t16, 16), _mm_srli_epi32(t16, 16));
+
+        x[c] = _mm_add_epi32(x[c], x[d]);
+        __m128i t12 = _mm_xor_si128(x[b], x[c]);
+        x[b] = _mm_or_si128(_mm_slli_epi32(t12, 12), _mm_srli_epi32(t12, 20));
+
+        x[a] = _mm_add_epi32(x[a], x[b]);
+        __m128i t8 = _mm_xor_si128(x[d], x[a]);
+        x[d] = _mm_or_si128(_mm_slli_epi32(t8, 8), _mm_srli_epi32(t8, 24));
+
+        x[c] = _mm_add_epi32(x[c], x[d]);
+        __m128i t7 = _mm_xor_si128(x[b], x[c]);
+        x[b] = _mm_or_si128(_mm_slli_epi32(t7, 7), _mm_srli_epi32(t7, 25));
+    };
+
+    for (int i = 0; i < 10; ++i) {
+        qr(0, 4, 8, 12);
+        qr(1, 5, 9, 13);
+        qr(2, 6, 10, 14);
+        qr(3, 7, 11, 15);
+        qr(0, 5, 10, 15);
+        qr(1, 6, 11, 12);
+        qr(2, 7, 8, 13);
+        qr(3, 4, 9, 14);
+    }
+
+    auto store_transposed16 = [&](__m128i a0, __m128i a1, __m128i a2,
+                                  __m128i a3, size_t off) noexcept {
+        const __m128i u0 = _mm_unpacklo_epi32(a0, a1);
+        const __m128i u1 = _mm_unpackhi_epi32(a0, a1);
+        const __m128i u2 = _mm_unpacklo_epi32(a2, a3);
+        const __m128i u3 = _mm_unpackhi_epi32(a2, a3);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(out_subkeys[0] + off),
+                         _mm_unpacklo_epi64(u0, u2));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(out_subkeys[1] + off),
+                         _mm_unpackhi_epi64(u0, u2));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(out_subkeys[2] + off),
+                         _mm_unpacklo_epi64(u1, u3));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(out_subkeys[3] + off),
+                         _mm_unpackhi_epi64(u1, u3));
+    };
+
+    store_transposed16(x[0], x[1], x[2], x[3], 0);
+    store_transposed16(x[12], x[13], x[14], x[15], 16);
+}
+#endif
+
 }  // namespace
 
 void csprng_bytes(uint8_t* out, size_t len) noexcept {
@@ -1315,6 +1394,8 @@ void hchacha20_subkey_batch4(const uint8_t key[KEY_LEN],
                              uint8_t out_subkeys[4][KEY_LEN]) noexcept {
 #if (defined(__aarch64__) || defined(_M_ARM64)) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
     hchacha20_neon_x4(key, nonces16, out_subkeys);
+#elif defined(__x86_64__) || defined(_M_X64)
+    hchacha20_sse2_x4(key, nonces16, out_subkeys);
 #else
     for (int i = 0; i < 4; ++i) {
         hchacha20_subkey(out_subkeys[i], key, nonces16[i]);
@@ -1330,6 +1411,9 @@ void hchacha20_subkey_batch8(const uint8_t key[KEY_LEN],
         hchacha20_avx2_x8(key, nonces16, out_subkeys);
         return;
     }
+    hchacha20_sse2_x4(key, nonces16, out_subkeys);
+    hchacha20_sse2_x4(key, nonces16 + 4, out_subkeys + 4);
+    return;
 #elif (defined(__aarch64__) || defined(_M_ARM64)) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
     hchacha20_neon_x4(key, nonces16, out_subkeys);
     hchacha20_neon_x4(key, nonces16 + 4, out_subkeys + 4);
@@ -1999,6 +2083,50 @@ void StreamAead::seal_reserved_into(const uint8_t subkey[KEY_LEN],
     dst += len + TAG_LEN;
 }
 
+void StreamAead::seal_reserved_inplace(const uint8_t subkey[KEY_LEN],
+                                       uint64_t nonce_lo64,
+                                       uint8_t* buf, size_t len) noexcept {
+    uint8_t ietf_nonce[IETF_NONCE_LEN]{};
+    store_be64(ietf_nonce + 4, nonce_lo64);
+    direct_ietf_seal_scatter(subkey, ietf_nonce, buf, len, buf, buf + len);
+}
+
+bool StreamAead::can_parallel_no_wrap(size_t max_ops,
+                                      uint8_t out_subkey[KEY_LEN],
+                                      uint64_t& out_cur_lo64) const noexcept {
+    if (!key_valid_ || !has_nonce_ || !sub_ok_ || max_ops == 0) {
+        return false;
+    }
+    if (UINT64_MAX - nonce_lo64_ < max_ops) [[unlikely]] {
+        return false;
+    }
+    std::memcpy(out_subkey, subkey_, KEY_LEN);
+    out_cur_lo64 = nonce_lo64_;
+    return true;
+}
+
+void StreamAead::commit_parallel_advance(size_t used_ops) noexcept {
+    if (used_ops == 0) return;
+    nonce_lo64_ += used_ops;
+    store_be64(nonce_ + 16, nonce_lo64_);
+    store_be64(ietf_nonce_ + 4, nonce_lo64_);
+}
+
+bool StreamAead::open_reserved_to(const uint8_t subkey[KEY_LEN],
+                                  uint64_t nonce_lo64,
+                                  const uint8_t* sealed, size_t sealed_len,
+                                  uint8_t* plain_out) noexcept {
+    if (sealed_len < TAG_LEN || sealed == nullptr) return false;
+    const size_t cipher_len = sealed_len - TAG_LEN;
+    if (cipher_len > 0 && plain_out == nullptr) return false;
+    uint8_t ietf_nonce[IETF_NONCE_LEN]{};
+    store_be64(ietf_nonce + 4, nonce_lo64);
+    uint8_t expected_tag[TAG_LEN];
+    std::memcpy(expected_tag, sealed + cipher_len, TAG_LEN);
+    return direct_ietf_open_gather(subkey, ietf_nonce, sealed, cipher_len,
+                                   expected_tag, plain_out);
+}
+
 bool StreamAead::open_next_to(const uint8_t* sealed, size_t sealed_len,
                               uint8_t* plain_out) noexcept {
     if (!has_nonce_ || sealed_len < TAG_LEN || sealed == nullptr) return false;
@@ -2552,5 +2680,84 @@ std::optional<DataMetadata> decode_data_metadata(const uint8_t* data,
     }
     return metadata;
 }
+
+#if defined(__x86_64__) || defined(_M_X64)
+// 4-way transposed x86_64 SSE2 HChaCha20: processes 4 independent 16-byte nonces
+// across the 4 32-bit XMM lanes with zero diagonal row shuffles and 8-instruction
+// in-register 4x4 transpose on load/store.
+void hchacha20_sse2_x4(const uint8_t key[KEY_LEN],
+                       const uint8_t nonces16[4][16],
+                       uint8_t out_subkeys[4][KEY_LEN]) noexcept {
+    __m128i x[16];
+    x[0] = _mm_set1_epi32(static_cast<int>(kChaChaSigma[0]));
+    x[1] = _mm_set1_epi32(static_cast<int>(kChaChaSigma[1]));
+    x[2] = _mm_set1_epi32(static_cast<int>(kChaChaSigma[2]));
+    x[3] = _mm_set1_epi32(static_cast<int>(kChaChaSigma[3]));
+    for (int w = 0; w < 8; ++w) {
+        x[4 + w] = _mm_set1_epi32(static_cast<int>(load_le32(key + 4 * w)));
+    }
+
+    const __m128i n0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(nonces16[0]));
+    const __m128i n1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(nonces16[1]));
+    const __m128i n2 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(nonces16[2]));
+    const __m128i n3 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(nonces16[3]));
+    const __m128i nt0 = _mm_unpacklo_epi32(n0, n1);
+    const __m128i nt1 = _mm_unpackhi_epi32(n0, n1);
+    const __m128i nt2 = _mm_unpacklo_epi32(n2, n3);
+    const __m128i nt3 = _mm_unpackhi_epi32(n2, n3);
+    x[12] = _mm_unpacklo_epi64(nt0, nt2);
+    x[13] = _mm_unpackhi_epi64(nt0, nt2);
+    x[14] = _mm_unpacklo_epi64(nt1, nt3);
+    x[15] = _mm_unpackhi_epi64(nt1, nt3);
+
+    auto qr = [&](int a, int b, int c, int d) noexcept {
+        x[a] = _mm_add_epi32(x[a], x[b]);
+        __m128i t16 = _mm_xor_si128(x[d], x[a]);
+        x[d] = _mm_or_si128(_mm_slli_epi32(t16, 16), _mm_srli_epi32(t16, 16));
+
+        x[c] = _mm_add_epi32(x[c], x[d]);
+        __m128i t12 = _mm_xor_si128(x[b], x[c]);
+        x[b] = _mm_or_si128(_mm_slli_epi32(t12, 12), _mm_srli_epi32(t12, 20));
+
+        x[a] = _mm_add_epi32(x[a], x[b]);
+        __m128i t8 = _mm_xor_si128(x[d], x[a]);
+        x[d] = _mm_or_si128(_mm_slli_epi32(t8, 8), _mm_srli_epi32(t8, 24));
+
+        x[c] = _mm_add_epi32(x[c], x[d]);
+        __m128i t7 = _mm_xor_si128(x[b], x[c]);
+        x[b] = _mm_or_si128(_mm_slli_epi32(t7, 7), _mm_srli_epi32(t7, 25));
+    };
+
+    for (int i = 0; i < 10; ++i) {
+        qr(0, 4, 8, 12);
+        qr(1, 5, 9, 13);
+        qr(2, 6, 10, 14);
+        qr(3, 7, 11, 15);
+        qr(0, 5, 10, 15);
+        qr(1, 6, 11, 12);
+        qr(2, 7, 8, 13);
+        qr(3, 4, 9, 14);
+    }
+
+    auto store_transposed16 = [&](__m128i a0, __m128i a1, __m128i a2,
+                                  __m128i a3, size_t off) noexcept {
+        const __m128i u0 = _mm_unpacklo_epi32(a0, a1);
+        const __m128i u1 = _mm_unpackhi_epi32(a0, a1);
+        const __m128i u2 = _mm_unpacklo_epi32(a2, a3);
+        const __m128i u3 = _mm_unpackhi_epi32(a2, a3);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(out_subkeys[0] + off),
+                         _mm_unpacklo_epi64(u0, u2));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(out_subkeys[1] + off),
+                         _mm_unpackhi_epi64(u0, u2));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(out_subkeys[2] + off),
+                         _mm_unpacklo_epi64(u1, u3));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(out_subkeys[3] + off),
+                         _mm_unpackhi_epi64(u1, u3));
+    };
+
+    store_transposed16(x[0], x[1], x[2], x[3], 0);
+    store_transposed16(x[12], x[13], x[14], x[15], 16);
+}
+#endif
 
 }  // namespace kerlico::mieru

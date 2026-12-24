@@ -6,6 +6,7 @@
 #include "bbr.hpp"
 #include "containers.hpp"
 #include "uring.hpp"
+#include "../../core/parallel_crypto.hpp"
 #include "../../core/socket_tune.hpp"
 
 #include <algorithm>
@@ -190,6 +191,22 @@ inline bool valid_timestamp_minutes(uint32_t stamp, uint32_t now_min) noexcept {
 inline int send_flags() noexcept {
 #ifdef MSG_NOSIGNAL
     return MSG_NOSIGNAL;
+#else
+    return 0;
+#endif
+}
+
+[[maybe_unused]] inline int send_flags_nowait() noexcept {
+#ifdef MSG_DONTWAIT
+    return send_flags() | MSG_DONTWAIT;
+#else
+    return send_flags();
+#endif
+}
+
+[[maybe_unused]] inline int recv_flags_nowait() noexcept {
+#ifdef MSG_DONTWAIT
+    return MSG_DONTWAIT;
 #else
     return 0;
 #endif
@@ -1232,6 +1249,10 @@ public:
         return adopted_uplink_error_;
     }
 
+    void credit_adopted_downlink(size_t bytes) noexcept {
+        credit_traffic_downlink(adopted_counters_, bytes);
+    }
+
 #if KERLICO_HAS_LINUX_IO_URING
     std::mutex& rx_mutex_for_batch() noexcept { return rx_mu_; }
 
@@ -1485,7 +1506,7 @@ public:
             if (has_adopted_target_.load(std::memory_order_acquire)) {
                 flush_adopted_uplink(false);
             } else {
-                rx_cv_.notify_one();
+                rx_cv_.notify_all();
             }
         }
     }
@@ -2378,7 +2399,7 @@ private:
                     rx_pending_batch_notify_.store(true, std::memory_order_relaxed);
                 } else {
                     rx_pending_batch_notify_.store(false, std::memory_order_relaxed);
-                    rx_cv_.notify_one();
+                    rx_cv_.notify_all();
                 }
             }
         } else if (offset < kDefaultWindow) {
@@ -2487,6 +2508,7 @@ private:
     uint16_t peer_window_{kDefaultWindow};
     uint32_t tx_waiters_{0};
     int64_t last_zw_probe_ns_{0};
+    int64_t last_keepalive_probe_ns_{steady_now_ns()};
     int64_t tlp_deadline_ns_{0};
     bool tlp_armed_{false};
     bool close_sent_{false};
@@ -2828,7 +2850,7 @@ public:
                         if (it == &node) {
                             my_status = SendStatus::Fatal;
                         } else {
-                            it->cv->notify_one();
+                            it->cv->notify_all();
                         }
                         it = nxt;
                     }
@@ -2849,6 +2871,135 @@ public:
                     while (current_list) {
                         TcpCombineNode* cur = current_list;
                         while (cur->next_idx < cur->count) {
+                            // Fast multi-core parallel batch path when stream
+                            // subkey is active and >= 3 segments are queued!
+                            const size_t rem_specs = cur->count - cur->next_idx;
+                            if (rem_specs >= 3 && tcp_send_.has_nonce()) {
+                                static constexpr size_t kMaxParSpecs = 16;
+                                const size_t max_n =
+                                    std::min<size_t>(rem_specs, kMaxParSpecs);
+                                size_t batch_n = 0;
+                                size_t total_est = 0;
+                                size_t total_ops = 0;
+                                size_t total_pay_bytes = 0;
+                                size_t foff[kMaxParSpecs];
+                                uint64_t meta_off_op[kMaxParSpecs];
+                                uint64_t pay_off_op[kMaxParSpecs];
+
+                                for (size_t k = 0; k < max_n; ++k) {
+                                    const TcpSegmentSpec& spk =
+                                        cur->specs[cur->next_idx + k];
+                                    const size_t est_k =
+                                        m::METADATA_LEN + m::TAG_LEN +
+                                        spk.pad.prefix_len +
+                                        (spk.payload_len > 0
+                                             ? (spk.payload_len + m::TAG_LEN)
+                                             : 0) +
+                                        spk.pad.suffix_len;
+                                    if ((filled + total_est) > 0 &&
+                                        (filled + total_est + est_k) >
+                                            tcp_tx_buf_.capacity() &&
+                                        (filled + total_est) >=
+                                            kFlatCombineFlushCap) {
+                                        break;
+                                    }
+                                    foff[k] = filled + total_est;
+                                    meta_off_op[k] = total_ops;
+                                    total_ops += 1;
+                                    if (spk.payload_len > 0) {
+                                        if (spk.payload == nullptr) {
+                                            batch_n = 0;
+                                            break;
+                                        }
+                                        pay_off_op[k] = total_ops;
+                                        total_ops += 1;
+                                        total_pay_bytes += spk.payload_len;
+                                    } else {
+                                        pay_off_op[k] = 0;
+                                    }
+                                    total_est += est_k;
+                                    ++batch_n;
+                                }
+
+                                uint8_t subkey[m::KEY_LEN];
+                                uint64_t first_lo64 = 0;
+                                if (batch_n >= 3 &&
+                                    tcp_send_.try_reserve_parallel_nonces(
+                                        total_ops, subkey, first_lo64)) {
+                                    if (filled + total_est >
+                                        tcp_tx_buf_.capacity()) {
+                                        tcp_tx_buf_.ensure_capacity(
+                                            std::max(filled + total_est,
+                                                     tcp_tx_buf_.capacity() * 2),
+                                            filled);
+                                    }
+                                    uint8_t* base = tcp_tx_buf_.data();
+                                    uint64_t meta_lo[kMaxParSpecs];
+                                    alignas(16) uint8_t
+                                        plain_meta[kMaxParSpecs][m::METADATA_LEN];
+                                    alignas(16) uint8_t sealed_meta
+                                        [kMaxParSpecs][m::METADATA_LEN + m::TAG_LEN];
+                                    for (size_t k = 0; k < batch_n; ++k) {
+                                        meta_lo[k] = first_lo64 + meta_off_op[k];
+                                        std::memcpy(
+                                            plain_meta[k],
+                                            cur->specs[cur->next_idx + k].meta32,
+                                            m::METADATA_LEN);
+                                    }
+                                    seal_meta32_stream_batch(
+                                        subkey, meta_lo, plain_meta, batch_n,
+                                        sealed_meta);
+
+                                    for (size_t k = 0; k < batch_n; ++k) {
+                                        const TcpSegmentSpec& spk =
+                                            cur->specs[cur->next_idx + k];
+                                        uint8_t* pk = base + foff[k];
+                                        std::memcpy(pk, sealed_meta[k],
+                                                    m::METADATA_LEN + m::TAG_LEN);
+                                        pk += m::METADATA_LEN + m::TAG_LEN;
+                                        if (spk.pad.prefix_len > 0) {
+                                            std::memcpy(pk, spk.pad.prefix,
+                                                        spk.pad.prefix_len);
+                                            pk += spk.pad.prefix_len;
+                                        }
+                                        if (spk.payload_len > 0) {
+                                            pk += spk.payload_len + m::TAG_LEN;
+                                        }
+                                        if (spk.pad.suffix_len > 0) {
+                                            std::memcpy(pk, spk.pad.suffix,
+                                                        spk.pad.suffix_len);
+                                        }
+                                    }
+
+                                    const size_t min_par =
+                                        (total_pay_bytes >= 98304) ? 3 : 17;
+                                    const size_t base_idx = cur->next_idx;
+                                    ParallelCryptoPool::instance().try_parallel_for(
+                                        batch_n, min_par,
+                                        [&](size_t b, size_t e) noexcept {
+                                            for (size_t k = b; k < e; ++k) {
+                                                const TcpSegmentSpec& spk =
+                                                    cur->specs[base_idx + k];
+                                                if (spk.payload_len == 0) continue;
+                                                uint8_t* pay_dst =
+                                                    base + foff[k] +
+                                                    m::METADATA_LEN +
+                                                    m::TAG_LEN +
+                                                    spk.pad.prefix_len;
+                                                m::StreamAead::seal_reserved_into(
+                                                    subkey,
+                                                    first_lo64 + pay_off_op[k],
+                                                    spk.payload,
+                                                    spk.payload_len, pay_dst);
+                                            }
+                                        });
+
+                                    filled += total_est;
+                                    cur->next_idx += batch_n;
+                                    continue;
+                                }
+                            }
+
                             const TcpSegmentSpec& sp = cur->specs[cur->next_idx];
                             const size_t est =
                                 m::NONCE_LEN + m::METADATA_LEN + m::TAG_LEN +
@@ -2938,7 +3089,7 @@ public:
                             if (it == &node) {
                                 my_status = st;
                             } else {
-                                it->cv->notify_one();
+                                it->cv->notify_all();
                             }
                             it = nxt;
                         }
@@ -3317,7 +3468,7 @@ public:
                 }
             }
             if (!link_dead) {
-                static constexpr size_t kDirectSegs = 4;
+                static constexpr size_t kDirectSegs = 8;
                 SegmentPadding pads[kDirectSegs];
                 size_t frame_off[kDirectSegs + 1];
                 size_t payload_off[kDirectSegs];
@@ -3335,7 +3486,7 @@ public:
 
                 const size_t need_cap =
                     std::max<size_t>(frame_off[kDirectSegs],
-                                     kFlatCombineFlushCap + 140000);
+                                     kFlatCombineFlushCap + 275000);
                 tcp_tx_buf_.ensure_capacity(need_cap, tcp_cork_filled_);
 
                 uint8_t* base_ptr = tcp_tx_buf_.data();
@@ -3379,25 +3530,81 @@ public:
                 const uint32_t now_min = minutes_now_at(now_ns);
                 const uint32_t sid = sess.id();
                 const m::UserHintHasher& hint = sess.user_hint();
-                uint8_t meta32[m::METADATA_LEN];
                 uint8_t* frame_end = base_ptr + tcp_cork_filled_;
-                size_t rem = total_plain;
-                for (size_t b = 0; b < used_segs; ++b) {
-                    const size_t chunk_len =
-                        std::min<size_t>(m::DATA_FRAGMENT_MAX, rem);
-                    rem -= chunk_len;
-                    encode_plain_data_meta32(
-                        proto, now_min, sid,
-                        base_seq + static_cast<uint32_t>(b), unack, win, 0,
-                        pads[b].prefix_len, static_cast<uint16_t>(chunk_len),
-                        pads[b].suffix_len, meta32);
-                    if (!tcp_send_.seal_frame_inplace(
-                            hint, meta32, pads[b].prefix, pads[b].prefix_len,
-                            chunk_len, pads[b].suffix, pads[b].suffix_len,
-                            base_ptr + frame_off[b], frame_end)) {
-                        close_link_locked_fd();
-                        link_dead = true;
-                        break;
+
+                uint8_t subkey[m::KEY_LEN];
+                uint64_t first_lo64 = 0;
+                if (used_segs >= 3 && tcp_send_.has_nonce() &&
+                    tcp_send_.try_reserve_parallel_nonces(
+                        used_segs * 2, subkey, first_lo64)) {
+                    uint64_t meta_lo[kDirectSegs];
+                    size_t chunk_lens[kDirectSegs];
+                    alignas(16) uint8_t plain_meta[kDirectSegs][m::METADATA_LEN];
+                    alignas(16) uint8_t
+                        sealed_meta[kDirectSegs][m::METADATA_LEN + m::TAG_LEN];
+                    size_t rem = total_plain;
+                    for (size_t b = 0; b < used_segs; ++b) {
+                        const size_t cl =
+                            std::min<size_t>(m::DATA_FRAGMENT_MAX, rem);
+                        rem -= cl;
+                        chunk_lens[b] = cl;
+                        meta_lo[b] = first_lo64 + 2 * b;
+                        encode_plain_data_meta32(
+                            proto, now_min, sid,
+                            base_seq + static_cast<uint32_t>(b), unack, win, 0,
+                            pads[b].prefix_len, static_cast<uint16_t>(cl),
+                            pads[b].suffix_len, plain_meta[b]);
+                    }
+                    seal_meta32_stream_batch(subkey, meta_lo, plain_meta,
+                                             used_segs, sealed_meta);
+                    for (size_t b = 0; b < used_segs; ++b) {
+                        uint8_t* p = base_ptr + frame_off[b];
+                        std::memcpy(p, sealed_meta[b],
+                                    m::METADATA_LEN + m::TAG_LEN);
+                        p += m::METADATA_LEN + m::TAG_LEN;
+                        if (pads[b].prefix_len > 0) {
+                            std::memcpy(p, pads[b].prefix, pads[b].prefix_len);
+                        }
+                        uint8_t* suf_dst =
+                            base_ptr + payload_off[b] + chunk_lens[b] +
+                            m::TAG_LEN;
+                        if (pads[b].suffix_len > 0) {
+                            std::memcpy(suf_dst, pads[b].suffix,
+                                        pads[b].suffix_len);
+                        }
+                        frame_end = suf_dst + pads[b].suffix_len;
+                    }
+                    const size_t min_par = (total_plain >= 98304) ? 3 : 17;
+                    ParallelCryptoPool::instance().try_parallel_for(
+                        used_segs, min_par, [&](size_t b, size_t e) noexcept {
+                            for (size_t k = b; k < e; ++k) {
+                                m::StreamAead::seal_reserved_inplace(
+                                    subkey, first_lo64 + 2 * k + 1,
+                                    base_ptr + payload_off[k], chunk_lens[k]);
+                            }
+                        });
+                } else {
+                    uint8_t meta32[m::METADATA_LEN];
+                    size_t rem = total_plain;
+                    for (size_t b = 0; b < used_segs; ++b) {
+                        const size_t chunk_len =
+                            std::min<size_t>(m::DATA_FRAGMENT_MAX, rem);
+                        rem -= chunk_len;
+                        encode_plain_data_meta32(
+                            proto, now_min, sid,
+                            base_seq + static_cast<uint32_t>(b), unack, win, 0,
+                            pads[b].prefix_len,
+                            static_cast<uint16_t>(chunk_len),
+                            pads[b].suffix_len, meta32);
+                        if (!tcp_send_.seal_frame_inplace(
+                                hint, meta32, pads[b].prefix,
+                                pads[b].prefix_len, chunk_len, pads[b].suffix,
+                                pads[b].suffix_len, base_ptr + frame_off[b],
+                                frame_end)) {
+                            close_link_locked_fd();
+                            link_dead = true;
+                            break;
+                        }
                     }
                 }
 
@@ -3405,6 +3612,7 @@ public:
                     tcp_cork_filled_ =
                         static_cast<size_t>(frame_end - base_ptr);
                     out_plain_bytes = n;
+                    sess.credit_adopted_downlink(total_plain);
                     if (tcp_cork_filled_ >= kFlatCombineFlushCap ||
                         tcp_cork_depth_ == 0) {
                         const size_t flush_n = tcp_cork_filled_;
@@ -3502,9 +3710,139 @@ public:
                 return true;
             };
 
-            uint8_t meta32[m::METADATA_LEN];
-            for (size_t i = 0; i < count && !link_dead; ++i) {
-                auto& it = items[i];
+            size_t idx = 0;
+            while (idx < count && !link_dead) {
+                if (count - idx >= 4 && tcp_send_.has_nonce() && niov <= 32) {
+                    static constexpr size_t kMaxPbufPar = 32;
+                    size_t v_idx[kMaxPbufPar];
+                    SegmentPadding v_pad[kMaxPbufPar];
+                    uint8_t* v_fstart[kMaxPbufPar];
+                    size_t v_wlen[kMaxPbufPar];
+                    alignas(16) uint8_t v_meta[kMaxPbufPar][m::METADATA_LEN];
+                    size_t vcnt = 0;
+                    size_t sum_plain = 0;
+                    const size_t scan_end =
+                        std::min(count, idx + std::min<size_t>(kMaxPbufPar, 64 - niov));
+                    for (; idx < scan_end; ++idx) {
+                        auto& it = items[idx];
+                        if (!it.sess || !it.pbuf_data || it.n_plain == 0 ||
+                            it.n_plain > m::DATA_FRAGMENT_MAX) {
+                            it.ok = false;
+                            continue;
+                        }
+                        uint8_t proto = 0;
+                        uint32_t base_seq = 0;
+                        uint32_t unack = 0;
+                        uint16_t win = 0;
+                        if (!it.sess->claim_tcp_downlink_batch(
+                                1, now_ns, proto, base_seq, unack, win)) {
+                            it.ok = false;
+                            continue;
+                        }
+                        choose_padding(true, mtu_, it.n_plain, false,
+                                       v_pad[vcnt]);
+                        const size_t hdr_len = m::METADATA_LEN + m::TAG_LEN +
+                                               v_pad[vcnt].prefix_len;
+                        v_fstart[vcnt] = it.pbuf_data - hdr_len;
+                        v_wlen[vcnt] = hdr_len + it.n_plain + m::TAG_LEN +
+                                       v_pad[vcnt].suffix_len;
+                        encode_plain_data_meta32(
+                            proto, now_min, it.sess->id(), base_seq, unack, win,
+                            0, v_pad[vcnt].prefix_len,
+                            static_cast<uint16_t>(it.n_plain),
+                            v_pad[vcnt].suffix_len, v_meta[vcnt]);
+                        v_idx[vcnt++] = idx;
+                        sum_plain += it.n_plain;
+                    }
+
+                    uint8_t subkey[m::KEY_LEN];
+                    uint64_t first_lo64 = 0;
+                    if (vcnt > 0 &&
+                        tcp_send_.try_reserve_parallel_nonces(
+                            vcnt * 2, subkey, first_lo64)) {
+                        uint64_t meta_lo[kMaxPbufPar];
+                        alignas(16) uint8_t
+                            sealed_meta[kMaxPbufPar][m::METADATA_LEN + m::TAG_LEN];
+                        for (size_t k = 0; k < vcnt; ++k) {
+                            meta_lo[k] = first_lo64 + 2 * k;
+                        }
+                        seal_meta32_stream_batch(subkey, meta_lo, v_meta, vcnt,
+                                                 sealed_meta);
+                        for (size_t k = 0; k < vcnt; ++k) {
+                            auto& it = items[v_idx[k]];
+                            uint8_t* p = v_fstart[k];
+                            std::memcpy(p, sealed_meta[k],
+                                        m::METADATA_LEN + m::TAG_LEN);
+                            if (v_pad[k].prefix_len > 0) {
+                                std::memcpy(p + m::METADATA_LEN + m::TAG_LEN,
+                                            v_pad[k].prefix,
+                                            v_pad[k].prefix_len);
+                            }
+                            if (v_pad[k].suffix_len > 0) {
+                                std::memcpy(it.pbuf_data + it.n_plain +
+                                                m::TAG_LEN,
+                                            v_pad[k].suffix,
+                                            v_pad[k].suffix_len);
+                            }
+                            it.ok = true;
+                            it.sess->credit_adopted_downlink(it.n_plain);
+                            iovs[niov].iov_base = v_fstart[k];
+                            iovs[niov].iov_len = v_wlen[k];
+                            total_wire += v_wlen[k];
+                            ++niov;
+                        }
+                        const size_t min_par = (sum_plain >= 98304) ? 4 : 65;
+                        ParallelCryptoPool::instance().try_parallel_for(
+                            vcnt, min_par, [&](size_t b, size_t e) noexcept {
+                                for (size_t k = b; k < e; ++k) {
+                                    auto& it = items[v_idx[k]];
+                                    m::StreamAead::seal_reserved_inplace(
+                                        subkey, first_lo64 + 2 * k + 1,
+                                        it.pbuf_data, it.n_plain);
+                                }
+                            });
+                        if (niov >= 64 || total_wire >= kFlatCombineFlushCap) {
+                            if (!flush_iovs()) {
+                                close_link_locked_fd();
+                                link_dead = true;
+                                break;
+                            }
+                        }
+                        continue;
+                    }
+                    // Fallback if 64-bit nonce wrapped (1 in 2^64): seal sequentially.
+                    for (size_t k = 0; k < vcnt && !link_dead; ++k) {
+                        auto& it = items[v_idx[k]];
+                        uint8_t* fend = v_fstart[k];
+                        if (!tcp_send_.seal_frame_inplace(
+                                it.sess->user_hint(), v_meta[k], v_pad[k].prefix,
+                                v_pad[k].prefix_len, it.n_plain, v_pad[k].suffix,
+                                v_pad[k].suffix_len, v_fstart[k], fend)) {
+                            close_link_locked_fd();
+                            link_dead = true;
+                            it.ok = false;
+                            break;
+                        }
+                        it.ok = true;
+                        it.sess->credit_adopted_downlink(it.n_plain);
+                        const size_t wlen =
+                            static_cast<size_t>(fend - v_fstart[k]);
+                        iovs[niov].iov_base = v_fstart[k];
+                        iovs[niov].iov_len = wlen;
+                        total_wire += wlen;
+                        ++niov;
+                    }
+                    if (!link_dead &&
+                        (niov >= 64 || total_wire >= kFlatCombineFlushCap) &&
+                        !flush_iovs()) {
+                        close_link_locked_fd();
+                        link_dead = true;
+                    }
+                    continue;
+                }
+
+                uint8_t meta32[m::METADATA_LEN];
+                auto& it = items[idx++];
                 if (!it.sess || !it.pbuf_data || it.n_plain == 0 ||
                     it.n_plain > m::DATA_FRAGMENT_MAX) {
                     it.ok = false;
@@ -3541,6 +3879,7 @@ public:
                     break;
                 }
                 it.ok = true;
+                it.sess->credit_adopted_downlink(it.n_plain);
                 const size_t wlen = static_cast<size_t>(frame_end - frame_start);
                 iovs[niov].iov_base = frame_start;
                 iovs[niov].iov_len = wlen;
@@ -3650,6 +3989,7 @@ public:
                 uint8_t* base_ptr = tcp_tx_buf_.data();
 
                 struct iovec read_iovs[kMaxStreamsPerBatch][kSegsPerStream];
+                struct msghdr read_mhs[kMaxStreamsPerBatch]{};
                 size_t queued_reads = 0;
                 for (size_t s = 0; s < batch; ++s) {
                     for (size_t b = 0; b < kSegsPerStream; ++b) {
@@ -3657,9 +3997,11 @@ public:
                             base_ptr + payload_off[s][b];
                         read_iovs[s][b].iov_len = m::DATA_FRAGMENT_MAX;
                     }
-                    if (ring.prep_readv(items[pos + s].target_fd, read_iovs[s],
-                                        static_cast<uint32_t>(kSegsPerStream),
-                                        kBatchReadTag | s)) {
+                    read_mhs[s].msg_iov = read_iovs[s];
+                    read_mhs[s].msg_iovlen = kSegsPerStream;
+                    if (ring.prep_recvmsg(items[pos + s].target_fd,
+                                          &read_mhs[s], recv_flags_nowait(),
+                                          kBatchReadTag | s)) {
                         ++queued_reads;
                     }
                 }
@@ -3761,6 +4103,7 @@ public:
                     if (link_dead) break;
                     it.ok = true;
                     it.n_plain = static_cast<ssize_t>(total_plain);
+                    it.sess->credit_adopted_downlink(total_plain);
                     out_iov[out_iov_cnt++] = iovec{
                         region_start,
                         static_cast<size_t>(frame_end - region_start)};
@@ -3797,6 +4140,48 @@ public:
 #endif
 
 private:
+    static void seal_meta32_stream_batch(
+        const uint8_t subkey[m::KEY_LEN], const uint64_t* meta_lo64,
+        const uint8_t (*plain_meta)[m::METADATA_LEN], size_t count,
+        uint8_t (*out_sealed)[m::METADATA_LEN + m::TAG_LEN]) noexcept {
+        if (count == 0) return;
+        alignas(16) uint8_t sub8[8][m::KEY_LEN];
+        const size_t fill_sub = std::min<size_t>(count >= 4 ? (count >= 8 ? 8 : 4) : 0, 8);
+        for (size_t j = 0; j < fill_sub; ++j) {
+            std::memcpy(sub8[j], subkey, m::KEY_LEN);
+        }
+        size_t pos = 0;
+        while (pos + 8 <= count) {
+            alignas(16) uint8_t non8[8][m::NONCE_LEN]{};
+            for (size_t j = 0; j < 8; ++j) {
+                const uint64_t v = meta_lo64[pos + j];
+                for (int b = 7; b >= 0; --b) {
+                    non8[j][16 + (7 - b)] = static_cast<uint8_t>((v >> (b * 8)) & 0xFFu);
+                }
+            }
+            m::chacha20_poly1305_seal_meta32_batch8(
+                sub8, non8, plain_meta + pos, out_sealed + pos);
+            pos += 8;
+        }
+        if (pos + 4 <= count) {
+            alignas(16) uint8_t non4[4][m::NONCE_LEN]{};
+            for (size_t j = 0; j < 4; ++j) {
+                const uint64_t v = meta_lo64[pos + j];
+                for (int b = 7; b >= 0; --b) {
+                    non4[j][16 + (7 - b)] = static_cast<uint8_t>((v >> (b * 8)) & 0xFFu);
+                }
+            }
+            m::chacha20_poly1305_seal_meta32_batch4(
+                sub8, non4, plain_meta + pos, out_sealed + pos);
+            pos += 4;
+        }
+        for (; pos < count; ++pos) {
+            uint8_t* dst = out_sealed[pos];
+            m::StreamAead::seal_reserved_into(
+                subkey, meta_lo64[pos], plain_meta[pos], m::METADATA_LEN, dst);
+        }
+    }
+
 #if defined(__linux__) && KERLICO_HAS_LINUX_IO_URING
     bool recv_and_seal_tcp_downlink_direct_locked(int carrier_fd,
                                                   int target_fd,
@@ -3806,7 +4191,7 @@ private:
                                                   bool& out_link_dead) {
         out_plain_bytes = 0;
         out_eagain = false;
-        static constexpr size_t kDirectSegs = 4;
+        static constexpr size_t kDirectSegs = 8;
         SegmentPadding pads[kDirectSegs];
         size_t frame_off[kDirectSegs + 1];
         size_t payload_off[kDirectSegs];
@@ -3822,7 +4207,7 @@ private:
         }
         tcp_tx_buf_.ensure_capacity(
             std::max<size_t>(frame_off[kDirectSegs],
-                             kFlatCombineFlushCap + 140000),
+                             kFlatCombineFlushCap + 275000),
             tcp_cork_filled_);
         uint8_t* base_ptr = tcp_tx_buf_.data();
         struct iovec iov[kDirectSegs];
@@ -3858,28 +4243,80 @@ private:
         const uint32_t now_min = minutes_now_at(now_ns);
         const uint32_t sid = sess.id();
         const m::UserHintHasher& hint = sess.user_hint();
-        uint8_t meta32[m::METADATA_LEN];
         uint8_t* frame_end = base_ptr + tcp_cork_filled_;
-        size_t rem = total_plain;
-        for (size_t b = 0; b < used_segs; ++b) {
-            const size_t chunk_len =
-                std::min<size_t>(m::DATA_FRAGMENT_MAX, rem);
-            rem -= chunk_len;
-            encode_plain_data_meta32(
-                proto, now_min, sid, base_seq + static_cast<uint32_t>(b), unack,
-                win, 0, pads[b].prefix_len, static_cast<uint16_t>(chunk_len),
-                pads[b].suffix_len, meta32);
-            if (!tcp_send_.seal_frame_inplace(
-                    hint, meta32, pads[b].prefix, pads[b].prefix_len, chunk_len,
-                    pads[b].suffix, pads[b].suffix_len, base_ptr + frame_off[b],
-                    frame_end)) {
-                close_link_locked_fd();
-                out_link_dead = true;
-                return false;
+
+        uint8_t subkey[m::KEY_LEN];
+        uint64_t first_lo64 = 0;
+        if (used_segs >= 3 && tcp_send_.has_nonce() &&
+            tcp_send_.try_reserve_parallel_nonces(used_segs * 2, subkey,
+                                                  first_lo64)) {
+            uint64_t meta_lo[kDirectSegs];
+            size_t chunk_lens[kDirectSegs];
+            alignas(16) uint8_t plain_meta[kDirectSegs][m::METADATA_LEN];
+            alignas(16) uint8_t
+                sealed_meta[kDirectSegs][m::METADATA_LEN + m::TAG_LEN];
+            size_t rem = total_plain;
+            for (size_t b = 0; b < used_segs; ++b) {
+                const size_t cl = std::min<size_t>(m::DATA_FRAGMENT_MAX, rem);
+                rem -= cl;
+                chunk_lens[b] = cl;
+                meta_lo[b] = first_lo64 + 2 * b;
+                encode_plain_data_meta32(
+                    proto, now_min, sid, base_seq + static_cast<uint32_t>(b),
+                    unack, win, 0, pads[b].prefix_len,
+                    static_cast<uint16_t>(cl), pads[b].suffix_len,
+                    plain_meta[b]);
+            }
+            seal_meta32_stream_batch(subkey, meta_lo, plain_meta, used_segs,
+                                     sealed_meta);
+            for (size_t b = 0; b < used_segs; ++b) {
+                uint8_t* p = base_ptr + frame_off[b];
+                std::memcpy(p, sealed_meta[b], m::METADATA_LEN + m::TAG_LEN);
+                p += m::METADATA_LEN + m::TAG_LEN;
+                if (pads[b].prefix_len > 0) {
+                    std::memcpy(p, pads[b].prefix, pads[b].prefix_len);
+                }
+                uint8_t* suf_dst =
+                    base_ptr + payload_off[b] + chunk_lens[b] + m::TAG_LEN;
+                if (pads[b].suffix_len > 0) {
+                    std::memcpy(suf_dst, pads[b].suffix, pads[b].suffix_len);
+                }
+                frame_end = suf_dst + pads[b].suffix_len;
+            }
+            const size_t min_par = (total_plain >= 98304) ? 3 : 17;
+            ParallelCryptoPool::instance().try_parallel_for(
+                used_segs, min_par, [&](size_t b, size_t e) noexcept {
+                    for (size_t k = b; k < e; ++k) {
+                        m::StreamAead::seal_reserved_inplace(
+                            subkey, first_lo64 + 2 * k + 1,
+                            base_ptr + payload_off[k], chunk_lens[k]);
+                    }
+                });
+        } else {
+            uint8_t meta32[m::METADATA_LEN];
+            size_t rem = total_plain;
+            for (size_t b = 0; b < used_segs; ++b) {
+                const size_t chunk_len =
+                    std::min<size_t>(m::DATA_FRAGMENT_MAX, rem);
+                rem -= chunk_len;
+                encode_plain_data_meta32(
+                    proto, now_min, sid, base_seq + static_cast<uint32_t>(b),
+                    unack, win, 0, pads[b].prefix_len,
+                    static_cast<uint16_t>(chunk_len), pads[b].suffix_len,
+                    meta32);
+                if (!tcp_send_.seal_frame_inplace(
+                        hint, meta32, pads[b].prefix, pads[b].prefix_len,
+                        chunk_len, pads[b].suffix, pads[b].suffix_len,
+                        base_ptr + frame_off[b], frame_end)) {
+                    close_link_locked_fd();
+                    out_link_dead = true;
+                    return false;
+                }
             }
         }
         tcp_cork_filled_ = static_cast<size_t>(frame_end - base_ptr);
         out_plain_bytes = n;
+        sess.credit_adopted_downlink(total_plain);
         if (tcp_cork_filled_ >= kFlatCombineFlushCap || tcp_cork_depth_ == 0) {
             const size_t flush_n = tcp_cork_filled_;
             tcp_cork_filled_ = 0;
@@ -4176,7 +4613,7 @@ private:
                                     d.user_data = kNormTag | ucnt;
                                 }
                                 (void)udp_tx_uring_.prep_sendmsg(
-                                    fd, &mh, send_flags(), d.user_data,
+                                    fd, &mh, send_flags_nowait(), d.user_data,
                                     d.is_zc);
                                 ++ucnt;
                                 u_idx += run;
@@ -4859,6 +5296,7 @@ private:
                 if (ucnt >= 2) {
                     std::sort(uniq, uniq + ucnt, std::less<MieruSession*>{});
                     std::mutex* rx_mus[kMaxTcpBatch];
+                    struct msghdr up_mhs[kMaxTcpBatch]{};
                     int32_t up_res[kMaxTcpBatch];
                     bool up_sub[kMaxTcpBatch];
                     size_t total_sqes = 0;
@@ -4871,12 +5309,16 @@ private:
                         const int afd =
                             uniq[i]->prepare_tcp_direct_uplink_uring_rx_locked(
                                 iov, iovcnt);
-                        if (afd >= 0 && iovcnt > 0 &&
-                            tcp_rx_uring.prep_writev(afd, iov, iovcnt,
-                                                     kTcpUpTag | i)) {
-                            up_sub[i] = true;
-                            up_res[i] = -EIO;
-                            ++total_sqes;
+                        if (afd >= 0 && iovcnt > 0) {
+                            up_mhs[i].msg_iov = const_cast<struct iovec*>(iov);
+                            up_mhs[i].msg_iovlen = iovcnt;
+                            if (tcp_rx_uring.prep_sendmsg(
+                                    afd, &up_mhs[i], send_flags_nowait(),
+                                    kTcpUpTag | i)) {
+                                up_sub[i] = true;
+                                up_res[i] = -EIO;
+                                ++total_sqes;
+                            }
                         }
                     }
                     if (total_sqes > 0) {
@@ -4953,6 +5395,187 @@ private:
         };
 
         while (is_alive()) {
+            // Fast 16-frame lookahead header peel + multi-core parallel in-place
+            // payload decrypt when multiple TCP frames are queued in `in.buf`!
+            if (has_recv_dir) [[likely]] {
+#ifdef MSG_DONTWAIT
+                if (in.available() >= 48 && in.available() < 131072 &&
+                    in.tail < in.buf.capacity()) {
+                    ssize_t top_n =
+                        ::recv(in.fd, in.buf.data() + in.tail,
+                               in.buf.capacity() - in.tail, MSG_DONTWAIT);
+                    if (top_n > 0) {
+                        in.tail += static_cast<size_t>(top_n);
+                        wire_now_ns = steady_now_ns();
+                        last_wire_activity_ns_.store(wire_now_ns,
+                                                     std::memory_order_relaxed);
+                    }
+                }
+#endif
+                uint8_t subkey[m::KEY_LEN];
+                uint64_t cur_lo64 = 0;
+                if (in.available() >= 65536 &&
+                    recv_dir.can_parallel_no_wrap(32, subkey, cur_lo64)) {
+                    static constexpr size_t kMaxPeel = 16;
+                    struct PeeledFrame {
+                        UnifiedMeta meta;
+                        uint8_t* wire_pay{nullptr};
+                        size_t wire_pay_len{0};
+                        uint64_t pay_lo64{0};
+                    };
+                    PeeledFrame pf[kMaxPeel];
+                    size_t peeled = 0;
+                    size_t total_pay_bytes = 0;
+                    size_t scan_pos = in.head;
+                    uint64_t scan_lo64 = cur_lo64;
+                    const uint32_t now_min = minutes_now_at(wire_now_ns);
+
+                    while (peeled < kMaxPeel &&
+                           (in.tail - scan_pos) >= (m::METADATA_LEN + m::TAG_LEN)) {
+                        uint8_t meta_plain[m::METADATA_LEN];
+                        if (!m::StreamAead::open_reserved_to(
+                                subkey, scan_lo64 + 1,
+                                in.buf.data() + scan_pos,
+                                m::METADATA_LEN + m::TAG_LEN, meta_plain)) {
+                            break;
+                        }
+                        UnifiedMeta m_parsed;
+                        if (!parse_unified_meta_into(meta_plain, now_min,
+                                                     m_parsed)) {
+                            break;
+                        }
+                        if (m::is_low_entropy_protocol(m_parsed.protocol)) {
+                            break;
+                        }
+                        const size_t wpay =
+                            (m_parsed.payload_length > 0)
+                                ? (static_cast<size_t>(m_parsed.payload_length) +
+                                   m::TAG_LEN)
+                                : 0;
+                        const size_t total_flen =
+                            (m::METADATA_LEN + m::TAG_LEN) +
+                            static_cast<size_t>(m_parsed.prefix_length) + wpay +
+                            static_cast<size_t>(m_parsed.suffix_length);
+                        if ((in.tail - scan_pos) < total_flen) {
+                            break;
+                        }
+                        pf[peeled].meta = m_parsed;
+                        pf[peeled].wire_pay =
+                            (wpay > 0)
+                                ? (in.buf.data() + scan_pos +
+                                   (m::METADATA_LEN + m::TAG_LEN) +
+                                   m_parsed.prefix_length)
+                                : nullptr;
+                        pf[peeled].wire_pay_len = wpay;
+                        pf[peeled].pay_lo64 =
+                            (wpay > 0) ? (scan_lo64 + 2) : 0;
+                        scan_pos += total_flen;
+                        scan_lo64 += (wpay > 0) ? 2ULL : 1ULL;
+                        total_pay_bytes += m_parsed.payload_length;
+                        ++peeled;
+                    }
+
+                    if (peeled >= 2) {
+                        in.head = scan_pos;
+                        recv_dir.commit_parallel_advance(scan_lo64 - cur_lo64);
+
+                        bool ok_arr[kMaxPeel];
+                        const size_t min_par =
+                            (total_pay_bytes >= 98304) ? 3 : 17;
+                        ParallelCryptoPool::instance().try_parallel_for(
+                            peeled, min_par, [&](size_t b, size_t e) noexcept {
+                                for (size_t i = b; i < e; ++i) {
+                                    if (pf[i].wire_pay_len == 0) {
+                                        ok_arr[i] = true;
+                                    } else {
+                                        ok_arr[i] =
+                                            m::StreamAead::open_reserved_to(
+                                                subkey, pf[i].pay_lo64,
+                                                pf[i].wire_pay,
+                                                pf[i].wire_pay_len,
+                                                pf[i].wire_pay);
+                                    }
+                                }
+                            });
+
+                        const uint64_t cur_epoch =
+                            sessions_epoch_.load(std::memory_order_acquire);
+                        if (local_epoch != cur_epoch) [[unlikely]] {
+                            clear_sess_cache();
+                            local_epoch = cur_epoch;
+                        }
+
+                        bool fatal_pay = false;
+                        for (size_t i = 0; i < peeled; ++i) {
+                            if (!ok_arr[i]) {
+                                fatal_pay = true;
+                                break;
+                            }
+                            const UnifiedMeta& pmeta = pf[i].meta;
+                            const uint8_t* pptr = pf[i].wire_pay;
+                            const size_t plen = pmeta.payload_length;
+                            const bool in_wbuf = (plen > 0);
+
+                            MieruSession* raw_sess = nullptr;
+                            if (pmeta.protocol != m::OpenSessionRequest &&
+                                valid_incoming_proto(pmeta.protocol)) [[likely]] {
+                                auto& cslot =
+                                    sess_cache[(pmeta.session_id * 0x9E3779B9u) &
+                                               (kTcpCacheSlots - 1)];
+                                if (cslot.sess &&
+                                    cslot.sid == pmeta.session_id &&
+                                    !cslot.sess->is_closed() &&
+                                    cslot.sess->key_equals(
+                                        bound_key_entry->key)) [[likely]] {
+                                    raw_sess = cslot.sess.get();
+                                    if (!tcp_batch_dirty.empty() &&
+                                        raw_sess
+                                            ->might_block_on_tcp_rx_backpressure())
+                                        [[unlikely]] {
+                                        flush_tcp_dirty();
+                                    }
+                                    raw_sess->on_segment(pmeta, pptr, plen,
+                                                         /*in_udp_batch=*/true,
+                                                         wire_now_ns, in_wbuf);
+                                    if (!raw_sess->tcp_batch_dirty_flag) {
+                                        raw_sess->tcp_batch_dirty_flag = true;
+                                        tcp_batch_dirty.push_back(cslot.sess);
+                                    }
+                                }
+                            }
+                            if (!raw_sess) {
+                                if (!tcp_batch_dirty.empty()) {
+                                    flush_tcp_dirty();
+                                }
+                                auto sess = dispatch_segment(
+                                    default_peer_, pmeta, pptr, plen,
+                                    bound_username_, recv_bound_hint,
+                                    bound_email, bound_gen, bound_key_entry,
+                                    /*in_udp_batch=*/true);
+                                if (sess && !sess->is_closed()) {
+                                    auto& cslot = sess_cache
+                                        [(pmeta.session_id * 0x9E3779B9u) &
+                                         (kTcpCacheSlots - 1)];
+                                    cslot.sid = pmeta.session_id;
+                                    cslot.sess = sess;
+                                    if (!sess->tcp_batch_dirty_flag) {
+                                        sess->tcp_batch_dirty_flag = true;
+                                        tcp_batch_dirty.push_back(
+                                            std::move(sess));
+                                    }
+                                }
+                            }
+                            if (!tcp_batch_dirty.empty() &&
+                                ++tcp_unflushed_frames >= 64) {
+                                flush_tcp_dirty();
+                            }
+                        }
+                        if (fatal_pay) break;
+                        continue;
+                    }
+                }
+            }
+
             const size_t hdr_len = !has_recv_dir
                                        ? (m::NONCE_LEN + m::METADATA_LEN + m::TAG_LEN)
                                        : (m::METADATA_LEN + m::TAG_LEN);
@@ -5280,6 +5903,7 @@ private:
 
         std::mutex* rx_mus[kUdpIoBatchSize];
         struct iovec up_iovs[kUdpIoBatchSize][2];
+        struct msghdr up_mhs[kUdpIoBatchSize]{};
         int32_t up_res[kUdpIoBatchSize];
         bool up_submitted[kUdpIoBatchSize];
         size_t total_sqes = 0;
@@ -5292,11 +5916,15 @@ private:
             const int afd =
                 uniq[i]->prepare_adopted_uplink_uring_rx_locked(up_iovs[i],
                                                                 iovcnt);
-            if (afd >= 0 && iovcnt > 0 &&
-                ring.prep_writev(afd, up_iovs[i], iovcnt, kUpTag | i)) {
-                up_submitted[i] = true;
-                up_res[i] = -EIO;
-                ++total_sqes;
+            if (afd >= 0 && iovcnt > 0) {
+                up_mhs[i].msg_iov = up_iovs[i];
+                up_mhs[i].msg_iovlen = iovcnt;
+                if (ring.prep_sendmsg(afd, &up_mhs[i], send_flags_nowait(),
+                                      kUpTag | i)) {
+                    up_submitted[i] = true;
+                    up_res[i] = -EIO;
+                    ++total_sqes;
+                }
             }
         }
 
@@ -5320,7 +5948,7 @@ private:
                         if (ring.prep_send(cfd, ack_iovs[a].iov_base,
                                            static_cast<uint32_t>(
                                                ack_iovs[a].iov_len),
-                                           send_flags(), kAckTag | a)) {
+                                           send_flags_nowait(), kAckTag | a)) {
                             ++total_sqes;
                         }
                     } else {
@@ -5334,7 +5962,8 @@ private:
                         ack_hdrs[a].msg_control = nullptr;
                         ack_hdrs[a].msg_controllen = 0;
                         ack_hdrs[a].msg_flags = 0;
-                        if (ring.prep_sendmsg(cfd, &ack_hdrs[a], send_flags(),
+                        if (ring.prep_sendmsg(cfd, &ack_hdrs[a],
+                                              send_flags_nowait(),
                                               kAckTag | a, false)) {
                             ++total_sqes;
                         }
@@ -6875,6 +7504,13 @@ std::optional<int64_t> MieruSession::compute_next_deadline_ns(int64_t now_ns) {
         if (peer_window_ == 0 && tx_waiters_ > 0 && !closing_) {
             best = std::min<int64_t>(best, last_zw_probe_ns_ + 300'000'000LL);
         }
+        if (role_ == Role::Client && !closing_ && flights_.empty()) {
+            static constexpr int64_t kClientUdpKeepaliveNs = 5'000'000'000LL;
+            const int64_t ref_ns = std::max(
+                last_activity_ns_.load(std::memory_order_relaxed),
+                last_keepalive_probe_ns_);
+            best = std::min<int64_t>(best, ref_ns + kClientUdpKeepaliveNs);
+        }
         flights_.for_each([&](uint32_t, const Flight& f) {
             best = std::min(best, f.sent_at_ns + f.rto_ns);
             return true;
@@ -7039,7 +7675,7 @@ bool MieruSession::flush_batch_ack(int64_t now_ns, bool& out_deferred_uplink,
                 }
             }
         } else {
-            rx_cv_.notify_one();
+            rx_cv_.notify_all();
         }
     }
     const bool immediate =
@@ -7314,7 +7950,7 @@ size_t MieruSession::query_downlink_budget_bytes(int64_t& retry_after_ns,
         return 0;
     }
     if (is_tcp_) {
-        return 131072;
+        return 262144;
     }
     if (role_ == Role::Client &&
         !open_resp_received_.load(std::memory_order_acquire)) {
@@ -8011,6 +8647,16 @@ void MieruSession::on_timer_fired(int64_t now_ns) {
                 last_zw_probe_ns_ = now_ns;
                 send_zw_probe = true;
             }
+            if (role_ == Role::Client && !closing_ && flights_.empty()) {
+                static constexpr int64_t kClientUdpKeepaliveNs = 5'000'000'000LL;
+                const int64_t ref_ns = std::max(
+                    last_activity_ns_.load(std::memory_order_relaxed),
+                    last_keepalive_probe_ns_);
+                if (now_ns - ref_ns >= kClientUdpKeepaliveNs) {
+                    last_keepalive_probe_ns_ = now_ns;
+                    send_zw_probe = true;
+                }
+            }
 
             const int64_t base_rto_ns = base_rto_ns_tx_locked();
             flights_.for_each([&](uint32_t seq, Flight& fl) {
@@ -8322,7 +8968,9 @@ private:
         bool initial_need_write{false};
 #if defined(__linux__) && KERLICO_HAS_LINUX_IO_URING
         int fixed_idx{-1};
-        uint16_t uring_gen{1};
+        uint16_t uring_read_gen{1};
+        uint16_t uring_write_gen{1};
+        uint16_t uring_active_recv_gen{0};
         bool uring_read_armed{false};
         bool uring_write_armed{false};
         bool uring_proactor_recv{false};
@@ -8387,6 +9035,12 @@ private:
     static constexpr uint64_t kUringUdpRecvTag = (4ULL << kUringTagShift);
     static constexpr uint64_t kUringRecvMultiKind = 5ULL;
 
+    static uint16_t next_uring_gen(uint16_t& g) noexcept {
+        g = static_cast<uint16_t>((g + 1u) & 0x1FFFu);
+        if (g == 0) g = 1;
+        return g;
+    }
+
     static uint64_t make_uring_poll_ud(uint64_t kind, uint16_t gen,
                                        uint64_t id) noexcept {
         return (kind << kUringTagShift) |
@@ -8400,16 +9054,21 @@ private:
             e.sess && e.sess->is_tcp() && uring_.pbuf_ready();
         if (e.read_enabled && !e.uring_read_armed) {
             if (want_proactor) {
-                e.uring_read_ud = make_uring_poll_ud(kUringRecvMultiKind,
-                                                     e.uring_gen, e.id);
-                if (uring_.prep_recv_multishot(e.fd, e.fixed_idx,
-                                               e.uring_read_ud)) {
-                    e.uring_read_armed = true;
-                    e.uring_proactor_recv = true;
+                if (e.uring_active_recv_gen == 0) {
+                    const uint16_t rg = next_uring_gen(e.uring_read_gen);
+                    e.uring_read_ud =
+                        make_uring_poll_ud(kUringRecvMultiKind, rg, e.id);
+                    if (uring_.prep_recv_multishot(e.fd, e.fixed_idx,
+                                                   e.uring_read_ud)) {
+                        e.uring_read_armed = true;
+                        e.uring_proactor_recv = true;
+                        e.uring_active_recv_gen = rg;
+                    }
                 }
             } else {
-                e.uring_read_ud = make_uring_poll_ud(kUringPollReadKind,
-                                                     e.uring_gen, e.id);
+                const uint16_t rg = next_uring_gen(e.uring_read_gen);
+                e.uring_read_ud =
+                    make_uring_poll_ud(kUringPollReadKind, rg, e.id);
                 if (uring_.prep_poll_add_fixed(e.fd, e.fixed_idx,
                                                POLLIN | POLLHUP | POLLERR,
                                                e.uring_read_ud,
@@ -8422,19 +9081,22 @@ private:
             if (e.uring_proactor_recv) {
                 (void)uring_.prep_cancel_ud(e.uring_read_ud,
                                             kUringCancelIgnoreTag);
+                // Keep `uring_active_recv_gen` non-zero until `!has_more`
+                // (`-ECANCELED` or final CQE) arrives so any already-consumed
+                // kernel TCP bytes completed before cancel are never dropped.
             } else {
                 (void)uring_.prep_poll_remove(e.uring_read_ud,
                                               kUringCancelIgnoreTag);
+                (void)next_uring_gen(e.uring_read_gen);
             }
             e.uring_read_armed = false;
             e.uring_proactor_recv = false;
-            ++e.uring_gen;
-            if ((e.uring_gen & 0x1FFFu) == 0) e.uring_gen = 1;
         }
 
         if (e.write_enabled && !e.uring_write_armed) {
+            const uint16_t wg = next_uring_gen(e.uring_write_gen);
             e.uring_write_ud =
-                make_uring_poll_ud(kUringPollWriteKind, e.uring_gen, e.id);
+                make_uring_poll_ud(kUringPollWriteKind, wg, e.id);
             if (uring_.prep_poll_add_fixed(e.fd, e.fixed_idx, POLLOUT,
                                            e.uring_write_ud,
                                            /*multishot=*/false)) {
@@ -8444,8 +9106,7 @@ private:
             (void)uring_.prep_poll_remove(e.uring_write_ud,
                                           kUringCancelIgnoreTag);
             e.uring_write_armed = false;
-            ++e.uring_gen;
-            if ((e.uring_gen & 0x1FFFu) == 0) e.uring_gen = 1;
+            (void)next_uring_gen(e.uring_write_gen);
         }
     }
 #endif
@@ -8536,9 +9197,14 @@ private:
 #elif defined(__linux__)
 #if KERLICO_HAS_LINUX_IO_URING
         if (use_uring_.load(std::memory_order_relaxed)) {
-            if (e.uring_read_armed) {
-                if (e.uring_proactor_recv) {
-                    (void)uring_.prep_cancel_ud(e.uring_read_ud,
+            if (e.uring_read_armed || e.uring_active_recv_gen != 0) {
+                if (e.uring_proactor_recv || e.uring_active_recv_gen != 0) {
+                    const uint64_t cancel_ud =
+                        (e.uring_active_recv_gen != 0)
+                            ? make_uring_poll_ud(kUringRecvMultiKind,
+                                                 e.uring_active_recv_gen, e.id)
+                            : e.uring_read_ud;
+                    (void)uring_.prep_cancel_ud(cancel_ud,
                                                 kUringCancelIgnoreTag);
                 } else {
                     (void)uring_.prep_poll_remove(e.uring_read_ud,
@@ -8546,6 +9212,7 @@ private:
                 }
                 e.uring_read_armed = false;
                 e.uring_proactor_recv = false;
+                e.uring_active_recv_gen = 0;
             }
             if (e.uring_write_armed) {
                 (void)uring_.prep_poll_remove(e.uring_write_ud,
@@ -8556,8 +9223,8 @@ private:
                 uring_.unregister_fixed_fd(e.fixed_idx);
                 e.fixed_idx = -1;
             }
-            ++e.uring_gen;
-            if ((e.uring_gen & 0x1FFFu) == 0) e.uring_gen = 1;
+            (void)next_uring_gen(e.uring_read_gen);
+            (void)next_uring_gen(e.uring_write_gen);
             e.read_enabled = false;
             e.write_enabled = false;
             return;
@@ -8643,8 +9310,6 @@ private:
             if (n_plain > 0) {
                 e.last_activity_ns->store(steady_now_ns(),
                                           std::memory_order_relaxed);
-                credit_traffic_downlink(e.counters,
-                                        static_cast<size_t>(n_plain));
                 if (out_full_read &&
                     static_cast<size_t>(n_plain) >= 4u * m::DATA_FRAGMENT_MAX) {
                     *out_full_read = true;
@@ -8683,12 +9348,12 @@ private:
         if (n > 0) {
             const int64_t now_ns = steady_now_ns();
             e.last_activity_ns->store(now_ns, std::memory_order_relaxed);
+            credit_traffic_downlink(e.counters, static_cast<size_t>(n));
             if (!e.sess->write_app_nonblocking(io_buf.data(),
                                                static_cast<size_t>(n))) {
                 close_entry(id, false);
                 return;
             }
-            credit_traffic_downlink(e.counters, static_cast<size_t>(n));
             if (out_full_read && static_cast<size_t>(n) >= ask) {
                 *out_full_read = true;
             }
@@ -8876,8 +9541,6 @@ private:
                     if (auto* f = entries_.find(it.entry_id); f && *f) {
                         (*f)->last_activity_ns->store(
                             now_ns, std::memory_order_relaxed);
-                        credit_traffic_downlink(
-                            (*f)->counters, static_cast<size_t>(it.n_plain));
                         if (!(*f)->uring_read_armed) sync_uring_entry_polls(**f);
                         if (static_cast<size_t>(it.n_plain) >=
                                 4u * m::DATA_FRAGMENT_MAX &&
@@ -8948,7 +9611,7 @@ private:
                         static_cast<uint32_t>(std::min(kUdpSlotBytes, budget));
                     uint8_t* dst =
                         udp_batch_slab.data() + queued * kUdpSlotBytes;
-                    if (uring_.prep_recv(e.fd, dst, ask, 0,
+                    if (uring_.prep_recv(e.fd, dst, ask, recv_flags_nowait(),
                                          kUringUdpRecvTag | queued)) {
                         slot_id[queued] = uid;
                         slot_ask[queued] = ask;
@@ -8983,6 +9646,8 @@ private:
                         if (r > 0) {
                             e.last_activity_ns->store(
                                 now_ns, std::memory_order_relaxed);
+                            credit_traffic_downlink(e.counters,
+                                                    static_cast<size_t>(r));
                             const uint8_t* src =
                                 udp_batch_slab.data() + q * kUdpSlotBytes;
                             if (!e.sess->write_app_nonblocking(
@@ -8990,8 +9655,6 @@ private:
                                 close_entry(uid, false);
                                 continue;
                             }
-                            credit_traffic_downlink(e.counters,
-                                                    static_cast<size_t>(r));
                             if (!e.uring_read_armed) sync_uring_entry_polls(e);
                             if (static_cast<uint32_t>(r) >= slot_ask[q] &&
                                 e.read_enabled) {
@@ -9197,12 +9860,14 @@ private:
                         return;
                     }
                     Entry& e = **found;
-                    if ((e.uring_gen & 0x1FFFu) != gen) {
-                        if (has_buf) uring_.recycle_pbuf(bid);
-                        return;
-                    }
                     if (kind == kUringRecvMultiKind) {
+                        if (e.uring_active_recv_gen == 0 ||
+                            (e.uring_active_recv_gen & 0x1FFFu) != gen) {
+                            if (has_buf) uring_.recycle_pbuf(bid);
+                            return;
+                        }
                         if (!has_more) {
+                            e.uring_active_recv_gen = 0;
                             e.uring_read_armed = false;
                             e.uring_proactor_recv = false;
                         }
@@ -9214,6 +9879,9 @@ private:
                         }
                         if (c.res == -ECANCELED) {
                             if (has_buf) uring_.recycle_pbuf(bid);
+                            if (e.read_enabled && !e.uring_read_armed) {
+                                enobufs_rearm.push_back(id);
+                            }
                             return;
                         }
                         if (c.res == -ENOBUFS) {
@@ -9231,17 +9899,21 @@ private:
                             tcp_pbuf_errs.push_back(id);
                             return;
                         }
-                        if (has_buf && e.read_enabled) {
+                        if (has_buf) {
                             tcp_pbuf_arrivals.push_back(
                                 TcpPbufArrival{id, bid,
                                                static_cast<uint32_t>(c.res)});
-                            if (!has_more) enobufs_rearm.push_back(id);
-                        } else if (has_buf) {
-                            uring_.recycle_pbuf(bid);
+                            if (!has_more && e.read_enabled) {
+                                enobufs_rearm.push_back(id);
+                            }
                         }
                         return;
                     }
                     if (kind == kUringPollReadKind) {
+                        if ((e.uring_read_gen & 0x1FFFu) != gen) {
+                            if (has_buf) uring_.recycle_pbuf(bid);
+                            return;
+                        }
                         if (c.res == -EINVAL && uring_.poll_multi_supported()) {
                             uring_.disable_poll_multi();
                             e.uring_read_armed = false;
@@ -9257,6 +9929,10 @@ private:
                             ready_reads.push_back(id);
                         }
                     } else {
+                        if ((e.uring_write_gen & 0x1FFFu) != gen) {
+                            if (has_buf) uring_.recycle_pbuf(bid);
+                            return;
+                        }
                         if (!has_more) {
                             e.uring_write_armed = false;
                         }
@@ -9346,8 +10022,6 @@ private:
                             if (auto* f = entries_.find(it.entry_id); f && *f) {
                                 (*f)->last_activity_ns->store(
                                     pbuf_now_ns, std::memory_order_relaxed);
-                                credit_traffic_downlink((*f)->counters,
-                                                        it.n_plain);
                             }
                         }
                     }
@@ -9521,7 +10195,10 @@ private:
 
 class NativeRelayReactor {
 public:
-    static constexpr size_t kNumShards = 4;
+    static constexpr size_t kMaxShards = 16;
+
+    NativeRelayReactor() noexcept
+        : num_shards_(std::clamp<size_t>(effective_cpu_count(), 4, kMaxShards)) {}
 
     ~NativeRelayReactor() { shutdown(); }
 
@@ -9532,7 +10209,7 @@ public:
         if (stopping_.load(std::memory_order_acquire) || fd < 0 || !sess) {
             return false;
         }
-        const size_t idx = static_cast<size_t>(shard_hint) & (kNumShards - 1);
+        const size_t idx = static_cast<size_t>(shard_hint) % num_shards_;
         NativeRelayShard* shard = nullptr;
         {
             std::lock_guard<std::mutex> lock(init_mu_);
@@ -9548,23 +10225,24 @@ public:
 
     void shutdown() {
         stopping_.store(true, std::memory_order_release);
-        std::array<std::unique_ptr<NativeRelayShard>, kNumShards> local;
+        std::array<std::unique_ptr<NativeRelayShard>, kMaxShards> local;
         {
             std::lock_guard<std::mutex> lock(init_mu_);
-            for (size_t i = 0; i < kNumShards; ++i) {
+            for (size_t i = 0; i < num_shards_; ++i) {
                 local[i] = std::move(shards_[i]);
             }
         }
-        for (auto& s : local) {
-            if (s) s->shutdown();
+        for (size_t i = 0; i < num_shards_; ++i) {
+            if (local[i]) local[i]->shutdown();
         }
     }
 
 private:
+    size_t num_shards_{4};
     std::atomic<bool> stopping_{false};
     std::atomic<size_t> rr_{0};
     std::mutex init_mu_;
-    std::array<std::unique_ptr<NativeRelayShard>, kNumShards> shards_;
+    std::array<std::unique_ptr<NativeRelayShard>, kMaxShards> shards_;
 };
 
 struct InboundSharedState;
@@ -9670,7 +10348,7 @@ public:
             if (closed_ || pending_.size() >= 64) return;
             pending_.push_back(std::move(datagram));
         }
-        ready_.notify_one();
+        ready_.notify_all();
     }
 
     void close_input() {
@@ -9946,13 +10624,17 @@ MieruInbound::~MieruInbound() {
     for (int lfd : fds) {
         if (lfd >= 0) {
             (void)::shutdown(lfd, SHUT_RDWR);
-            (void)::close(lfd);
         }
     }
-    // Join accept threads BEFORE closing active links so an in-flight `accept()`
-    // can never register a new link after `close_all_links()` has swept.
+    // Join accept threads BEFORE closing listen_fds or sweeping active links so
+    // an in-flight `accept()` can never race a recycled FD or register a new link.
     for (auto& t : threads) {
         if (t.joinable()) t.join();
+    }
+    for (int lfd : fds) {
+        if (lfd >= 0) {
+            (void)::close(lfd);
+        }
     }
     for (auto& ulink : ulinks) {
         if (ulink) ulink->shutdown_and_join();
@@ -10120,8 +10802,8 @@ bool MieruInbound::listen(const std::string& address, uint16_t port,
     size_t num_shards = 1;
 #if defined(__linux__) && defined(SO_REUSEPORT)
     if (port != 0) {
-        const unsigned hw = std::max(1u, std::thread::hardware_concurrency());
-        num_shards = std::clamp<size_t>(hw / 2, 1, 4);
+        const size_t cpus = effective_cpu_count();
+        num_shards = std::clamp<size_t>(cpus / 2, 1, 8);
     }
 #endif
 

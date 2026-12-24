@@ -257,6 +257,26 @@ public:
                                    const uint8_t* plain, size_t len,
                                    uint8_t*& dst) noexcept;
 
+    // Stateless thread-safe in-place sealer: encrypts `buf[0..len)` in-place
+    // and writes the 16-byte tag to `buf + len`.
+    static void seal_reserved_inplace(const uint8_t subkey[KEY_LEN],
+                                      uint64_t nonce_lo64,
+                                      uint8_t* buf, size_t len) noexcept;
+
+    // Non-mutating parallel lookahead check for multi-frame TCP RX header peeling:
+    // returns true when the stream subkey is active and `[nonce_lo64_ + 1,
+    // nonce_lo64_ + max_ops]` does not wrap 2^64.
+    bool can_parallel_no_wrap(size_t max_ops, uint8_t out_subkey[KEY_LEN],
+                              uint64_t& out_cur_lo64) const noexcept;
+    void commit_parallel_advance(size_t used_ops) noexcept;
+
+    // Stateless thread-safe opener using `(subkey, nonce_lo64)` (supports
+    // in-place `plain_out == sealed`).
+    static bool open_reserved_to(const uint8_t subkey[KEY_LEN],
+                                 uint64_t nonce_lo64,
+                                 const uint8_t* sealed, size_t sealed_len,
+                                 uint8_t* plain_out) noexcept;
+
     // Increments the implicit nonce and decrypts `sealed_len` (ciphertext + 16B
     // tag) into `plain_out` (supports in-place `plain_out == sealed`).
     bool open_next_to(const uint8_t* sealed, size_t sealed_len,

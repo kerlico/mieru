@@ -626,12 +626,19 @@ public:
 
     int enter(uint32_t to_submit, uint32_t min_complete, uint32_t flags,
               const void* arg, size_t argsz) noexcept {
-        commit_pbuf_tail();
+        const bool submit_only =
+            to_submit > 0 && (flags & uring_abi::kEnterGetevents) == 0u;
+        if (!submit_only) {
+            commit_pbuf_tail();
+        }
         int rc = 0;
         do {
             rc = sys_io_uring_enter(ring_fd_, to_submit, min_complete, flags,
                                     arg, argsz);
         } while (rc < 0 && errno == EINTR);
+        if (submit_only) {
+            commit_pbuf_tail();
+        }
         return rc;
     }
 
@@ -926,6 +933,16 @@ private:
                          (n >= 0) ? static_cast<int32_t>(n) : -errno);
                 break;
             }
+            case uring_abi::kOpRecvmsg: {
+                ssize_t n = ::recvmsg(
+                    sqe.fd,
+                    reinterpret_cast<struct msghdr*>(
+                        static_cast<uintptr_t>(sqe.addr)),
+                    static_cast<int>(sqe.op_flags));
+                push_cqe(sqe.user_data,
+                         (n >= 0) ? static_cast<int32_t>(n) : -errno);
+                break;
+            }
             case uring_abi::kOpSend: {
                 ssize_t n = ::send(
                     sqe.fd,
@@ -1152,6 +1169,19 @@ public:
         s->fd = fd;
         s->addr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(buf));
         s->len = len;
+        s->op_flags = static_cast<uint32_t>(msg_flags);
+        s->user_data = user_data;
+        return true;
+    }
+
+    bool prep_recvmsg(int fd, struct msghdr* msg, int msg_flags,
+                      uint64_t user_data) noexcept {
+        uring_abi::Sqe* s = get_sqe();
+        if (!s) return false;
+        s->opcode = uring_abi::kOpRecvmsg;
+        s->fd = fd;
+        s->addr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(msg));
+        s->len = 1;
         s->op_flags = static_cast<uint32_t>(msg_flags);
         s->user_data = user_data;
         return true;
@@ -1410,6 +1440,9 @@ public:
             fn(cqe);
         }
         __atomic_store_n(view_.cq_head, head, __ATOMIC_RELEASE);
+        if (pending_sqes() > 0) {
+            (void)submit();
+        }
         backend_.commit_pbuf_tail();
         return count;
     }
