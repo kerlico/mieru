@@ -23,6 +23,8 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <dirent.h>
+#include <fstream>
 #include <mutex>
 #include <netinet/in.h>
 #include <poll.h>
@@ -32,6 +34,9 @@
 #include <thread>
 #include <unistd.h>
 #include <vector>
+#ifdef __APPLE__
+#include <mach/mach.h>
+#endif
 
 using namespace kerlico;
 namespace m = kerlico::mieru;
@@ -1927,6 +1932,192 @@ int main() {
             rth.join();
             assert(bulk_echoed == bulk_payload);
         }
+    }
+
+    // 11. High-fanout Mieru UDP ASSOCIATE regression test:
+    //     320 distinct UDP targets over one TCP carrier session must adopt
+    //     native UDP sockets onto the 4-shard MieruUdpRelayReactor (bounded
+    //     threads, never 2x targets), echo live UDP targets reliably, and
+    //     release target descriptors promptly after session close.
+    {
+        auto count_fds = []() -> size_t {
+            size_t count = 0;
+#ifdef __linux__
+            DIR* d = ::opendir("/proc/self/fd");
+#else
+            DIR* d = ::opendir("/dev/fd");
+#endif
+            if (!d) return 0;
+            while (auto* ent = ::readdir(d)) {
+                if (ent->d_name[0] != '.') ++count;
+            }
+            ::closedir(d);
+            return count;
+        };
+        auto count_threads = []() -> size_t {
+#ifdef __APPLE__
+            thread_act_array_t list = nullptr;
+            mach_msg_type_number_t n = 0;
+            if (::task_threads(mach_task_self(), &list, &n) != KERN_SUCCESS) return 0;
+            ::vm_deallocate(mach_task_self(), reinterpret_cast<vm_address_t>(list),
+                            n * sizeof(thread_t));
+            return static_cast<size_t>(n);
+#elif defined(__linux__)
+            std::ifstream in("/proc/self/status");
+            std::string line;
+            while (std::getline(in, line)) {
+                if (line.rfind("Threads:", 0) == 0) {
+                    return static_cast<size_t>(std::strtoul(line.c_str() + 8, nullptr, 10));
+                }
+            }
+            return 0;
+#else
+            return 0;
+#endif
+        };
+
+        auto make_udp_frame = [](uint16_t port, const char* tag) {
+            const size_t tlen = std::strlen(tag);
+            const size_t pkt_len = 10 + tlen;
+            std::vector<uint8_t> out;
+            out.reserve(pkt_len + 4);
+            out.push_back(0x00);
+            out.push_back(static_cast<uint8_t>(pkt_len >> 8));
+            out.push_back(static_cast<uint8_t>(pkt_len & 0xFF));
+            out.push_back(0x00);  // RSV
+            out.push_back(0x00);  // RSV
+            out.push_back(0x00);  // FRAG
+            out.push_back(0x01);  // ATYP IPv4
+            out.push_back(127);
+            out.push_back(0);
+            out.push_back(0);
+            out.push_back(1);
+            out.push_back(static_cast<uint8_t>(port >> 8));
+            out.push_back(static_cast<uint8_t>(port & 0xFF));
+            out.insert(out.end(), tag, tag + tlen);
+            out.push_back(0xFF);
+            return out;
+        };
+
+        // Dedicated joinable UDP echo sockets for the live-reply assertions.
+        std::array<int, 4> efds{-1, -1, -1, -1};
+        std::array<uint16_t, 4> eports{};
+        std::set<uint16_t> echo_port_set;
+        for (size_t i = 0; i < efds.size(); ++i) {
+            efds[i] = ::socket(AF_INET, SOCK_DGRAM, 0);
+            assert(efds[i] >= 0);
+            sockaddr_in addr{};
+            addr.sin_family = AF_INET;
+            addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            addr.sin_port = 0;
+            assert(::bind(efds[i], reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+            socklen_t alen = sizeof(addr);
+            assert(::getsockname(efds[i], reinterpret_cast<sockaddr*>(&addr), &alen) == 0);
+            eports[i] = ntohs(addr.sin_port);
+            echo_port_set.insert(eports[i]);
+        }
+        std::atomic<bool> stop_echo{false};
+        std::thread echo_thr([&]() {
+            struct pollfd pfds[4]{};
+            for (size_t i = 0; i < 4; ++i) pfds[i] = pollfd{efds[i], POLLIN, 0};
+            uint8_t buf[2048];
+            while (!stop_echo.load(std::memory_order_acquire)) {
+                int pr = ::poll(pfds, 4, 25);
+                if (pr <= 0) continue;
+                for (size_t i = 0; i < 4; ++i) {
+                    if ((pfds[i].revents & POLLIN) == 0) continue;
+                    sockaddr_in peer{};
+                    socklen_t plen = sizeof(peer);
+                    ssize_t n = ::recvfrom(efds[i], buf, sizeof(buf), 0,
+                                           reinterpret_cast<sockaddr*>(&peer), &plen);
+                    if (n > 0) {
+                        (void)::sendto(efds[i], buf, static_cast<size_t>(n), 0,
+                                       reinterpret_cast<sockaddr*>(&peer), plen);
+                    }
+                }
+            }
+        });
+
+        Outbound fan_ob;
+        Stats fan_stats;
+        MieruInbound fan_in("mieru-udp-fanout", fan_ob, fan_stats);
+        assert(fan_in.add_user({"fan@test", "fanuser", "fanpass"}));
+        const uint16_t fan_port = free_tcp_port(AF_INET);
+        assert(fan_in.listen("127.0.0.1", fan_port));
+        assert(fan_port > 0);
+
+        const size_t base_threads = count_threads();
+        const size_t base_fds = count_fds();
+
+        {
+            RawMieruTcpClient cli(fan_port, "fanuser", "fanpass");
+            assert(cli.fd() >= 0);
+            constexpr uint32_t kFanSid = 77;
+            assert(cli.open_udp_associate_session(kFanSid));
+            uint8_t proto = 0;
+            std::vector<uint8_t> resp;
+            std::vector<uint8_t> rx_app;
+            while (rx_app.size() < 10) {
+                assert(cli.read_next_segment(proto, resp));
+                if (!resp.empty()) rx_app.insert(rx_app.end(), resp.begin(), resp.end());
+            }
+            assert(rx_app[0] == 5 && rx_app[1] == 0);
+
+            // Blast 320 distinct loopback UDP target ports (exceeds 256 cap).
+            uint16_t probe_port = 36000;
+            for (int i = 0; i < 316; ++i) {
+                while (echo_port_set.count(probe_port) != 0) ++probe_port;
+                auto f = make_udp_frame(probe_port++, "p");
+                assert(cli.send_data(kFanSid, f));
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(200));
+
+            // Send to the 4 live echo sockets; cap LRU-evicts old entries cleanly.
+            for (size_t i = 0; i < eports.size(); ++i) {
+                std::string msg = "E" + std::to_string(i);
+                auto f = make_udp_frame(eports[i], msg.c_str());
+                assert(cli.send_data(kFanSid, f));
+            }
+
+            std::string rx_stream;
+            std::set<std::string> got_tags;
+            auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            while (got_tags.size() < eports.size() &&
+                   std::chrono::steady_clock::now() < deadline) {
+                uint8_t p = 0;
+                std::vector<uint8_t> d;
+                if (!cli.read_next_segment(p, d)) break;
+                if (m::is_data_protocol(p) && !d.empty()) {
+                    rx_stream.append(reinterpret_cast<const char*>(d.data()), d.size());
+                    for (size_t i = 0; i < eports.size(); ++i) {
+                        std::string needle = "E" + std::to_string(i);
+                        if (rx_stream.find(needle) != std::string::npos) {
+                            got_tags.insert(needle);
+                        }
+                    }
+                }
+            }
+            assert(got_tags.size() == eports.size());
+
+            const size_t peak_threads = count_threads();
+            // Before native UDP adoption + cap, 320 targets spawned 640+ threads.
+            assert(peak_threads <= base_threads + 40);
+            (void)peak_threads;
+        }
+
+        // Wait briefly for the reactor shards to reclaim closed target FDs.
+        auto fd_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while (count_fds() > base_fds + 12 &&
+               std::chrono::steady_clock::now() < fd_deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+        const size_t after_fds = count_fds();
+        assert(after_fds <= base_fds + 12);
+        (void)after_fds;
+
+        stop_echo.store(true, std::memory_order_release);
+        echo_thr.join();
+        for (int fd : efds) ::close(fd);
     }
 
     std::printf("mieru inbound + landing end-to-end tests ok\n");
