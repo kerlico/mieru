@@ -103,7 +103,8 @@ The UDP reader holds a shared reference to its link until the reactor exits. An 
 
 - TCP: implicit-nonce stream AEAD; `K_sub = HChaCha20(K, nonce[0..16))` cached across 2^64 counter increments, re-derived only on carry wrap.
 - UDP: per-datagram subkey derivation shared across metadata and payload AEAD; reliable delivery via sliding-window ACK, retransmission and reordering; user-space BBRv3 paces sends so lossy cross-border links hold bottleneck bandwidth without kernel `TCP_CONGESTION` dependence; Linux `UDP_SEGMENT` (GSO) / `UDP_GRO` and `io_uring` `SENDMSG_ZC` where available.
-- Backend selection is runtime: io_uring when the kernel allows (`available()`), else epoll / kqueue; `KERLICO_NO_URING=1` forces the fallback.
+- Backend selection is runtime: io_uring when the kernel allows (`available()`), else epoll / kqueue; `KERLICO_NO_URING=1` forces the fallback. On Linux 6.x, `NativeRelayShard` and UDP carrier rings use raw descriptors rather than `IORING_REGISTER_FILES` so long-lived multishot `POLL_ADD`/`RECV` operations never pin `io_rsrc_node` epochs on `ctx->rsrc_ref_list`, and `deregister_entry_events()` submits queued cancellations immediately. Accepted Mieru TCP carriers use `SO_RCVTIMEO` `::recv()` directly instead of allocating a per-connection `io_uring` instance.
+- UDP fanout (`cmd == 0x03`): `MieruInboundUdpTargetStream` adopts native UDP sockets onto a lazy 4-shard `MieruUdpRelayReactor` (`kqueue` / `epoll`, zero per-target threads), caps active targets at `256` per session (sweeping closed entries and evicting the least-recently-active adopted target), bounds `SessionWorkerPool` to `256` workers, and catches thread-creation `EAGAIN` errors cleanly.
 
 Details and measured effects: [optimization.md §6.4](https://github.com/kerlico/kerlico/blob/main/docs/optimization.md) (io_uring), §6.1 (UDP GSO/GRO), §4.7 (auto-fork parallel AEAD), §7.3 (verification discipline and measured baselines).
 

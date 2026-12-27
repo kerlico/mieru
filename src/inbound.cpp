@@ -5255,16 +5255,6 @@ private:
                 .count(),
             10, 200));
         kerlico::set_tcp_socket_timeouts(in.fd, rcv_slice_ms, 0);
-#if defined(__linux__) && KERLICO_HAS_LINUX_IO_URING
-        m::LinuxIoUring tcp_rx_uring;
-        int tcp_fd_fixed = -1;
-        if (tcp_rx_uring.init(128, /*single_issuer=*/true)) {
-            if (tcp_rx_uring.init_fixed_files(16)) {
-                tcp_fd_fixed = tcp_rx_uring.register_fixed_fd(in.fd);
-            }
-        }
-        const int64_t rcv_slice_ns = static_cast<int64_t>(rcv_slice_ms) * 1'000'000LL;
-#endif
 
         m::StreamAead recv_dir;
         bool has_recv_dir = false;
@@ -5294,93 +5284,6 @@ private:
         };
         auto flush_tcp_dirty = [&]() noexcept {
             if (tcp_batch_dirty.empty()) return;
-#if defined(__linux__) && KERLICO_HAS_LINUX_IO_URING
-            if (tcp_rx_uring.available() && tcp_batch_dirty.size() >= 2) {
-                // Batch all dirty adopted TCP streams' `tcp_direct_iov_` into
-                // ONE `io_uring_enter(IORING_OP_WRITEV)`!
-                static constexpr size_t kMaxTcpBatch = 32;
-                static constexpr uint64_t kTcpUpTag = 0x7475'0000'0000'0000ULL;
-                MieruSession* uniq[kMaxTcpBatch];
-                size_t ucnt = 0;
-                for (auto& s : tcp_batch_dirty) {
-                    s->tcp_batch_dirty_flag = false;
-                    if (s->has_adopted_target_fast() && ucnt < kMaxTcpBatch) {
-                        uniq[ucnt++] = s.get();
-                    } else {
-                        s->flush_rx_batch_notify();
-                    }
-                }
-                if (ucnt >= 2) {
-                    std::sort(uniq, uniq + ucnt, std::less<MieruSession*>{});
-                    std::mutex* rx_mus[kMaxTcpBatch];
-                    struct msghdr up_mhs[kMaxTcpBatch]{};
-                    int32_t up_res[kMaxTcpBatch];
-                    bool up_sub[kMaxTcpBatch];
-                    size_t total_sqes = 0;
-                    for (size_t i = 0; i < ucnt; ++i) {
-                        up_sub[i] = false;
-                        rx_mus[i] = &uniq[i]->rx_mutex_for_batch();
-                        rx_mus[i]->lock();
-                        const struct iovec* iov = nullptr;
-                        uint32_t iovcnt = 0;
-                        const int afd =
-                            uniq[i]->prepare_tcp_direct_uplink_uring_rx_locked(
-                                iov, iovcnt);
-                        if (afd >= 0 && iovcnt > 0) {
-                            up_mhs[i].msg_iov = const_cast<struct iovec*>(iov);
-                            up_mhs[i].msg_iovlen = iovcnt;
-                            if (tcp_rx_uring.prep_sendmsg(
-                                    afd, &up_mhs[i], send_flags_nowait(),
-                                    kTcpUpTag | i)) {
-                                up_sub[i] = true;
-                                up_res[i] = -EIO;
-                                ++total_sqes;
-                            }
-                        }
-                    }
-                    if (total_sqes > 0) {
-                        (void)tcp_rx_uring.submit_and_drain_matching(
-                            total_sqes,
-                            [&](const m::uring_abi::Cqe& c) noexcept {
-                                return (c.user_data &
-                                        0xFFFF'0000'0000'0000ULL) == kTcpUpTag;
-                            },
-                            [&](const m::uring_abi::Cqe& c) noexcept {
-                                const size_t idx =
-                                    static_cast<size_t>(c.user_data & 0xFFu);
-                                if (idx < ucnt) up_res[idx] = c.res;
-                            },
-                            [](const m::uring_abi::Cqe&) noexcept {});
-                    }
-                    m::SmallVec<AdoptedTargetCallbacks, 8> close_cbs;
-                    for (size_t i = 0; i < ucnt; ++i) {
-                        AdoptedTargetCallbacks cb{};
-                        if (up_sub[i]) {
-                            uniq[i]->commit_tcp_direct_uplink_uring_rx_locked(
-                                up_res[i], cb);
-                        }
-                        rx_mus[i]->unlock();
-                        if (!up_sub[i]) {
-                            uniq[i]->flush_rx_batch_notify();
-                        } else {
-                            uniq[i]->clear_rx_batch_notify_flag();
-                        }
-                        if (cb.on_session_closed) close_cbs.push_back(cb);
-                    }
-                    for (size_t i = 0; i < close_cbs.size(); ++i) {
-                        close_cbs[i].on_session_closed(close_cbs[i].shard,
-                                                       close_cbs[i].entry_id);
-                    }
-                } else {
-                    for (size_t i = 0; i < ucnt; ++i) {
-                        uniq[i]->flush_rx_batch_notify();
-                    }
-                }
-                tcp_batch_dirty.clear();
-                tcp_unflushed_frames = 0;
-                return;
-            }
-#endif
             for (auto& s : tcp_batch_dirty) {
                 s->tcp_batch_dirty_flag = false;
                 s->flush_rx_batch_notify();
@@ -5598,11 +5501,7 @@ private:
                                        : (m::METADATA_LEN + m::TAG_LEN);
             if (!in.fill(hdr_len, check_idle_ok, flush_tcp_dirty,
                          !tcp_batch_dirty.empty(), last_wire_activity_ns_,
-                         wire_now_ns
-#if defined(__linux__) && KERLICO_HAS_LINUX_IO_URING
-                         , &tcp_rx_uring, tcp_fd_fixed, rcv_slice_ns
-#endif
-                         )) {
+                         wire_now_ns)) {
                 break;
             }
             uint8_t* hdr = in.take_mutable(hdr_len);
@@ -5650,11 +5549,7 @@ private:
             if (frame_rest_len > 0) {
                 if (!in.fill(frame_rest_len, check_idle_ok, flush_tcp_dirty,
                              !tcp_batch_dirty.empty(), last_wire_activity_ns_,
-                             wire_now_ns
-#if defined(__linux__) && KERLICO_HAS_LINUX_IO_URING
-                             , &tcp_rx_uring, tcp_fd_fixed, rcv_slice_ns
-#endif
-                             )) {
+                             wire_now_ns)) {
                     break;
                 }
             }
@@ -6537,14 +6432,9 @@ private:
         m::SmallVec<m::uring_abi::Cqe, 32> deferred_udp_cqes;
         m::SmallVec<uint16_t, 32> used_rx_bids;
         if (rx_uring.init(256, /*single_issuer=*/true)) {
-            (void)rx_uring.init_fixed_files(128);
             const int init_udp_fd = fd_.load(std::memory_order_acquire);
-            if (init_udp_fd >= 0) {
-                udp_rx_fixed = rx_uring.register_fixed_fd(init_udp_fd);
-            }
-            if (wake_pipe_[0] >= 0) {
-                wake_rx_fixed = rx_uring.register_fixed_fd(wake_pipe_[0]);
-            }
+            // Use raw descriptors instead of `IORING_REGISTER_FILES` to avoid
+            // pinning `io_rsrc_node` epochs on Linux 6.x `rsrc_ref_list`.
             if (rx_uring.init_pbuf_ring(
                     /*count=*/32u, /*headroom=*/0u,
                     /*data_len=*/kLinuxGroSlotBytes + 256u, /*tailroom=*/0u)) {
@@ -9146,9 +9036,6 @@ private:
         e.write_enabled = want_write;
 #if KERLICO_HAS_LINUX_IO_URING
         if (use_uring_.load(std::memory_order_relaxed)) {
-            if (e.fixed_idx < 0) {
-                e.fixed_idx = uring_.register_fixed_fd(e.fd);
-            }
             sync_uring_entry_polls(e);
             return;
         }
@@ -9187,9 +9074,6 @@ private:
         e.write_enabled = want_write;
 #if KERLICO_HAS_LINUX_IO_URING
         if (use_uring_.load(std::memory_order_relaxed)) {
-            if (e.fixed_idx < 0) {
-                e.fixed_idx = uring_.register_fixed_fd(e.fd);
-            }
             sync_uring_entry_polls(e);
             return;
         }
@@ -9214,6 +9098,7 @@ private:
 #elif defined(__linux__)
 #if KERLICO_HAS_LINUX_IO_URING
         if (use_uring_.load(std::memory_order_relaxed)) {
+            bool queued_cancel = false;
             if (e.uring_read_armed || e.uring_active_recv_gen != 0) {
                 if (e.uring_proactor_recv || e.uring_active_recv_gen != 0) {
                     const uint64_t cancel_ud =
@@ -9221,24 +9106,27 @@ private:
                             ? make_uring_poll_ud(kUringRecvMultiKind,
                                                  e.uring_active_recv_gen, e.id)
                             : e.uring_read_ud;
-                    (void)uring_.prep_cancel_ud(cancel_ud,
-                                                kUringCancelIgnoreTag);
+                    queued_cancel |= uring_.prep_cancel_ud(
+                        cancel_ud, kUringCancelIgnoreTag);
                 } else {
-                    (void)uring_.prep_poll_remove(e.uring_read_ud,
-                                                  kUringCancelIgnoreTag);
+                    queued_cancel |= uring_.prep_poll_remove(
+                        e.uring_read_ud, kUringCancelIgnoreTag);
                 }
                 e.uring_read_armed = false;
                 e.uring_proactor_recv = false;
                 e.uring_active_recv_gen = 0;
             }
             if (e.uring_write_armed) {
-                (void)uring_.prep_poll_remove(e.uring_write_ud,
-                                              kUringCancelIgnoreTag);
+                queued_cancel |= uring_.prep_poll_remove(
+                    e.uring_write_ud, kUringCancelIgnoreTag);
                 e.uring_write_armed = false;
             }
             if (e.fixed_idx >= 0) {
                 uring_.unregister_fixed_fd(e.fixed_idx);
                 e.fixed_idx = -1;
+            }
+            if (queued_cancel) {
+                (void)uring_.submit();
             }
             (void)next_uring_gen(e.uring_read_gen);
             (void)next_uring_gen(e.uring_write_gen);
@@ -9718,8 +9606,11 @@ private:
                 ::close(ep_fd_);
                 ep_fd_ = -1;
             }
-            (void)uring_.init_fixed_files(512);
-            wake_fixed_idx = uring_.register_fixed_fd(wake_pipe_[0]);
+            // Do not register fixed files (`IORING_REGISTER_FILES`). On Linux
+            // 6.x, `IORING_REGISTER_FILES_UPDATE` rotates `io_rsrc_node` onto
+            // `ctx->rsrc_ref_list` and drains `fput()` in FIFO order; the
+            // permanent multishot `wake_pipe_[0]` POLL_ADD pins the head node
+            // forever and leaks every closed adopted socket in kernel slab.
             // 128B headroom (nonce24+meta32+tag16+prefix<=32) + 16384B payload
             // + 64B tailroom (tag16+suffix<=32) for 100% in-place TCP sealing!
             // 32 × 16576B = 518 KiB stays resident inside a 512 KiB per-core L2.
@@ -10262,6 +10153,402 @@ private:
     std::array<std::unique_ptr<NativeRelayShard>, kMaxShards> shards_;
 };
 
+// --------- Threadless 4-Shard Native UDP Target Relay Reactor ---------------
+
+struct UdpRelayTarget {
+    virtual ~UdpRelayTarget() = default;
+    virtual bool receive_udp(int fd, uint8_t* buf, size_t cap) noexcept = 0;
+    virtual int64_t last_active_ns() const noexcept = 0;
+    virtual bool is_closed_or_dead() const noexcept = 0;
+    virtual void detach_and_close_fd(int fd) noexcept = 0;
+};
+
+class MieruUdpRelayReactor {
+public:
+    static constexpr size_t kNumShards = 4;
+    static constexpr size_t kNoShard = SIZE_MAX;
+
+    MieruUdpRelayReactor() = default;
+    ~MieruUdpRelayReactor() { shutdown(); }
+
+    MieruUdpRelayReactor(const MieruUdpRelayReactor&) = delete;
+    MieruUdpRelayReactor& operator=(const MieruUdpRelayReactor&) = delete;
+
+    bool register_udp(uint32_t shard_hint, int fd, int idle_timeout_sec,
+                      std::shared_ptr<UdpRelayTarget> target,
+                      size_t& out_shard_idx, uint64_t& out_entry_id) {
+        out_shard_idx = kNoShard;
+        out_entry_id = 0;
+        if (stopping_.load(std::memory_order_acquire) || fd < 0 || !target) {
+            return false;
+        }
+        const size_t idx = static_cast<size_t>(shard_hint) % kNumShards;
+        Shard* shard = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(init_mu_);
+            if (stopping_.load(std::memory_order_relaxed)) return false;
+            if (!shards_[idx]) {
+                shards_[idx] = std::make_unique<Shard>();
+            }
+            shard = shards_[idx].get();
+        }
+        const uint64_t id = shard->register_udp(fd, idle_timeout_sec, std::move(target));
+        if (id == 0) return false;
+        out_shard_idx = idx;
+        out_entry_id = id;
+        return true;
+    }
+
+    void request_close(size_t shard_idx, uint64_t entry_id) noexcept {
+        if (shard_idx >= kNumShards || entry_id == 0) return;
+        Shard* shard = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(init_mu_);
+            if (stopping_.load(std::memory_order_relaxed)) return;
+            shard = shards_[shard_idx].get();
+        }
+        if (shard) shard->request_close(entry_id);
+    }
+
+    void shutdown() {
+        stopping_.store(true, std::memory_order_release);
+        std::array<std::unique_ptr<Shard>, kNumShards> local;
+        {
+            std::lock_guard<std::mutex> lock(init_mu_);
+            for (size_t i = 0; i < kNumShards; ++i) {
+                local[i] = std::move(shards_[i]);
+            }
+        }
+        for (size_t i = 0; i < kNumShards; ++i) {
+            if (local[i]) local[i]->shutdown();
+        }
+    }
+
+private:
+    struct Entry {
+        uint64_t id{0};
+        int fd{-1};
+        int64_t idle_timeout_ns{300'000'000'000LL};
+        std::shared_ptr<UdpRelayTarget> target;
+    };
+
+    class Shard {
+    public:
+        Shard() {
+            if (::pipe(wake_pipe_) == 0) {
+                set_nonblocking(wake_pipe_[0], true);
+                set_nonblocking(wake_pipe_[1], true);
+            }
+#if defined(__APPLE__) || defined(__FreeBSD__)
+            kq_fd_ = ::kqueue();
+            if (kq_fd_ >= 0 && wake_pipe_[0] >= 0) {
+                struct kevent kev{};
+                EV_SET(&kev, static_cast<uintptr_t>(wake_pipe_[0]), EVFILT_READ,
+                       EV_ADD | EV_ENABLE | EV_CLEAR, 0, 0, nullptr);
+                (void)::kevent(kq_fd_, &kev, 1, nullptr, 0, nullptr);
+            }
+#elif defined(__linux__)
+            ep_fd_ = ::epoll_create1(EPOLL_CLOEXEC);
+            if (ep_fd_ >= 0 && wake_pipe_[0] >= 0) {
+                struct epoll_event ev{};
+                ev.events = EPOLLIN;
+                ev.data.u64 = 0;
+                (void)::epoll_ctl(ep_fd_, EPOLL_CTL_ADD, wake_pipe_[0], &ev);
+            }
+#endif
+        }
+
+        ~Shard() { shutdown(); }
+
+        uint64_t register_udp(int fd, int idle_timeout_sec,
+                              std::shared_ptr<UdpRelayTarget> target) {
+            if (!valid() || stopping_.load(std::memory_order_acquire) || fd < 0 ||
+                !target) {
+                return 0;
+            }
+            const uint64_t id = next_id_.fetch_add(1, std::memory_order_relaxed);
+            const int64_t idle_ns =
+                static_cast<int64_t>(std::max(1, idle_timeout_sec)) * 1'000'000'000LL;
+            bool need_wake = false;
+            {
+                std::lock_guard<std::mutex> lock(mu_);
+                if (stopping_.load(std::memory_order_relaxed)) return 0;
+                if (!started_) {
+                    try {
+                        thread_ = CompactThread([this]() { run_loop(); });
+                        started_ = true;
+                    } catch (...) {
+                        return 0;
+                    }
+                }
+                need_wake = incoming_.empty() && remove_ids_.empty();
+                incoming_.push_back(Entry{id, fd, idle_ns, std::move(target)});
+            }
+            if (need_wake) write_wake_byte();
+            return id;
+        }
+
+        void request_close(uint64_t id) noexcept {
+            if (stopping_.load(std::memory_order_acquire) || id == 0) return;
+            bool need_wake = false;
+            {
+                std::lock_guard<std::mutex> lock(mu_);
+                if (stopping_.load(std::memory_order_relaxed)) return;
+                need_wake = incoming_.empty() && remove_ids_.empty();
+                remove_ids_.push_back(id);
+            }
+            if (need_wake) write_wake_byte();
+        }
+
+        void shutdown() {
+            CompactThread th;
+            {
+                std::lock_guard<std::mutex> lock(mu_);
+                if (stopping_.exchange(true, std::memory_order_acq_rel)) {
+                    if (thread_.joinable() && !thread_.is_current_thread()) {
+                        th = std::move(thread_);
+                    }
+                } else if (thread_.joinable()) {
+                    if (thread_.is_current_thread()) {
+                        thread_.detach();
+                    } else {
+                        th = std::move(thread_);
+                    }
+                }
+            }
+            write_wake_byte();
+            if (th.joinable()) th.join();
+
+            std::vector<Entry> rem_in;
+            {
+                std::lock_guard<std::mutex> lock(mu_);
+                rem_in.swap(incoming_);
+                remove_ids_.clear();
+            }
+            for (auto& e : rem_in) {
+                if (e.target) {
+                    e.target->detach_and_close_fd(e.fd);
+                } else if (e.fd >= 0) {
+                    (void)::close(e.fd);
+                }
+            }
+            std::vector<uint64_t> rem_ids;
+            entries_.for_each([&](uint64_t id, Entry&) { rem_ids.push_back(id); });
+            for (uint64_t id : rem_ids) close_entry(id);
+            entries_.clear_and_release();
+
+#if defined(__APPLE__) || defined(__FreeBSD__)
+            if (kq_fd_ >= 0) {
+                ::close(kq_fd_);
+                kq_fd_ = -1;
+            }
+#elif defined(__linux__)
+            if (ep_fd_ >= 0) {
+                ::close(ep_fd_);
+                ep_fd_ = -1;
+            }
+#endif
+            std::lock_guard<std::mutex> plock(wake_mu_);
+            for (int i = 0; i < 2; ++i) {
+                if (wake_pipe_[i] >= 0) {
+                    ::close(wake_pipe_[i]);
+                    wake_pipe_[i] = -1;
+                }
+            }
+        }
+
+    private:
+        bool valid() const noexcept {
+            if (wake_pipe_[0] < 0 || wake_pipe_[1] < 0) return false;
+#if defined(__APPLE__) || defined(__FreeBSD__)
+            return kq_fd_ >= 0;
+#elif defined(__linux__)
+            return ep_fd_ >= 0;
+#else
+            return false;
+#endif
+        }
+
+        void write_wake_byte() noexcept {
+            std::lock_guard<std::mutex> plock(wake_mu_);
+            if (wake_pipe_[1] >= 0) {
+                const uint8_t b = 1;
+                (void)::write(wake_pipe_[1], &b, 1);
+            }
+        }
+
+        void drain_wake_pipe() noexcept {
+            std::lock_guard<std::mutex> plock(wake_mu_);
+            if (wake_pipe_[0] < 0) return;
+            uint8_t buf[64];
+            while (::read(wake_pipe_[0], buf, sizeof(buf)) > 0) {
+            }
+        }
+
+        void register_fd(uint64_t id, int fd) noexcept {
+#if defined(__APPLE__) || defined(__FreeBSD__)
+            struct kevent kev{};
+            void* ud = reinterpret_cast<void*>(static_cast<uintptr_t>(id));
+            EV_SET(&kev, static_cast<uintptr_t>(fd), EVFILT_READ,
+                   EV_ADD | EV_ENABLE, 0, 0, ud);
+            (void)::kevent(kq_fd_, &kev, 1, nullptr, 0, nullptr);
+#elif defined(__linux__)
+            struct epoll_event ev{};
+            ev.events = EPOLLIN;
+            ev.data.u64 = id;
+            (void)::epoll_ctl(ep_fd_, EPOLL_CTL_ADD, fd, &ev);
+#else
+            (void)id;
+            (void)fd;
+#endif
+        }
+
+        void deregister_fd(int fd) noexcept {
+            if (fd < 0) return;
+#if defined(__APPLE__) || defined(__FreeBSD__)
+            struct kevent kev{};
+            EV_SET(&kev, static_cast<uintptr_t>(fd), EVFILT_READ, EV_DELETE, 0,
+                   0, nullptr);
+            (void)::kevent(kq_fd_, &kev, 1, nullptr, 0, nullptr);
+#elif defined(__linux__)
+            if (ep_fd_ >= 0) (void)::epoll_ctl(ep_fd_, EPOLL_CTL_DEL, fd, nullptr);
+#endif
+        }
+
+        void close_entry(uint64_t id) noexcept {
+            auto* found = entries_.find(id);
+            if (!found) return;
+            Entry e = std::move(*found);
+            entries_.erase(id);
+            deregister_fd(e.fd);
+            if (e.target) {
+                e.target->detach_and_close_fd(e.fd);
+            } else if (e.fd >= 0) {
+                (void)::close(e.fd);
+            }
+        }
+
+        void drain_pending() {
+            std::vector<Entry> add_list;
+            std::vector<uint64_t> del_list;
+            drain_wake_pipe();
+            {
+                std::lock_guard<std::mutex> lock(mu_);
+                add_list.swap(incoming_);
+                del_list.swap(remove_ids_);
+            }
+            for (auto& e : add_list) {
+                if (stopping_.load(std::memory_order_acquire) || !e.target ||
+                    e.target->is_closed_or_dead()) {
+                    if (e.target) {
+                        e.target->detach_and_close_fd(e.fd);
+                    } else if (e.fd >= 0) {
+                        (void)::close(e.fd);
+                    }
+                    continue;
+                }
+                register_fd(e.id, e.fd);
+                const uint64_t id = e.id;
+                entries_.upsert(id, std::move(e));
+            }
+            for (uint64_t id : del_list) {
+                close_entry(id);
+            }
+        }
+
+        void run_loop() {
+            m::AlignedRawBuf buf{65536};
+            int64_t last_sweep_ns = steady_now_ns();
+#if defined(__APPLE__) || defined(__FreeBSD__)
+            std::array<struct kevent, 64> events{};
+#elif defined(__linux__)
+            std::array<struct epoll_event, 64> events{};
+#endif
+            while (!stopping_.load(std::memory_order_acquire)) {
+                drain_pending();
+                if (stopping_.load(std::memory_order_acquire)) break;
+
+#if defined(__APPLE__) || defined(__FreeBSD__)
+                struct timespec ts{1, 0};
+                const int nev = ::kevent(kq_fd_, nullptr, 0, events.data(),
+                                         static_cast<int>(events.size()), &ts);
+                if (nev < 0) {
+                    if (errno == EINTR) continue;
+                    break;
+                }
+                for (int i = 0; i < nev; ++i) {
+                    if (events[static_cast<size_t>(i)].udata == nullptr) {
+                        drain_pending();
+                        continue;
+                    }
+                    const uint64_t id = static_cast<uint64_t>(
+                        reinterpret_cast<uintptr_t>(
+                            events[static_cast<size_t>(i)].udata));
+                    auto* found = entries_.find(id);
+                    if (!found || !found->target) continue;
+                    if (!found->target->receive_udp(found->fd, buf.data(),
+                                                    buf.capacity())) {
+                        close_entry(id);
+                    }
+                }
+#elif defined(__linux__)
+                const int nev = ::epoll_wait(
+                    ep_fd_, events.data(), static_cast<int>(events.size()), 1000);
+                if (nev < 0) {
+                    if (errno == EINTR) continue;
+                    break;
+                }
+                for (int i = 0; i < nev; ++i) {
+                    const uint64_t id = events[static_cast<size_t>(i)].data.u64;
+                    if (id == 0) {
+                        drain_pending();
+                        continue;
+                    }
+                    auto* found = entries_.find(id);
+                    if (!found || !found->target) continue;
+                    if (!found->target->receive_udp(found->fd, buf.data(),
+                                                    buf.capacity())) {
+                        close_entry(id);
+                    }
+                }
+#endif
+                const int64_t now_ns = steady_now_ns();
+                if (now_ns - last_sweep_ns >= 1'000'000'000LL) {
+                    last_sweep_ns = now_ns;
+                    std::vector<uint64_t> stale;
+                    entries_.for_each([&](uint64_t id, Entry& e) {
+                        if (!e.target || e.target->is_closed_or_dead() ||
+                            now_ns - e.target->last_active_ns() >= e.idle_timeout_ns) {
+                            stale.push_back(id);
+                        }
+                    });
+                    for (uint64_t id : stale) close_entry(id);
+                }
+            }
+        }
+
+#if defined(__APPLE__) || defined(__FreeBSD__)
+        int kq_fd_{-1};
+#elif defined(__linux__)
+        int ep_fd_{-1};
+#endif
+        int wake_pipe_[2]{-1, -1};
+        std::mutex wake_mu_;
+        std::atomic<bool> stopping_{false};
+        std::atomic<uint64_t> next_id_{1};
+        std::mutex mu_;
+        bool started_{false};
+        CompactThread thread_;
+        std::vector<Entry> incoming_;
+        std::vector<uint64_t> remove_ids_;
+        m::FlatHashMap<uint64_t, Entry> entries_;
+    };
+
+    std::atomic<bool> stopping_{false};
+    std::mutex init_mu_;
+    std::array<std::unique_ptr<Shard>, kNumShards> shards_;
+};
+
 struct InboundSharedState;
 
 // -------------------- InboundStream Wrappers for MieruInbound ---------------
@@ -10325,22 +10612,184 @@ private:
     std::atomic<bool> adopted_{false};
 };
 
-class MieruInboundUdpTargetStream : public InboundStream {
+class MieruInboundUdpTargetStream
+    : public InboundStream,
+      public UdpRelayTarget,
+      public std::enable_shared_from_this<MieruInboundUdpTargetStream> {
 public:
+    static constexpr size_t kMaxPendingPackets = 16;
+    static constexpr size_t kMaxPendingBytes = 65536;
+
     MieruInboundUdpTargetStream(std::weak_ptr<MieruSession> weak_sess,
+                                std::weak_ptr<MieruUdpRelayReactor> weak_reactor,
+                                uint32_t shard_hint,
                                 PrecomputedUdpFrameTemplate tmpl)
-        : weak_sess_(std::move(weak_sess)), tmpl_(tmpl) {}
+        : weak_sess_(std::move(weak_sess)),
+          weak_reactor_(std::move(weak_reactor)),
+          shard_hint_(shard_hint),
+          tmpl_(tmpl),
+          last_active_ns_(steady_now_ns()) {}
+
+    void set_on_closed(std::function<void()> cb) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        on_closed_ = std::move(cb);
+    }
+
+    bool is_adopted() const noexcept {
+        return adopted_.load(std::memory_order_acquire);
+    }
+
+    int64_t last_active_ns() const noexcept override {
+        return last_active_ns_.load(std::memory_order_relaxed);
+    }
+
+    bool is_closed_or_dead() const noexcept override {
+        if (closed_flag_.load(std::memory_order_acquire)) return true;
+        auto s = weak_sess_.lock();
+        return !s || s->is_closed() || s->is_aborted();
+    }
+
+    bool try_adopt_native_udp_fd(int target_fd, const TrafficCounters& counters,
+                                 int idle_timeout_sec,
+                                 const uint8_t* initial_datagram = nullptr,
+                                 size_t initial_datagram_len = 0) override {
+        if (target_fd < 0) return false;
+        auto reactor = weak_reactor_.lock();
+        if (!reactor) return false;
+
+        const int orig_flags = ::fcntl(target_fd, F_GETFL, 0);
+        if (orig_flags < 0) return false;
+
+        size_t reg_shard = MieruUdpRelayReactor::kNoShard;
+        uint64_t reg_entry = 0;
+        bool need_immediate_close = false;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            auto sess = weak_sess_.lock();
+            if (closed_ || !sess || sess->is_closed() || sess->is_aborted()) {
+                (void)::close(target_fd);
+                return true;
+            }
+            if (adopted_.load(std::memory_order_relaxed)) return false;
+            if (::fcntl(target_fd, F_SETFL, orig_flags | O_NONBLOCK) != 0) {
+                return false;
+            }
+            int buf_sz = 256 * 1024;
+            (void)::setsockopt(target_fd, SOL_SOCKET, SO_RCVBUF, &buf_sz,
+                               sizeof(buf_sz));
+            (void)::setsockopt(target_fd, SOL_SOCKET, SO_SNDBUF, &buf_sz,
+                               sizeof(buf_sz));
+
+            counters_ = counters;
+            const int64_t now_ns = steady_now_ns();
+            last_active_ns_.store(now_ns, std::memory_order_relaxed);
+            if (!reactor->register_udp(shard_hint_, target_fd, idle_timeout_sec,
+                                       shared_from_this(), reg_shard,
+                                       reg_entry)) {
+                (void)::fcntl(target_fd, F_SETFL, orig_flags);
+                return false;
+            }
+            adopted_fd_ = target_fd;
+            shard_idx_ = reg_shard;
+            entry_id_ = reg_entry;
+            adopted_.store(true, std::memory_order_release);
+
+            bool any_sent = false;
+            bool hard_err = false;
+            auto send_dgram = [&](const uint8_t* data, size_t len) {
+                if (len == 0) return;
+                ssize_t n;
+                do {
+                    n = ::send(target_fd, data, len, send_flags_nowait());
+                } while (n < 0 && errno == EINTR);
+                if (n > 0) {
+                    any_sent = true;
+                    credit_traffic_uplink(counters_, static_cast<size_t>(n));
+                    last_active_ns_.store(steady_now_ns(),
+                                          std::memory_order_relaxed);
+                } else if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
+                    hard_err = true;
+                }
+            };
+
+            if (initial_datagram && initial_datagram_len > 0) {
+                send_dgram(initial_datagram, initial_datagram_len);
+            }
+            while (!hard_err && !pending_.empty()) {
+                const auto& pkt = pending_.front();
+                send_dgram(pkt.data(), pkt.size());
+                pending_.pop_front();
+            }
+            std::deque<std::vector<uint8_t>>().swap(pending_);
+            pending_bytes_ = 0;
+            ready_.notify_all();
+            if (hard_err && !any_sent) {
+                need_immediate_close = true;
+            }
+        }
+        if (need_immediate_close) {
+            reactor->request_close(reg_shard, reg_entry);
+        }
+        return true;
+    }
+
+    bool receive_udp(int fd, uint8_t* buf, size_t cap) noexcept override {
+        const size_t max_pkt = std::min<size_t>(cap, 65535);
+        for (int i = 0; i < 16; ++i) {
+            auto s = weak_sess_.lock();
+            if (!s || s->is_closed() || s->is_aborted()) return false;
+            ssize_t n = ::recv(fd, buf, max_pkt, MSG_DONTWAIT);
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                return errno == EAGAIN || errno == EWOULDBLOCK;
+            }
+            if (n == 0) continue;
+            const uint8_t* frame_ptr = nullptr;
+            size_t frame_len = 0;
+            if (!tmpl_.format_frame(buf, static_cast<size_t>(n), frame_ptr,
+                                    frame_len)) {
+                continue;
+            }
+            credit_traffic_downlink(counters_, static_cast<size_t>(n));
+            last_active_ns_.store(steady_now_ns(), std::memory_order_relaxed);
+            if (!s->write_app_nonblocking(frame_ptr, frame_len)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    void detach_and_close_fd(int fd) noexcept override {
+        std::function<void()> cb;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (adopted_fd_ == fd && fd >= 0) {
+                adopted_fd_ = -1;
+                (void)::close(fd);
+            }
+            closed_ = true;
+            closed_flag_.store(true, std::memory_order_release);
+            pending_.clear();
+            pending_bytes_ = 0;
+            cb.swap(on_closed_);
+        }
+        ready_.notify_all();
+        if (cb) cb();
+    }
 
     size_t read(uint8_t* buffer, size_t capacity) override {
         std::unique_lock<std::mutex> lock(mutex_);
-        const bool ok = ready_.wait_for(lock, kUdpTargetIdleTimeout,
-                                        [&] { return !pending_.empty() || closed_; });
+        const bool ok = ready_.wait_for(
+            lock, kUdpTargetIdleTimeout,
+            [&] { return !pending_.empty() || closed_ ||
+                         adopted_.load(std::memory_order_relaxed); });
         if (!ok || pending_.empty()) return 0;
         if (pending_.front().size() > capacity) {
             throw OpenError(OpenError::Kind::Transport);
         }
         const size_t n = pending_.front().size();
         if (n > 0) std::memcpy(buffer, pending_.front().data(), n);
+        pending_bytes_ -= n;
         pending_.pop_front();
         return n;
     }
@@ -10359,36 +10808,86 @@ public:
         return length;
     }
 
-    void push(std::vector<uint8_t> datagram) {
+    void send_or_push(const uint8_t* data, size_t len) {
+        bool notify = false;
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            if (closed_ || pending_.size() >= 64) return;
-            pending_.push_back(std::move(datagram));
+            if (closed_) return;
+            if (adopted_fd_ >= 0) {
+                if (len > 0) {
+                    ssize_t n;
+                    do {
+                        n = ::send(adopted_fd_, data, len, send_flags_nowait());
+                    } while (n < 0 && errno == EINTR);
+                    if (n > 0) {
+                        credit_traffic_uplink(counters_, static_cast<size_t>(n));
+                        last_active_ns_.store(steady_now_ns(),
+                                              std::memory_order_relaxed);
+                    }
+                }
+                return;
+            }
+            if (pending_.size() >= kMaxPendingPackets ||
+                pending_bytes_ + len > kMaxPendingBytes) {
+                return;
+            }
+            pending_.emplace_back(data, data + len);
+            pending_bytes_ += len;
+            notify = true;
         }
-        ready_.notify_all();
+        if (notify) ready_.notify_all();
     }
 
     void close_input() {
+        size_t sidx = MieruUdpRelayReactor::kNoShard;
+        uint64_t eid = 0;
+        bool need_reactor_close = false;
         {
             std::lock_guard<std::mutex> lock(mutex_);
             closed_ = true;
+            closed_flag_.store(true, std::memory_order_release);
             pending_.clear();
+            pending_bytes_ = 0;
+            if (adopted_.load(std::memory_order_relaxed) &&
+                adopted_fd_ >= 0 &&
+                shard_idx_ != MieruUdpRelayReactor::kNoShard &&
+                entry_id_ != 0) {
+                sidx = shard_idx_;
+                eid = entry_id_;
+                entry_id_ = 0;
+                need_reactor_close = true;
+            }
         }
         ready_.notify_all();
+        if (need_reactor_close) {
+            if (auto reactor = weak_reactor_.lock()) {
+                reactor->request_close(sidx, eid);
+            }
+        }
     }
 
     bool is_closed() const {
-        std::lock_guard<std::mutex> lock(mutex_);
-        return closed_;
+        return closed_flag_.load(std::memory_order_acquire);
     }
 
 private:
     mutable std::mutex mutex_;
     std::condition_variable ready_;
     std::deque<std::vector<uint8_t>> pending_;
+    size_t pending_bytes_{0};
     bool closed_{false};
+    std::atomic<bool> closed_flag_{false};
+    std::atomic<bool> adopted_{false};
+    int adopted_fd_{-1};
+    size_t shard_idx_{MieruUdpRelayReactor::kNoShard};
+    uint64_t entry_id_{0};
+    TrafficCounters counters_{};
+    std::function<void()> on_closed_;
     std::weak_ptr<MieruSession> weak_sess_;
+    std::weak_ptr<MieruUdpRelayReactor> weak_reactor_;
+    uint32_t shard_hint_{0};
     PrecomputedUdpFrameTemplate tmpl_;
+    std::atomic<int64_t> last_active_ns_{0};
 };
 
 // ------------------------- InboundSharedState -------------------------------
@@ -10418,6 +10917,8 @@ struct InboundSharedState {
 
     m::SessionWorkerPool worker_pool;
     NativeRelayReactor relay_reactor;
+    std::shared_ptr<MieruUdpRelayReactor> udp_relay_reactor{
+        std::make_shared<MieruUdpRelayReactor>()};
 
     std::mutex idle_mutex;
     MieruIdleConfig idle_cfg{};
@@ -10508,7 +11009,9 @@ bool MieruInboundTcpStream::try_adopt_native_tcp_fd(
 void run_server_udp_fanout(const std::shared_ptr<InboundSharedState>& state,
                            const std::shared_ptr<MieruLink>& link,
                            const std::shared_ptr<MieruSession>& sess) {
-    (void)link;
+    static constexpr size_t kMaxUdpTargetsPerSession = 256;
+    const uint32_t shard_hint =
+        link ? link->relay_shard_idx() : static_cast<uint32_t>(sess->id());
     auto targets_mutex = std::make_shared<std::mutex>();
     auto targets = std::make_shared<m::FlatHashMap<
         BinaryUdpTargetKey, std::shared_ptr<MieruInboundUdpTargetStream>,
@@ -10520,6 +11023,7 @@ void run_server_udp_fanout(const std::shared_ptr<InboundSharedState>& state,
         if (!sess->read_udp_frame_fast(frame, udp_idle)) break;
 
         std::shared_ptr<MieruInboundUdpTargetStream> target_stream;
+        std::shared_ptr<MieruInboundUdpTargetStream> evicted;
         Destination dest_to_dial;
         bool spawn = false;
         {
@@ -10529,20 +11033,77 @@ void run_server_udp_fanout(const std::shared_ptr<InboundSharedState>& state,
                 target_stream = *found;
             } else {
                 if (!sess->is_user_current()) continue;
+                if (targets->size() >= kMaxUdpTargetsPerSession) {
+                    targets->erase_if(
+                        [](const BinaryUdpTargetKey&,
+                           std::shared_ptr<MieruInboundUdpTargetStream>& ts) {
+                            return !ts || ts->is_closed();
+                        });
+                }
+                if (targets->size() >= kMaxUdpTargetsPerSession) {
+                    bool have_lru = false;
+                    BinaryUdpTargetKey lru_key{};
+                    int64_t lru_ns = INT64_MAX;
+                    targets->for_each(
+                        [&](const BinaryUdpTargetKey& k,
+                            std::shared_ptr<MieruInboundUdpTargetStream>& ts) {
+                            if (ts && ts->is_adopted()) {
+                                const int64_t act = ts->last_active_ns();
+                                if (!have_lru || act < lru_ns) {
+                                    have_lru = true;
+                                    lru_ns = act;
+                                    lru_key = k;
+                                }
+                            }
+                        });
+                    if (!have_lru) {
+                        // All slots are un-adopted in-flight dials; drop packet.
+                        continue;
+                    }
+                    if (auto* ep = targets->find(lru_key)) {
+                        evicted = std::move(*ep);
+                    }
+                    targets->erase(lru_key);
+                }
                 PrecomputedUdpFrameTemplate tmpl;
                 if (!tmpl.init_from_raw_socks_hdr(frame.raw_socks_hdr,
                                                   frame.raw_socks_hdr_len) ||
                     !frame.to_destination(dest_to_dial)) {
-                    continue;
+                    if (evicted) {
+                        // Close evicted target below outside lock.
+                    }
+                    target_stream.reset();
+                } else {
+                    target_stream = std::make_shared<MieruInboundUdpTargetStream>(
+                        sess, state->udp_relay_reactor, shard_hint, tmpl);
+                    BinaryUdpTargetKey key_copy = frame.key;
+                    std::weak_ptr<std::mutex> wmu = targets_mutex;
+                    std::weak_ptr<m::FlatHashMap<
+                        BinaryUdpTargetKey,
+                        std::shared_ptr<MieruInboundUdpTargetStream>,
+                        BinaryUdpTargetKeyHasher>>
+                        wt = targets;
+                    std::weak_ptr<MieruInboundUdpTargetStream> wts = target_stream;
+                    target_stream->set_on_closed([wmu, wt, key_copy, wts]() {
+                        auto mu = wmu.lock();
+                        auto t = wt.lock();
+                        auto ts = wts.lock();
+                        if (!mu || !t) return;
+                        std::lock_guard<std::mutex> lock(*mu);
+                        auto* cur = t->find(key_copy);
+                        if (cur && (!ts || *cur == ts)) {
+                            t->erase(key_copy);
+                        }
+                    });
+                    targets->upsert(frame.key, target_stream);
+                    spawn = true;
                 }
-                target_stream = std::make_shared<MieruInboundUdpTargetStream>(
-                    sess, tmpl);
-                targets->upsert(frame.key, target_stream);
-                spawn = true;
             }
         }
+        if (evicted) evicted->close_input();
+        if (!target_stream) continue;
 
-        target_stream->push(std::move(frame.payload));
+        target_stream->send_or_push(frame.payload.data(), frame.payload.size());
         if (spawn) {
             BinaryUdpTargetKey key_copy = frame.key;
             Handoff flow{state->tag, sess->user_email(), std::move(dest_to_dial),
@@ -10551,8 +11112,8 @@ void run_server_udp_fanout(const std::shared_ptr<InboundSharedState>& state,
                 [state, flow = std::move(flow), targets_mutex, targets, key_copy,
                  target_stream]() mutable {
                     state->outbound.dispatch_node(std::move(flow), state->stats);
-                    target_stream->close_input();
-                    {
+                    if (!target_stream->is_adopted()) {
+                        target_stream->close_input();
                         std::lock_guard<std::mutex> lock(*targets_mutex);
                         auto* cur = targets->find(key_copy);
                         if (cur && *cur == target_stream) {
@@ -10680,6 +11241,7 @@ MieruInbound::~MieruInbound() {
     impl_->state->close_all_links();
     impl_->state->worker_pool.shutdown();
     impl_->state->relay_reactor.shutdown();
+    impl_->state->udp_relay_reactor->shutdown();
 }
 
 bool MieruInbound::add_user(const MieruAccount& account) {
@@ -10820,7 +11382,11 @@ bool MieruInbound::listen(const std::string& address, uint16_t port,
                     },
                     state->snapshot_idle_cfg());
                 state->register_link(full_link);
-                full_link->start();
+                try {
+                    full_link->start();
+                } catch (...) {
+                    full_link->close_link();
+                }
             }
         });
         {

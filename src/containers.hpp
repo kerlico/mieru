@@ -1319,8 +1319,10 @@ private:
 class SessionWorkerPool {
 public:
     static constexpr size_t kMaxWarmIdle = 8;
+    static constexpr size_t kDefaultMaxWorkers = 256;
 
-    SessionWorkerPool() = default;
+    explicit SessionWorkerPool(size_t max_workers = kDefaultMaxWorkers)
+        : max_workers_(std::max<size_t>(1, max_workers)) {}
     ~SessionWorkerPool() { shutdown(); }
 
     SessionWorkerPool(const SessionWorkerPool&) = delete;
@@ -1332,7 +1334,7 @@ public:
             std::lock_guard<std::mutex> lock(mu_);
             if (stopped_) return;
             queue_.push_back(std::move(task));
-            if (queue_.size() > idle_workers_) {
+            if (queue_.size() > idle_workers_ && live_workers_ < max_workers_) {
                 ++live_workers_;
                 need_spawn = true;
             }
@@ -1395,7 +1397,20 @@ private:
             }
         }
 
-        CompactThread th([this, id]() { worker_loop(id); });
+        CompactThread th;
+        try {
+            th = CompactThread([this, id]() { worker_loop(id); });
+        } catch (...) {
+            std::lock_guard<std::mutex> lock(mu_);
+            if (live_workers_ > 0) --live_workers_;
+            if (live_workers_ > 0) {
+                cv_.notify_all();
+            } else {
+                queue_.clear();
+                drained_cv_.notify_all();
+            }
+            return;
+        }
         std::lock_guard<std::mutex> lock(mu_);
         if (stopped_) {
             exited_threads_.push_back(std::move(th));
@@ -1468,6 +1483,7 @@ private:
     std::vector<CompactThread> exited_threads_;
     FlatHashMap<uint64_t, bool> worker_finished_;
     uint64_t next_id_{0};
+    size_t max_workers_{kDefaultMaxWorkers};
     size_t live_workers_{0};
     size_t idle_workers_{0};
     bool stopped_{false};
