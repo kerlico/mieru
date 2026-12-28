@@ -27,6 +27,18 @@
 
 namespace kerlico {
 
+struct MieruTrafficPattern {
+    mieru::NoncePatternConfig nonce{};
+    uint8_t low_entropy_mode{0};        // 0=off, 1=32, 2=40, 3=48, 4=56 (ascii7)
+    uint8_t low_entropy_padding_bit{0}; // 0 or 1
+    bool expand_session_padding{false}; // true => 64..160B printable ASCII suffix on TCP session frames
+
+    bool enabled() const noexcept {
+        return nonce.type != mieru::NonceType::Random ||
+               low_entropy_mode != 0 || expand_session_padding;
+    }
+};
+
 struct MieruAccount {
     std::string email;
     std::string username;
@@ -51,6 +63,7 @@ public:
                            std::chrono::milliseconds tcp_empty_idle,
                            std::chrono::milliseconds tcp_active_idle,
                            std::chrono::milliseconds udp_session_idle);
+    void set_traffic_pattern(const MieruTrafficPattern& pattern);
 
 private:
     struct Impl;
@@ -64,6 +77,7 @@ struct MieruLandingConfig {
     std::string username;
     std::string password;
     std::shared_ptr<DnsResolver> dns;
+    MieruTrafficPattern traffic_pattern{};
 };
 
 LandFn make_mieru_landing(MieruLandingConfig config);

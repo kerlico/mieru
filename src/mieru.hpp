@@ -46,6 +46,32 @@ constexpr size_t TAG_LEN = 16;
 constexpr size_t USER_HINT_PREFIX = 16;  // nonce bytes fed to the hint hash
 constexpr size_t USER_HINT_SUFFIX = 4;   // nonce bytes replaced by the hint
 
+// Nonce prefix pattern matching upstream enfein/mieru NoncePattern.
+enum class NonceType : uint8_t {
+    Random = 0,
+    Printable = 1,
+    Fixed = 2,
+};
+
+constexpr size_t MAX_NONCE_PREFIX_LEN = 12;
+
+struct NoncePatternConfig {
+    NonceType type{NonceType::Random};
+    uint8_t fixed_prefix[MAX_NONCE_PREFIX_LEN]{};
+    uint8_t fixed_prefix_len{0};       // 0..12, used when Fixed
+    uint8_t min_len{6};                // 0..12, used when Printable
+    uint8_t max_len{12};               // 0..12, used when Printable
+    bool apply_to_all_udp_packets{true};
+};
+
+// Mutates nonce[0..12) according to `cfg` (must be called before UserHintHasher::apply).
+void apply_nonce_pattern(uint8_t nonce[NONCE_LEN],
+                         const NoncePatternConfig& cfg) noexcept;
+
+// Canonical 32-bit half-mask for LowEntropy modes 1..4 (0x0F0F0F0F, 0x1F1F1F1F,
+// 0x3F3F3F3F, 0x7F7F7F7F); returns 0 for unsupported modes.
+uint32_t default_low_entropy_half_mask(uint8_t mode) noexcept;
+
 // Thread-local batched CSPRNG backed by BoringSSL RAND_bytes (cuts DRBG lock
 // transitions by ~170x on per-packet UDP nonces).
 void csprng_bytes(uint8_t* out, size_t len) noexcept;
@@ -210,6 +236,9 @@ public:
 
     void reset_key(const uint8_t master_key[KEY_LEN]) noexcept;
     void bind_first_nonce(const uint8_t first_nonce[NONCE_LEN]) noexcept;
+    void set_nonce_pattern(const NoncePatternConfig& pat) noexcept {
+        nonce_pat_ = pat;
+    }
 
     bool has_nonce() const noexcept { return has_nonce_; }
     const uint8_t* key_data() const noexcept { return master_key_; }
@@ -242,6 +271,17 @@ public:
                             const uint8_t* suffix, size_t suffix_len,
                             uint8_t* frame_start,
                             uint8_t*& out_frame_end) noexcept;
+
+    // Seals a TCP frame with LowEntropy bit expansion applied to the payload
+    // ciphertext (the 16-byte Poly1305 tag remains unencoded after it).
+    bool seal_frame_low_entropy_into(const UserHintHasher& hint,
+                                     const uint8_t meta32[METADATA_LEN],
+                                     const uint8_t* prefix, size_t prefix_len,
+                                     const uint8_t* payload, size_t payload_len,
+                                     uint8_t low_mode, uint32_t low_mask,
+                                     uint8_t low_rot, uint8_t low_pad_bit,
+                                     const uint8_t* suffix, size_t suffix_len,
+                                     uint8_t*& dst) noexcept;
 
     // Reserves `num_ops` consecutive implicit nonces in O(1) when the stream
     // subkey is already active and `[nonce_lo64_ + 1, nonce_lo64_ + num_ops]`
@@ -296,6 +336,7 @@ private:
     uint8_t nonce_[NONCE_LEN]{};
     uint8_t ietf_nonce_[IETF_NONCE_LEN]{};
     uint64_t nonce_lo64_{0};
+    NoncePatternConfig nonce_pat_{};
     bool key_valid_{false};
     bool has_nonce_{false};
     bool sub_ok_{false};

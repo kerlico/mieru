@@ -116,6 +116,13 @@ Inbound `settings` (`src/module.cpp`):
 |---|---|---|---|---|
 | `transport` | string | `"tcp"` | `network` | `tcp` or `udp` outer carrier |
 | `mtu` | number | `1400` | | |
+| `nonceType` | string | `"random"` | | `random`, `printable`, or `fixed` (defaults to `fixed` if a prefix is set) |
+| `noncePrefix` | string | `""` | | Up to 12 bytes placed at `nonce[0..len)` before the user hint |
+| `noncePrefixHex` | string | `""` | | Even-length hex string up to 12 bytes; mutually exclusive with `noncePrefix` |
+| `applyToAllUdpPackets` | bool | `true` | | Applies the nonce pattern to every outbound UDP datagram instead of only the first |
+| `expandSessionPadding` | bool | auto | | Uses 64–160 B printable ASCII suffix padding on TCP session frames; defaults to `true` when nonce shaping or low-entropy TX is enabled |
+| `lowEntropyMode` | int / string | `0` (`"off"`) | | `0`/`"off"`, `1`/`32`, `2`/`40`, `3`/`48`, or `4`/`56`/`"ascii7"` for outbound data frames (disables raw-ciphertext native TCP downlink adoption) |
+| `lowEntropyPaddingBit` | int | `0` | | Padding bit (`0` or `1`) inserted by low-entropy encoding |
 
 Per-user fields: `email`, `username` (alias `user`), `password` (alias `pass`).
 
@@ -126,6 +133,7 @@ Landing `settings`:
 | `transport` | string | `"tcp"` | `network` | |
 | `username` | string | required | `user` | |
 | `password` | string | required | `pass` | |
+| `nonceType` / `noncePrefix` / `noncePrefixHex` / `applyToAllUdpPackets` / `expandSessionPadding` / `lowEntropyMode` / `lowEntropyPaddingBit` | same as inbound | off | | Outbound traffic-pattern shaping matching upstream `enfein/mieru` v3 |
 
 ## 8. Security notes
 

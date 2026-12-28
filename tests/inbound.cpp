@@ -2120,6 +2120,215 @@ int main() {
         for (int fd : efds) ::close(fd);
     }
 
+    // 10. TrafficPattern: fixed nonce prefix ("SSH-2.0-Open") wire check in both
+    // directions, printable nonce check, and bidirectional LowEntropy TX (mode 2 & 4)
+    // across TCP and UDP outer carriers.
+    {
+        struct TapCapture {
+            std::mutex mu;
+            std::vector<uint8_t> c2s_first;
+            std::vector<uint8_t> s2c_first;
+        };
+
+        auto start_wire_tap = [](uint16_t backend_port,
+                                 std::shared_ptr<TapCapture> cap)
+            -> std::pair<uint16_t, std::thread> {
+            const uint16_t port = free_tcp_port(AF_INET);
+            std::thread thr([port, backend_port, cap]() {
+                int lfd = ::socket(AF_INET, SOCK_STREAM, 0);
+                int yes = 1;
+                ::setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+                sockaddr_in addr{};
+                addr.sin_family = AF_INET;
+                addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+                addr.sin_port = htons(port);
+                if (::bind(lfd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0 ||
+                    ::listen(lfd, 8) < 0) {
+                    ::close(lfd);
+                    return;
+                }
+                int cfd = ::accept(lfd, nullptr, nullptr);
+                ::close(lfd);
+                if (cfd < 0) return;
+                int bfd = ::socket(AF_INET, SOCK_STREAM, 0);
+                sockaddr_in baddr{};
+                baddr.sin_family = AF_INET;
+                baddr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+                baddr.sin_port = htons(backend_port);
+                if (::connect(bfd, reinterpret_cast<sockaddr*>(&baddr), sizeof(baddr)) < 0) {
+                    ::close(cfd);
+                    ::close(bfd);
+                    return;
+                }
+                auto pump = [cap](int src, int dst, bool is_c2s) {
+                    uint8_t buf[16384];
+                    for (;;) {
+                        ssize_t n = ::recv(src, buf, sizeof(buf), 0);
+                        if (n <= 0) break;
+                        {
+                            std::lock_guard<std::mutex> lock(cap->mu);
+                            auto& dst_cap = is_c2s ? cap->c2s_first : cap->s2c_first;
+                            if (dst_cap.size() < 24) {
+                                size_t take = std::min<size_t>(size_t(n), 24 - dst_cap.size());
+                                dst_cap.insert(dst_cap.end(), buf, buf + take);
+                            }
+                        }
+                        if (!write_all(dst, buf, size_t(n))) break;
+                    }
+                    ::shutdown(dst, SHUT_WR);
+                };
+                std::thread t1([&]() { pump(cfd, bfd, true); });
+                std::thread t2([&]() { pump(bfd, cfd, false); });
+                t1.join();
+                t2.join();
+                ::close(cfd);
+                ::close(bfd);
+            });
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            return {port, std::move(thr)};
+        };
+
+        const uint16_t tcp_echo = start_tcp_echo();
+        const uint16_t udp_echo = start_udp_echo();
+
+        // 10a. Fixed prefix "SSH-2.0-Open" wire verification (both C->S and S->C) + TCP/UDP transfer
+        {
+            MieruTrafficPattern tp;
+            tp.nonce.type = m::NonceType::Fixed;
+            const char* pfx = "SSH-2.0-Open";
+            std::memcpy(tp.nonce.fixed_prefix, pfx, 12);
+            tp.nonce.fixed_prefix_len = 12;
+            tp.expand_session_padding = true;
+
+            Outbound ob;
+            Stats st;
+            MieruInbound in("mieru-tp-fixed", ob, st);
+            in.set_traffic_pattern(tp);
+            assert(in.add_user({"tp@test", "tpuser", "tppass"}));
+            const uint16_t backend_port = free_tcp_port(AF_INET);
+            assert(in.listen("127.0.0.1", backend_port));
+
+            auto cap = std::make_shared<TapCapture>();
+            auto [tap_port, tap_thr] = start_wire_tap(backend_port, cap);
+
+            MieruLandingConfig lcfg;
+            lcfg.address = "127.0.0.1";
+            lcfg.port = tap_port;
+            lcfg.transport = Transport::Tcp;
+            lcfg.username = "tpuser";
+            lcfg.password = "tppass";
+            lcfg.traffic_pattern = tp;
+            auto land = make_mieru_landing(lcfg);
+
+            auto s_tcp = land({"127.0.0.1", tcp_echo, Transport::Tcp});
+            std::vector<uint8_t> payload(128 * 1024);
+            for (size_t i = 0; i < payload.size(); ++i) payload[i] = uint8_t((i * 73 + 19) & 0xFF);
+            assert(s_tcp->write(payload.data(), payload.size()) == payload.size());
+            std::vector<uint8_t> got;
+            got.reserve(payload.size());
+            uint8_t rbuf[16384];
+            while (got.size() < payload.size()) {
+                size_t n = s_tcp->read(rbuf, sizeof(rbuf));
+                assert(n > 0);
+                got.insert(got.end(), rbuf, rbuf + n);
+            }
+            assert(got == payload);
+
+            auto s_udp = land({"127.0.0.1", udp_echo, Transport::Udp});
+            const char* umsg = "ssh-prefix-udp-ok";
+            assert(s_udp->write(reinterpret_cast<const uint8_t*>(umsg), std::strlen(umsg)) ==
+                   std::strlen(umsg));
+            size_t un = s_udp->read(rbuf, sizeof(rbuf));
+            assert(un == std::strlen(umsg) && std::memcmp(rbuf, umsg, un) == 0);
+            s_udp.reset();
+            s_tcp.reset();
+            land = {};
+            if (tap_thr.joinable()) tap_thr.join();
+
+            {
+                std::lock_guard<std::mutex> lock(cap->mu);
+                assert(cap->c2s_first.size() >= 12);
+                assert(cap->s2c_first.size() >= 12);
+                assert(std::memcmp(cap->c2s_first.data(), pfx, 12) == 0);
+                assert(std::memcmp(cap->s2c_first.data(), pfx, 12) == 0);
+            }
+        }
+
+        // 10b. Printable nonce check (>= 6 leading printable ASCII bytes, never "GET ")
+        {
+            m::NoncePatternConfig pcfg;
+            pcfg.type = m::NonceType::Printable;
+            pcfg.min_len = 6;
+            pcfg.max_len = 12;
+            for (int iter = 0; iter < 64; ++iter) {
+                uint8_t n[m::NONCE_LEN]{};
+                m::csprng_bytes(n, sizeof(n));
+                m::apply_nonce_pattern(n, pcfg);
+                for (size_t i = 0; i < 6; ++i) {
+                    assert(n[i] >= 0x20 && n[i] <= 0x7E);
+                }
+                assert(std::memcmp(n, "GET ", 4) != 0);
+            }
+        }
+
+        // 10c. Bidirectional LowEntropy TX (mode 2 = MODE_40, mode 4 = MODE_56/ascii7)
+        // over both TCP and UDP outer carriers.
+        for (uint8_t le_mode : {uint8_t(2), uint8_t(4)}) {
+            for (Transport carrier : {Transport::Tcp, Transport::Udp}) {
+                MieruTrafficPattern tp;
+                tp.nonce.type = m::NonceType::Fixed;
+                std::memcpy(tp.nonce.fixed_prefix, "SSH-2.0-Open", 12);
+                tp.nonce.fixed_prefix_len = 12;
+                tp.low_entropy_mode = le_mode;
+                tp.low_entropy_padding_bit = 0;
+                tp.expand_session_padding = true;
+
+                Outbound ob;
+                Stats st;
+                MieruInbound in("mieru-tp-le", ob, st);
+                in.set_traffic_pattern(tp);
+                assert(in.add_user({"le@test", "leuser", "lepass"}));
+                const uint16_t port = (carrier == Transport::Tcp)
+                                          ? free_tcp_port(AF_INET)
+                                          : free_udp_port(AF_INET);
+                assert(in.listen("127.0.0.1", port, carrier, 1400));
+
+                MieruLandingConfig lcfg;
+                lcfg.address = "127.0.0.1";
+                lcfg.port = port;
+                lcfg.transport = carrier;
+                lcfg.username = "leuser";
+                lcfg.password = "lepass";
+                lcfg.traffic_pattern = tp;
+                auto land = make_mieru_landing(lcfg);
+
+                auto s = land({"127.0.0.1", tcp_echo, Transport::Tcp});
+                const size_t total_len = 256 * 1024;
+                std::vector<uint8_t> data(total_len);
+                for (size_t i = 0; i < total_len; ++i) data[i] = uint8_t((i * 131 + 7) & 0xFF);
+                std::vector<uint8_t> got;
+                got.reserve(total_len);
+                std::thread reader([&]() {
+                    uint8_t rbuf[16384];
+                    while (got.size() < total_len) {
+                        size_t n = s->read(rbuf, sizeof(rbuf));
+                        assert(n > 0);
+                        got.insert(got.end(), rbuf, rbuf + n);
+                    }
+                });
+                size_t sent = 0;
+                while (sent < total_len) {
+                    size_t chunk = std::min<size_t>(32768, total_len - sent);
+                    assert(s->write(data.data() + sent, chunk) == chunk);
+                    sent += chunk;
+                }
+                reader.join();
+                assert(got == data);
+                s.reset();
+            }
+        }
+    }
+
     std::printf("mieru inbound + landing end-to-end tests ok\n");
     return 0;
 }

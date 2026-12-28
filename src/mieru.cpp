@@ -1947,6 +1947,49 @@ void StreamAead::advance_nonce() noexcept {
     }
 }
 
+void apply_nonce_pattern(uint8_t nonce[NONCE_LEN],
+                         const NoncePatternConfig& cfg) noexcept {
+    if (nonce == nullptr) return;
+    if (cfg.type == NonceType::Random) return;
+    if (cfg.type == NonceType::Fixed) {
+        if (cfg.fixed_prefix_len > 0) {
+            const size_t n =
+                std::min<size_t>(cfg.fixed_prefix_len, MAX_NONCE_PREFIX_LEN);
+            std::memcpy(nonce, cfg.fixed_prefix, n);
+        }
+        return;
+    }
+    if (cfg.type == NonceType::Printable) {
+        const uint8_t lo =
+            std::min<uint8_t>(cfg.min_len, static_cast<uint8_t>(MAX_NONCE_PREFIX_LEN));
+        uint8_t hi =
+            std::min<uint8_t>(cfg.max_len, static_cast<uint8_t>(MAX_NONCE_PREFIX_LEN));
+        if (hi < lo) hi = lo;
+        uint8_t rnd[MAX_NONCE_PREFIX_LEN + 1];
+        csprng_bytes(rnd, sizeof(rnd));
+        const size_t len =
+            lo + ((hi > lo) ? (static_cast<size_t>(rnd[MAX_NONCE_PREFIX_LEN]) %
+                               static_cast<size_t>(hi - lo + 1))
+                            : 0u);
+        for (size_t i = 0; i < len; ++i) {
+            nonce[i] = static_cast<uint8_t>(0x20u + (rnd[i] % 95u));
+        }
+        if (len >= 4 && std::memcmp(nonce, "GET ", 4) == 0) {
+            nonce[0] = 'P';
+        }
+    }
+}
+
+uint32_t default_low_entropy_half_mask(uint8_t mode) noexcept {
+    switch (mode) {
+        case 1: return 0x0F0F0F0Fu;
+        case 2: return 0x1F1F1F1Fu;
+        case 3: return 0x3F3F3F3Fu;
+        case 4: return 0x7F7F7F7Fu;
+        default: return 0u;
+    }
+}
+
 bool StreamAead::seal_into(const UserHintHasher& hint, const uint8_t* plain,
                            size_t len, uint8_t*& dst) noexcept {
     if (!key_valid_ || dst == nullptr || (len > 0 && plain == nullptr)) {
@@ -1955,6 +1998,7 @@ bool StreamAead::seal_into(const UserHintHasher& hint, const uint8_t* plain,
     if (!has_nonce_) [[unlikely]] {
         uint8_t fresh[NONCE_LEN];
         csprng_bytes(fresh, NONCE_LEN);
+        apply_nonce_pattern(fresh, nonce_pat_);
         hint.apply(fresh);
         bind_first_nonce(fresh);
         std::memcpy(dst, nonce_, NONCE_LEN);
@@ -1981,6 +2025,7 @@ bool StreamAead::seal_frame_into(const UserHintHasher& hint,
     if (!has_nonce_) [[unlikely]] {
         uint8_t fresh[NONCE_LEN];
         csprng_bytes(fresh, NONCE_LEN);
+        apply_nonce_pattern(fresh, nonce_pat_);
         hint.apply(fresh);
         bind_first_nonce(fresh);
         std::memcpy(dst, nonce_, NONCE_LEN);
@@ -2009,6 +2054,74 @@ bool StreamAead::seal_frame_into(const UserHintHasher& hint,
     return true;
 }
 
+bool StreamAead::seal_frame_low_entropy_into(
+    const UserHintHasher& hint, const uint8_t meta32[METADATA_LEN],
+    const uint8_t* prefix, size_t prefix_len,
+    const uint8_t* payload, size_t payload_len,
+    uint8_t low_mode, uint32_t low_mask, uint8_t low_rot, uint8_t low_pad_bit,
+    const uint8_t* suffix, size_t suffix_len,
+    uint8_t*& dst) noexcept {
+    if (!key_valid_ || dst == nullptr || meta32 == nullptr ||
+        (payload_len > 0 && payload == nullptr)) {
+        return false;
+    }
+    std::optional<uint16_t> enc_len;
+    if (payload_len > 0) {
+        enc_len = low_entropy_encoded_len(payload_len, low_mode);
+        if (!enc_len.has_value() ||
+            !low_entropy_valid_params(low_mode, low_mask, low_rot) ||
+            low_pad_bit > 1) {
+            return false;
+        }
+    }
+    if (!has_nonce_) [[unlikely]] {
+        uint8_t fresh[NONCE_LEN];
+        csprng_bytes(fresh, NONCE_LEN);
+        apply_nonce_pattern(fresh, nonce_pat_);
+        hint.apply(fresh);
+        bind_first_nonce(fresh);
+        std::memcpy(dst, nonce_, NONCE_LEN);
+        dst += NONCE_LEN;
+    } else {
+        advance_nonce();
+    }
+    if (!sub_ok_) return false;
+    direct_ietf_seal_scatter(subkey_, ietf_nonce_, meta32, METADATA_LEN, dst,
+                             dst + METADATA_LEN);
+    dst += METADATA_LEN + TAG_LEN;
+    if (prefix_len > 0) {
+        std::memcpy(dst, prefix, prefix_len);
+        dst += prefix_len;
+    }
+    if (payload_len > 0) {
+        advance_nonce();
+        thread_local std::vector<uint8_t> tls_cipher;
+        if (tls_cipher.size() < payload_len) {
+            try {
+                tls_cipher.resize(std::max<size_t>(payload_len, DATA_FRAGMENT_MAX));
+            } catch (...) {
+                return false;
+            }
+        }
+        uint8_t tag[TAG_LEN];
+        direct_ietf_seal_scatter(subkey_, ietf_nonce_, payload, payload_len,
+                                 tls_cipher.data(), tag);
+        if (!low_entropy_encode_to(tls_cipher.data(), payload_len, low_mode,
+                                   low_mask, low_rot, low_pad_bit, dst,
+                                   *enc_len)) {
+            return false;
+        }
+        dst += *enc_len;
+        std::memcpy(dst, tag, TAG_LEN);
+        dst += TAG_LEN;
+    }
+    if (suffix_len > 0) {
+        std::memcpy(dst, suffix, suffix_len);
+        dst += suffix_len;
+    }
+    return true;
+}
+
 bool StreamAead::seal_frame_inplace(const UserHintHasher& hint,
                                     const uint8_t meta32[METADATA_LEN],
                                     const uint8_t* __restrict prefix,
@@ -2025,6 +2138,7 @@ bool StreamAead::seal_frame_inplace(const UserHintHasher& hint,
     if (!has_nonce_) [[unlikely]] {
         uint8_t fresh[NONCE_LEN];
         csprng_bytes(fresh, NONCE_LEN);
+        apply_nonce_pattern(fresh, nonce_pat_);
         hint.apply(fresh);
         bind_first_nonce(fresh);
         std::memcpy(p, nonce_, NONCE_LEN);

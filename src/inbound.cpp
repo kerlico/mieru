@@ -358,10 +358,28 @@ private:
 
 struct SegmentPadding {
     uint8_t prefix[16];
-    uint8_t suffix[16];
+    uint8_t suffix[160];
     uint8_t prefix_len{0};
     uint8_t suffix_len{0};
 };
+
+uint8_t fill_printable_ascii_padding(uint8_t* out, size_t min_len,
+                                     size_t max_len) noexcept {
+    if (max_len == 0) return 0;
+    if (max_len > 160) max_len = 160;
+    if (min_len > max_len) min_len = max_len;
+    thread_local FastPaddingRng rng;
+    const uint64_t r0 = rng.next();
+    const size_t len =
+        min_len + ((max_len > min_len)
+                       ? (static_cast<size_t>(r0) % (max_len - min_len + 1))
+                       : 0u);
+    for (size_t i = 0; i < len; ++i) {
+        const uint8_t b = static_cast<uint8_t>(rng.next() & 0xFFu);
+        out[i] = static_cast<uint8_t>(0x20u + (b % 95u));
+    }
+    return static_cast<uint8_t>(len);
+}
 
 uint8_t fill_random_padding(uint8_t out[16], size_t max_len) noexcept {
     if (max_len == 0) return 0;
@@ -379,7 +397,13 @@ uint8_t fill_random_padding(uint8_t out[16], size_t max_len) noexcept {
 }
 
 void choose_padding(bool is_tcp, uint16_t mtu, size_t payload_wire_len,
-                    bool is_session, SegmentPadding& pad) noexcept {
+                    bool is_session, SegmentPadding& pad,
+                    bool expand_session_padding = false) noexcept {
+    if (is_tcp && is_session && expand_session_padding) {
+        pad.prefix_len = 0;
+        pad.suffix_len = fill_printable_ascii_padding(pad.suffix, 64, 160);
+        return;
+    }
     size_t room = 16;
     if (!is_tcp) {
         const size_t base = m::NONCE_LEN + m::METADATA_LEN + m::TAG_LEN +
@@ -422,11 +446,46 @@ void choose_padding(bool is_tcp, uint16_t mtu, size_t payload_wire_len,
     pad.suffix_len = fill_random_padding(pad.suffix, std::min<size_t>(rem, 8));
 }
 
-inline size_t max_fragment_payload(bool is_tcp, uint16_t mtu) noexcept {
-    if (is_tcp) return m::DATA_FRAGMENT_MAX;
+inline size_t max_fragment_payload(bool is_tcp, uint16_t mtu,
+                                   uint8_t low_mode = 0) noexcept {
+    if (is_tcp) {
+        return (low_mode == 1) ? m::LOW_ENTROPY_FRAGMENT_MAX
+                               : m::DATA_FRAGMENT_MAX;
+    }
     constexpr size_t kUdpReserve =
         48 + m::NONCE_LEN + m::METADATA_LEN + m::TAG_LEN + m::TAG_LEN + 32;
-    return (mtu > kUdpReserve + 64) ? (static_cast<size_t>(mtu) - kUdpReserve) : 1024;
+    const size_t wire_max =
+        (mtu > kUdpReserve + 64) ? (static_cast<size_t>(mtu) - kUdpReserve) : 1024;
+    if (low_mode == 0) return wire_max;
+    const size_t src_w =
+        (low_mode == 1) ? 4u : (low_mode == 2) ? 5u : (low_mode == 3) ? 6u : 7u;
+    return (wire_max / 8u) * src_w;
+}
+
+inline size_t approx_low_entropy_wire_len(size_t plain_len,
+                                          uint8_t low_mode) noexcept {
+    if (low_mode == 0 || plain_len == 0) return plain_len;
+    const size_t src_w =
+        (low_mode == 1) ? 4u : (low_mode == 2) ? 5u : (low_mode == 3) ? 6u : 7u;
+    return ((plain_len + src_w - 1u) / src_w) * 8u;
+}
+
+struct LowEntropyTxSpec {
+    uint8_t mode{0};
+    uint32_t mask{0};
+    uint8_t rot{0};
+    uint8_t pad_bit{0};
+    uint16_t encoded_len{0};
+};
+
+inline uint8_t low_entropy_data_proto(uint8_t base_proto) noexcept {
+    if (base_proto == m::DataClientToServer) {
+        return m::DataClientToServerLowEntropy;
+    }
+    if (base_proto == m::DataServerToClient) {
+        return m::DataServerToClientLowEntropy;
+    }
+    return base_proto;
 }
 
 // ----------------- Per-User Lock-Free 3-Window Key Triplet ------------------
@@ -1099,7 +1158,8 @@ public:
                  std::string username, m::UserHintHasher user_hint,
                  std::string user_email, std::weak_ptr<void> user_gen,
                  std::shared_ptr<const WindowKeyEntry> key_entry,
-                 std::chrono::milliseconds udp_session_idle = kUdpSessionIdleTimeout)
+                 std::chrono::milliseconds udp_session_idle = kUdpSessionIdleTimeout,
+                 MieruTrafficPattern traffic_pattern = {})
         : link_(std::move(link)),
           timer_token_(timer_token),
           role_(role),
@@ -1113,8 +1173,9 @@ public:
           user_gen_(std::move(user_gen)),
           key_entry_(std::move(key_entry)),
           udp_session_idle_ns_(ms_to_ns(udp_session_idle)),
+          traffic_pattern_(traffic_pattern),
           last_activity_ns_(steady_now_ns()),
-          bbr_(max_fragment_payload(is_tcp, mtu)) {}
+          bbr_(max_fragment_payload(is_tcp, mtu, traffic_pattern.low_entropy_mode)) {}
 
     bool is_tcp() const noexcept { return is_tcp_; }
     std::shared_ptr<MieruLink> carrier_link() const noexcept { return link_.lock(); }
@@ -1956,7 +2017,8 @@ private:
 
     uint16_t compute_window_from_used(size_t used) const noexcept {
         const size_t room = (kMaxPipeBytes > used) ? (kMaxPipeBytes - used) : 0;
-        const size_t frag = max_fragment_payload(is_tcp_, mtu_);
+        const size_t frag =
+            max_fragment_payload(is_tcp_, mtu_, traffic_pattern_.low_entropy_mode);
         const size_t w = room / std::max<size_t>(1, frag);
         return static_cast<uint16_t>(std::min<size_t>(w, kDefaultWindow));
     }
@@ -2443,6 +2505,7 @@ private:
     std::weak_ptr<void> user_gen_;
     std::shared_ptr<const WindowKeyEntry> key_entry_;
     int64_t udp_session_idle_ns_;
+    MieruTrafficPattern traffic_pattern_{};
 
     // Cross-direction lock-free atomic bridge (isolated cache line)
     alignas(64) std::atomic<uint32_t> atomic_next_recv_{0};
@@ -2545,6 +2608,7 @@ public:
         SegmentPadding pad;
         const uint8_t* payload{nullptr};
         size_t payload_len{0};
+        LowEntropyTxSpec le{};
     };
 
     struct UdpSegmentSpec {
@@ -2553,7 +2617,12 @@ public:
         const uint8_t* payload{nullptr};
         size_t payload_len{0};
         m::RefWireSlabHandle slab;
+        LowEntropyTxSpec le{};
     };
+
+    const MieruTrafficPattern& traffic_pattern() const noexcept {
+        return traffic_pattern_;
+    }
 
     const std::shared_ptr<m::RefWireSlabPool>& wire_slab_pool() const noexcept {
         return wire_slab_pool_;
@@ -2563,7 +2632,8 @@ public:
               std::shared_ptr<m::SimdReplayFilter> replay,
               void* user_dir_ctx,
               UserDirGetterFn get_user_dir_fn,
-              SessionHandlerFn on_new_session, MieruIdleConfig idle_cfg = {})
+              SessionHandlerFn on_new_session, MieruIdleConfig idle_cfg = {},
+              MieruTrafficPattern traffic_pattern = {})
         : role_(role),
           is_tcp_(is_tcp),
           fd_(fd),
@@ -2574,8 +2644,11 @@ public:
           get_user_dir_fn_(get_user_dir_fn),
           on_new_session_(std::move(on_new_session)),
           idle_cfg_(idle_cfg),
+          traffic_pattern_(traffic_pattern),
           last_wire_activity_ns_(steady_now_ns()) {
-        if (!is_tcp_) {
+        if (is_tcp_) {
+            tcp_send_.set_nonce_pattern(traffic_pattern_.nonce);
+        } else {
             set_nonblocking(fd, true);
             if (::pipe(wake_pipe_) == 0) {
                 set_nonblocking(wake_pipe_[0], true);
@@ -2700,7 +2773,7 @@ public:
         auto sess = std::make_shared<MieruSession>(
             weak_from_this(), tok, Role::Client, is_tcp_, mtu_, sid, default_peer_,
             bound_username_, bound_hint_, "", std::weak_ptr<void>{},
-            client_key_entry_, idle_cfg_.udp_session_idle);
+            client_key_entry_, idle_cfg_.udp_session_idle, traffic_pattern_);
         pctx.sessions.upsert(sid, sess);
         token_to_session_.upsert(tok, sess);
         open_session_count_.fetch_add(1, std::memory_order_relaxed);
@@ -2891,7 +2964,8 @@ public:
                             // Fast multi-core parallel batch path when stream
                             // subkey is active and >= 3 segments are queued!
                             const size_t rem_specs = cur->count - cur->next_idx;
-                            if (rem_specs >= 3 && tcp_send_.has_nonce()) {
+                            if (rem_specs >= 3 && tcp_send_.has_nonce() &&
+                                cur->specs[cur->next_idx].le.mode == 0) {
                                 static constexpr size_t kMaxParSpecs = 16;
                                 const size_t max_n =
                                     std::min<size_t>(rem_specs, kMaxParSpecs);
@@ -2906,6 +2980,7 @@ public:
                                 for (size_t k = 0; k < max_n; ++k) {
                                     const TcpSegmentSpec& spk =
                                         cur->specs[cur->next_idx + k];
+                                    if (spk.le.mode != 0) break;
                                     const size_t est_k =
                                         m::METADATA_LEN + m::TAG_LEN +
                                         spk.pad.prefix_len +
@@ -3018,10 +3093,12 @@ public:
                             }
 
                             const TcpSegmentSpec& sp = cur->specs[cur->next_idx];
+                            const size_t wire_pay =
+                                (sp.le.mode != 0) ? sp.le.encoded_len : sp.payload_len;
                             const size_t est =
                                 m::NONCE_LEN + m::METADATA_LEN + m::TAG_LEN +
                                 sp.pad.prefix_len +
-                                (sp.payload_len > 0 ? (sp.payload_len + m::TAG_LEN) : 0) +
+                                (sp.payload_len > 0 ? (wire_pay + m::TAG_LEN) : 0) +
                                 sp.pad.suffix_len;
                             if (filled > 0 && filled + est > tcp_tx_buf_.capacity() &&
                                 filled >= kFlatCombineFlushCap) {
@@ -3033,10 +3110,20 @@ public:
                                     filled);
                             }
                             uint8_t* p = tcp_tx_buf_.data() + filled;
-                            if (!tcp_send_.seal_frame_into(
-                                    *sp.hint, sp.meta32, sp.pad.prefix,
-                                    sp.pad.prefix_len, sp.payload, sp.payload_len,
-                                    sp.pad.suffix, sp.pad.suffix_len, p)) {
+                            const bool ok =
+                                (sp.le.mode != 0 && sp.payload_len > 0)
+                                    ? tcp_send_.seal_frame_low_entropy_into(
+                                          *sp.hint, sp.meta32, sp.pad.prefix,
+                                          sp.pad.prefix_len, sp.payload,
+                                          sp.payload_len, sp.le.mode, sp.le.mask,
+                                          sp.le.rot, sp.le.pad_bit,
+                                          sp.pad.suffix, sp.pad.suffix_len, p)
+                                    : tcp_send_.seal_frame_into(
+                                          *sp.hint, sp.meta32, sp.pad.prefix,
+                                          sp.pad.prefix_len, sp.payload,
+                                          sp.payload_len, sp.pad.suffix,
+                                          sp.pad.suffix_len, p);
+                            if (!ok) {
                                 fatal_encode = true;
                                 break;
                             }
@@ -3137,7 +3224,7 @@ public:
         // directly from `udp_reactor_loop()`. Pure-metadata packets (ACKs / close)
         // stage lazily and seal via 8/4-way SIMD in `flush_reactor_tx_queue()`.
         if (count == 1 && tls_active_udp_reactor_ == this &&
-            !reactor_tx_slab_.empty()) {
+            !reactor_tx_slab_.empty() && specs[0].le.mode == 0) {
             const UdpSegmentSpec& sp = specs[0];
             const size_t total =
                 m::NONCE_LEN + m::METADATA_LEN + m::TAG_LEN + sp.pad.prefix_len +
@@ -3162,6 +3249,7 @@ public:
                 }
                 uint8_t nonce[m::NONCE_LEN];
                 m::csprng_bytes(nonce, sizeof(nonce));
+                shape_udp_nonce(nonce);
                 sess.user_hint().apply(nonce);
                 m::PacketSubkeyAead pkt_aead(sess.key_bytes(), nonce);
                 uint8_t* p =
@@ -3209,6 +3297,9 @@ public:
             alignas(16) uint8_t nonces16[kMaxUdpTxBatch][16];
             alignas(16) uint8_t subkeys[kMaxUdpTxBatch][m::KEY_LEN];
             m::csprng_bytes(&nonces[0][0], batch * m::NONCE_LEN);
+            for (size_t j = 0; j < batch; ++j) {
+                shape_udp_nonce(nonces[j]);
+            }
 
             sess.user_hint().apply_batch(nonces, batch, nonces16);
 
@@ -3269,10 +3360,12 @@ public:
             bool seal_ok = true;
             for (size_t i = 0; i < batch; ++i) {
                 const UdpSegmentSpec& sp = specs[offset + i];
+                const size_t wire_pay =
+                    (sp.le.mode != 0) ? sp.le.encoded_len : sp.payload_len;
                 const size_t total =
                     m::NONCE_LEN + m::METADATA_LEN + m::TAG_LEN +
                     sp.pad.prefix_len +
-                    (sp.payload_len > 0 ? (sp.payload_len + m::TAG_LEN) : 0) +
+                    (sp.payload_len > 0 ? (wire_pay + m::TAG_LEN) : 0) +
                     sp.pad.suffix_len;
                 if (total > m::RefWireSlab::kMaxWireBytes) [[unlikely]] {
                     seal_ok = false;
@@ -3307,13 +3400,32 @@ public:
                 }
                 ws->enc_payload_offset =
                     static_cast<uint16_t>(p - ws->wire);
-                ws->payload_len = static_cast<uint16_t>(sp.payload_len);
+                ws->payload_len =
+                    static_cast<uint16_t>((sp.le.mode != 0) ? 0 : sp.payload_len);
                 if (sp.payload_len > 0) {
-                    if (!pkt_aead.seal_to(sp.payload, sp.payload_len, p)) {
-                        seal_ok = false;
-                        break;
+                    if (sp.le.mode != 0) {
+                        uint8_t ctmp[2048];
+                        uint8_t tag[m::TAG_LEN];
+                        if (sp.payload_len > sizeof(ctmp) ||
+                            !pkt_aead.seal_scatter(sp.payload, sp.payload_len,
+                                                   ctmp, tag) ||
+                            !m::low_entropy_encode_to(
+                                ctmp, sp.payload_len, sp.le.mode, sp.le.mask,
+                                sp.le.rot, sp.le.pad_bit, p,
+                                sp.le.encoded_len)) {
+                            seal_ok = false;
+                            break;
+                        }
+                        p += sp.le.encoded_len;
+                        std::memcpy(p, tag, m::TAG_LEN);
+                        p += m::TAG_LEN;
+                    } else {
+                        if (!pkt_aead.seal_to(sp.payload, sp.payload_len, p)) {
+                            seal_ok = false;
+                            break;
+                        }
+                        p += sp.payload_len + m::TAG_LEN;
                     }
-                    p += sp.payload_len + m::TAG_LEN;
                 }
                 if (sp.pad.suffix_len > 0) {
                     std::memcpy(p, sp.pad.suffix, sp.pad.suffix_len);
@@ -3339,7 +3451,8 @@ public:
     SendStatus send_wire_segment(const MieruSession& sess,
                                  const uint8_t meta32[m::METADATA_LEN],
                                  const SegmentPadding& pad, const uint8_t* payload,
-                                 size_t payload_len) {
+                                 size_t payload_len,
+                                 const LowEntropyTxSpec* le = nullptr) {
         if (!is_alive()) return SendStatus::Fatal;
         if (is_tcp_) {
             TcpSegmentSpec spec;
@@ -3348,6 +3461,7 @@ public:
             spec.pad = pad;
             spec.payload = payload;
             spec.payload_len = payload_len;
+            if (le != nullptr) spec.le = *le;
             return send_tcp_batch(&spec, 1);
         }
         UdpSegmentSpec uspec;
@@ -3355,6 +3469,7 @@ public:
         uspec.pad = pad;
         uspec.payload = payload;
         uspec.payload_len = payload_len;
+        if (le != nullptr) uspec.le = *le;
         return send_udp_batch(sess, &uspec, 1);
     }
 
@@ -5214,7 +5329,7 @@ private:
                 sess = std::make_shared<MieruSession>(
                     weak_from_this(), tok, Role::Server, is_tcp_, mtu_,
                     meta.session_id, peer, username, hint, email, gen, key_entry,
-                    idle_cfg_.udp_session_idle);
+                    idle_cfg_.udp_session_idle, traffic_pattern_);
                 pctx.sessions.upsert(meta.session_id, sess);
                 token_to_session_.upsert(tok, sess);
                 open_session_count_.fetch_add(1, std::memory_order_relaxed);
@@ -5663,6 +5778,9 @@ private:
         alignas(16) uint8_t nonces[kUdpIoBatchSize][m::NONCE_LEN];
         alignas(16) uint8_t nonces16[kUdpIoBatchSize][16];
         m::csprng_bytes(&nonces[0][0], ack_cnt * m::NONCE_LEN);
+        for (size_t i = 0; i < ack_cnt; ++i) {
+            shape_udp_nonce(nonces[i]);
+        }
 
         // Seal deferred ACKs in runs sharing the same `(WindowKeyEntry*, UserHintHasher)`
         // (100% coalesced across multi-port sessions of the same user!).
@@ -7303,7 +7421,17 @@ private:
     void* user_dir_ctx_{nullptr};
     UserDirGetterFn get_user_dir_fn_{nullptr};
     SessionHandlerFn on_new_session_;
+    void shape_udp_nonce(uint8_t nonce[m::NONCE_LEN]) noexcept {
+        if (traffic_pattern_.nonce.type == m::NonceType::Random) return;
+        if (traffic_pattern_.nonce.apply_to_all_udp_packets ||
+            !udp_first_nonce_sent_.exchange(true, std::memory_order_relaxed)) {
+            m::apply_nonce_pattern(nonce, traffic_pattern_.nonce);
+        }
+    }
+
     MieruIdleConfig idle_cfg_{};
+    MieruTrafficPattern traffic_pattern_{};
+    std::atomic<bool> udp_first_nonce_sent_{false};
     std::atomic<int64_t> last_wire_activity_ns_{0};
     std::atomic<bool> alive_{true};
 
@@ -7432,8 +7560,25 @@ bool MieruSession::emit_segment(uint8_t proto, uint32_t seq, uint8_t fragment,
     auto link = link_.lock();
     if (!link || !link->is_alive()) return false;
 
+    const uint8_t low_mode = traffic_pattern_.low_entropy_mode;
+    LowEntropyTxSpec le{};
+    const bool use_le =
+        (low_mode != 0 && m::is_data_protocol(proto) && payload_len > 0);
+    size_t wire_pay_len = payload_len;
+    if (use_le) {
+        const auto enc_opt = m::low_entropy_encoded_len(payload_len, low_mode);
+        if (!enc_opt.has_value()) return false;
+        le.mode = low_mode;
+        le.mask = m::default_low_entropy_half_mask(low_mode);
+        le.rot = 0;
+        le.pad_bit = traffic_pattern_.low_entropy_padding_bit;
+        le.encoded_len = *enc_opt;
+        wire_pay_len = le.encoded_len;
+    }
+
     SegmentPadding pad;
-    choose_padding(is_tcp_, mtu_, payload_len, m::is_session_protocol(proto), pad);
+    choose_padding(is_tcp_, mtu_, wire_pay_len, m::is_session_protocol(proto),
+                   pad, traffic_pattern_.expand_session_padding);
 
     const int64_t now_ns = steady_now_ns();
     last_activity_ns_.store(now_ns, std::memory_order_relaxed);
@@ -7449,6 +7594,28 @@ bool MieruSession::emit_segment(uint8_t proto, uint32_t seq, uint8_t fragment,
         sm.payload_length = static_cast<uint16_t>(payload_len);
         sm.suffix_length = pad.suffix_len;
         m::encode_session_metadata_to(sm, meta32);
+    } else if (use_le) {
+        m::DataMetadata dm;
+        dm.protocol = low_entropy_data_proto(proto);
+        dm.timestamp_minutes = minutes_now();
+        dm.session_id = session_id_;
+        dm.sequence = seq;
+        dm.unack_sequence = atomic_next_recv_.load(std::memory_order_acquire);
+        dm.window_size = atomic_adv_win_.load(std::memory_order_relaxed);
+        dm.fragment_number = fragment;
+        dm.prefix_length = pad.prefix_len;
+        dm.payload_length = le.encoded_len;
+        dm.suffix_length = pad.suffix_len;
+        dm.low_entropy_mode = le.mode;
+        dm.low_entropy_mask = le.mask;
+        dm.extracted_length = static_cast<uint16_t>(payload_len);
+        dm.mask_rotation = le.rot;
+        m::encode_data_metadata_to(dm, meta32);
+        if (!is_tcp_) {
+            unacked_rx_pkts_.store(0, std::memory_order_relaxed);
+            delayed_ack_deadline_ns_.store(0, std::memory_order_relaxed);
+            force_immediate_ack_.store(false, std::memory_order_relaxed);
+        }
     } else {
         encode_plain_data_meta32(
             proto, minutes_now(), session_id_, seq,
@@ -7472,7 +7639,7 @@ bool MieruSession::emit_segment(uint8_t proto, uint32_t seq, uint8_t fragment,
         const bool was_empty = flights_.empty();
         const size_t wire_bytes =
             m::NONCE_LEN + m::METADATA_LEN + m::TAG_LEN + pad.prefix_len +
-            (payload_len > 0 ? (payload_len + m::TAG_LEN) : 0) + pad.suffix_len;
+            (payload_len > 0 ? (wire_pay_len + m::TAG_LEN) : 0) + pad.suffix_len;
         Flight f;
         f.protocol = proto;
         f.fragment = fragment;
@@ -7499,7 +7666,9 @@ bool MieruSession::emit_segment(uint8_t proto, uint32_t seq, uint8_t fragment,
         }
     }
 
-    const auto st = link->send_wire_segment(*this, meta32, pad, payload, payload_len);
+    const auto st = link->send_wire_segment(*this, meta32, pad, payload,
+                                            payload_len,
+                                            use_le ? &le : nullptr);
     if (st == MieruLink::SendStatus::Transient && !is_tcp_) {
         if (need_timer_refresh) refresh_timer_Registration();
         return true;
@@ -7624,13 +7793,16 @@ bool MieruSession::write_app(const uint8_t* data, size_t len) {
     // submission and ONE single ::send() syscall!
     if (is_tcp_) {
         static constexpr size_t kMaxTcpBatchSegs = 8;
+        const uint8_t low_mode = traffic_pattern_.low_entropy_mode;
+        const size_t max_tcp_frag = max_fragment_payload(true, mtu_, low_mode);
+        const uint32_t low_mask = m::default_low_entropy_half_mask(low_mode);
         MieruLink::TcpSegmentSpec specs[kMaxTcpBatchSegs];
         size_t pos = 0;
         while (pos < len) {
             const size_t rem_bytes = len - pos;
             const size_t batch_cnt = std::min<size_t>(
                 kMaxTcpBatchSegs,
-                (rem_bytes + m::DATA_FRAGMENT_MAX - 1) / m::DATA_FRAGMENT_MAX);
+                (rem_bytes + max_tcp_frag - 1) / max_tcp_frag);
             uint32_t base_seq = 0;
             {
                 std::lock_guard<std::mutex> lock(tx_mu_);
@@ -7649,16 +7821,44 @@ bool MieruSession::write_app(const uint8_t* data, size_t len) {
             const uint16_t win =
                 atomic_adv_win_.load(std::memory_order_relaxed);
             for (size_t b = 0; b < batch_cnt; ++b) {
-                const size_t chunk_len =
-                    std::min(m::DATA_FRAGMENT_MAX, len - pos);
+                const size_t chunk_len = std::min(max_tcp_frag, len - pos);
                 auto& sp = specs[b];
                 sp.hint = &user_hint_;
-                choose_padding(true, mtu_, chunk_len, false, sp.pad);
-                encode_plain_data_meta32(
-                    proto, now_min, session_id_,
-                    base_seq + static_cast<uint32_t>(b), unack, win, 0,
-                    sp.pad.prefix_len, static_cast<uint16_t>(chunk_len),
-                    sp.pad.suffix_len, sp.meta32);
+                if (low_mode != 0) {
+                    const auto enc_opt =
+                        m::low_entropy_encoded_len(chunk_len, low_mode);
+                    if (!enc_opt.has_value()) return false;
+                    sp.le.mode = low_mode;
+                    sp.le.mask = low_mask;
+                    sp.le.rot = 0;
+                    sp.le.pad_bit = traffic_pattern_.low_entropy_padding_bit;
+                    sp.le.encoded_len = *enc_opt;
+                    choose_padding(true, mtu_, sp.le.encoded_len, false, sp.pad);
+                    m::DataMetadata dm;
+                    dm.protocol = low_entropy_data_proto(proto);
+                    dm.timestamp_minutes = now_min;
+                    dm.session_id = session_id_;
+                    dm.sequence = base_seq + static_cast<uint32_t>(b);
+                    dm.unack_sequence = unack;
+                    dm.window_size = win;
+                    dm.fragment_number = 0;
+                    dm.prefix_length = sp.pad.prefix_len;
+                    dm.payload_length = sp.le.encoded_len;
+                    dm.suffix_length = sp.pad.suffix_len;
+                    dm.low_entropy_mode = sp.le.mode;
+                    dm.low_entropy_mask = sp.le.mask;
+                    dm.extracted_length = static_cast<uint16_t>(chunk_len);
+                    dm.mask_rotation = sp.le.rot;
+                    m::encode_data_metadata_to(dm, sp.meta32);
+                } else {
+                    sp.le = LowEntropyTxSpec{};
+                    choose_padding(true, mtu_, chunk_len, false, sp.pad);
+                    encode_plain_data_meta32(
+                        proto, now_min, session_id_,
+                        base_seq + static_cast<uint32_t>(b), unack, win, 0,
+                        sp.pad.prefix_len, static_cast<uint16_t>(chunk_len),
+                        sp.pad.suffix_len, sp.meta32);
+                }
                 sp.payload = data + pos;
                 sp.payload_len = chunk_len;
                 pos += chunk_len;
@@ -7675,7 +7875,9 @@ bool MieruSession::write_app(const uint8_t* data, size_t len) {
     // `tx_mu_` lock), zero-copy `RefWireSlab` (0 `memcpy` under `tx_mu_`, 0
     // duplicate 16 KiB slot copy), 4/8-way SIMD HChaCha20 + 4-way SIMD 32B
     // Metadata AEAD, and Async Flat-Combining / Linux `UDP_SEGMENT` GSO I/O!
-    const size_t max_frag = max_fragment_payload(false, mtu_);
+    const uint8_t low_mode = traffic_pattern_.low_entropy_mode;
+    const uint32_t low_mask = m::default_low_entropy_half_mask(low_mode);
+    const size_t max_frag = max_fragment_payload(false, mtu_, low_mode);
     MieruLink::UdpSegmentSpec udp_specs[MieruLink::kMaxUdpTxBatch];
     std::array<m::RefWireSlabHandle, MieruLink::kMaxUdpTxBatch> pre_slabs{};
     uint32_t claimed_seqs[MieruLink::kMaxUdpTxBatch];
@@ -7729,7 +7931,9 @@ bool MieruSession::write_app(const uint8_t* data, size_t len) {
                     const size_t c_off = pos + (frag_idx + b) * max_frag;
                     const size_t c_len = std::min(max_frag, pos + pdu_len - c_off);
                     batch_approx_wire +=
-                        m::NONCE_LEN + m::METADATA_LEN + m::TAG_LEN + c_len + m::TAG_LEN + 12;
+                        m::NONCE_LEN + m::METADATA_LEN + m::TAG_LEN +
+                        approx_low_entropy_wire_len(c_len, low_mode) +
+                        m::TAG_LEN + 12;
                 }
 
                 const auto now_tp = std::chrono::steady_clock::now();
@@ -7772,11 +7976,43 @@ bool MieruSession::write_app(const uint8_t* data, size_t len) {
                     claimed_seqs[b] = seq;
 
                     auto& sp = udp_specs[b];
-                    choose_padding(false, mtu_, c_len, false, sp.pad);
-                    encode_plain_data_meta32(
-                        proto, now_min, session_id_, seq, unack, win, f_num,
-                        sp.pad.prefix_len, static_cast<uint16_t>(c_len),
-                        sp.pad.suffix_len, sp.meta32);
+                    Flight f;
+                    size_t wire_pay_len = c_len;
+                    if (low_mode != 0) {
+                        const auto enc_opt =
+                            m::low_entropy_encoded_len(c_len, low_mode);
+                        sp.le.mode = low_mode;
+                        sp.le.mask = low_mask;
+                        sp.le.rot = 0;
+                        sp.le.pad_bit = traffic_pattern_.low_entropy_padding_bit;
+                        sp.le.encoded_len = enc_opt.value_or(0);
+                        wire_pay_len = sp.le.encoded_len;
+                        choose_padding(false, mtu_, wire_pay_len, false, sp.pad);
+                        m::DataMetadata dm;
+                        dm.protocol = low_entropy_data_proto(proto);
+                        dm.timestamp_minutes = now_min;
+                        dm.session_id = session_id_;
+                        dm.sequence = seq;
+                        dm.unack_sequence = unack;
+                        dm.window_size = win;
+                        dm.fragment_number = f_num;
+                        dm.prefix_length = sp.pad.prefix_len;
+                        dm.payload_length = sp.le.encoded_len;
+                        dm.suffix_length = sp.pad.suffix_len;
+                        dm.low_entropy_mode = sp.le.mode;
+                        dm.low_entropy_mask = sp.le.mask;
+                        dm.extracted_length = static_cast<uint16_t>(c_len);
+                        dm.mask_rotation = sp.le.rot;
+                        m::encode_data_metadata_to(dm, sp.meta32);
+                        f.payload = tx_slab_pool_.copy_from(data + c_off, c_len);
+                    } else {
+                        sp.le = LowEntropyTxSpec{};
+                        choose_padding(false, mtu_, c_len, false, sp.pad);
+                        encode_plain_data_meta32(
+                            proto, now_min, session_id_, seq, unack, win, f_num,
+                            sp.pad.prefix_len, static_cast<uint16_t>(c_len),
+                            sp.pad.suffix_len, sp.meta32);
+                    }
                     sp.payload = data + c_off;
                     sp.payload_len = c_len;
                     sp.slab = pre_slabs[b];  // Shares zero-copy ref with Flight!
@@ -7784,8 +8020,8 @@ bool MieruSession::write_app(const uint8_t* data, size_t len) {
                     const size_t wire_bytes =
                         m::NONCE_LEN + m::METADATA_LEN + m::TAG_LEN +
                         sp.pad.prefix_len +
-                        (c_len > 0 ? (c_len + m::TAG_LEN) : 0) + sp.pad.suffix_len;
-                    Flight f;
+                        (c_len > 0 ? (wire_pay_len + m::TAG_LEN) : 0) +
+                        sp.pad.suffix_len;
                     f.protocol = proto;
                     f.fragment = f_num;
                     f.wire_slab = std::move(pre_slabs[b]);
@@ -7864,7 +8100,8 @@ size_t MieruSession::query_downlink_budget_bytes(int64_t& retry_after_ns,
         retry_after_ns = 1'000'000LL;
         return 0;
     }
-    const size_t max_frag = max_fragment_payload(false, mtu_);
+    const size_t max_frag =
+        max_fragment_payload(false, mtu_, traffic_pattern_.low_entropy_mode);
     std::lock_guard<std::mutex> lock(tx_mu_);
     if (is_closed() || aborted_.load(std::memory_order_acquire) ||
         write_closed_.load(std::memory_order_acquire)) {
@@ -7917,7 +8154,9 @@ bool MieruSession::write_app_nonblocking(const uint8_t* data, size_t len) {
     std::lock_guard<std::mutex> wlock(write_serialize_mu_);
     const uint8_t proto =
         (role_ == Role::Client) ? m::DataClientToServer : m::DataServerToClient;
-    const size_t max_frag = max_fragment_payload(false, mtu_);
+    const uint8_t low_mode = traffic_pattern_.low_entropy_mode;
+    const uint32_t low_mask = m::default_low_entropy_half_mask(low_mode);
+    const size_t max_frag = max_fragment_payload(false, mtu_, low_mode);
     MieruLink::UdpSegmentSpec udp_specs[MieruLink::kMaxUdpTxBatch];
     std::array<m::RefWireSlabHandle, MieruLink::kMaxUdpTxBatch> pre_slabs{};
     uint32_t claimed_seqs[MieruLink::kMaxUdpTxBatch];
@@ -7971,11 +8210,43 @@ bool MieruSession::write_app_nonblocking(const uint8_t* data, size_t len) {
                     claimed_seqs[b] = seq;
 
                     auto& sp = udp_specs[b];
-                    choose_padding(false, mtu_, c_len, false, sp.pad);
-                    encode_plain_data_meta32(
-                        proto, now_min, session_id_, seq, unack, win, f_num,
-                        sp.pad.prefix_len, static_cast<uint16_t>(c_len),
-                        sp.pad.suffix_len, sp.meta32);
+                    Flight f;
+                    size_t wire_pay_len = c_len;
+                    if (low_mode != 0) {
+                        const auto enc_opt =
+                            m::low_entropy_encoded_len(c_len, low_mode);
+                        sp.le.mode = low_mode;
+                        sp.le.mask = low_mask;
+                        sp.le.rot = 0;
+                        sp.le.pad_bit = traffic_pattern_.low_entropy_padding_bit;
+                        sp.le.encoded_len = enc_opt.value_or(0);
+                        wire_pay_len = sp.le.encoded_len;
+                        choose_padding(false, mtu_, wire_pay_len, false, sp.pad);
+                        m::DataMetadata dm;
+                        dm.protocol = low_entropy_data_proto(proto);
+                        dm.timestamp_minutes = now_min;
+                        dm.session_id = session_id_;
+                        dm.sequence = seq;
+                        dm.unack_sequence = unack;
+                        dm.window_size = win;
+                        dm.fragment_number = f_num;
+                        dm.prefix_length = sp.pad.prefix_len;
+                        dm.payload_length = sp.le.encoded_len;
+                        dm.suffix_length = sp.pad.suffix_len;
+                        dm.low_entropy_mode = sp.le.mode;
+                        dm.low_entropy_mask = sp.le.mask;
+                        dm.extracted_length = static_cast<uint16_t>(c_len);
+                        dm.mask_rotation = sp.le.rot;
+                        m::encode_data_metadata_to(dm, sp.meta32);
+                        f.payload = tx_slab_pool_.copy_from(data + c_off, c_len);
+                    } else {
+                        sp.le = LowEntropyTxSpec{};
+                        choose_padding(false, mtu_, c_len, false, sp.pad);
+                        encode_plain_data_meta32(
+                            proto, now_min, session_id_, seq, unack, win, f_num,
+                            sp.pad.prefix_len, static_cast<uint16_t>(c_len),
+                            sp.pad.suffix_len, sp.meta32);
+                    }
                     sp.payload = data + c_off;
                     sp.payload_len = c_len;
                     sp.slab = pre_slabs[b];
@@ -7983,10 +8254,9 @@ bool MieruSession::write_app_nonblocking(const uint8_t* data, size_t len) {
                     const size_t wire_bytes =
                         m::NONCE_LEN + m::METADATA_LEN + m::TAG_LEN +
                         sp.pad.prefix_len +
-                        (c_len > 0 ? (c_len + m::TAG_LEN) : 0) +
+                        (c_len > 0 ? (wire_pay_len + m::TAG_LEN) : 0) +
                         sp.pad.suffix_len;
                     batch_wire_bytes += wire_bytes;
-                    Flight f;
                     f.protocol = proto;
                     f.fragment = f_num;
                     f.wire_slab = std::move(pre_slabs[b]);
@@ -10922,6 +11192,7 @@ struct InboundSharedState {
 
     std::mutex idle_mutex;
     MieruIdleConfig idle_cfg{};
+    MieruTrafficPattern traffic_pattern_{};
 
     InboundSharedState(std::string t, Outbound& ob, Stats& st)
         : tag(std::move(t)), outbound(ob), stats(st) {}
@@ -10929,6 +11200,11 @@ struct InboundSharedState {
     MieruIdleConfig snapshot_idle_cfg() {
         std::lock_guard<std::mutex> lock(idle_mutex);
         return idle_cfg;
+    }
+
+    MieruTrafficPattern snapshot_traffic_pattern() {
+        std::lock_guard<std::mutex> lock(idle_mutex);
+        return traffic_pattern_;
     }
 
     void rebuild_users_snapshot_locked() {
@@ -10993,6 +11269,9 @@ bool MieruInboundTcpStream::try_adopt_native_tcp_fd(
     const uint8_t* initial_uplink, size_t initial_uplink_len) {
     auto st = weak_state_.lock();
     if (!st || st->stopping.load(std::memory_order_acquire)) {
+        return false;
+    }
+    if (link_ && link_->traffic_pattern().low_entropy_mode != 0) {
         return false;
     }
     const uint32_t shard_hint =
@@ -11300,6 +11579,11 @@ void MieruInbound::set_idle_timeouts(std::chrono::milliseconds tcp_handshake,
         std::max(std::chrono::milliseconds(20), udp_session_idle);
 }
 
+void MieruInbound::set_traffic_pattern(const MieruTrafficPattern& pattern) {
+    std::lock_guard<std::mutex> lock(impl_->state->idle_mutex);
+    impl_->state->traffic_pattern_ = pattern;
+}
+
 bool MieruInbound::listen(const std::string& address, uint16_t port) {
     return listen(address, port, Transport::Tcp, 1400);
 }
@@ -11380,7 +11664,8 @@ bool MieruInbound::listen(const std::string& address, uint16_t port,
                                 handle_server_session(state, owner, sess);
                             });
                     },
-                    state->snapshot_idle_cfg());
+                    state->snapshot_idle_cfg(),
+                    state->snapshot_traffic_pattern());
                 state->register_link(full_link);
                 try {
                     full_link->start();
@@ -11457,6 +11742,7 @@ bool MieruInbound::listen(const std::string& address, uint16_t port,
 
     const PeerKey empty_peer{};
     const auto idle_snap = state->snapshot_idle_cfg();
+    const auto tp_snap = state->snapshot_traffic_pattern();
     for (int fd : bound_fds) {
         auto ulink = std::make_shared<MieruLink>(
             Role::Server, /*is_tcp=*/false, fd, mtu, empty_peer, state->replay,
@@ -11468,7 +11754,7 @@ bool MieruInbound::listen(const std::string& address, uint16_t port,
                         handle_server_session(state, owner, sess);
                     });
             },
-            idle_snap);
+            idle_snap, tp_snap);
         {
             std::lock_guard<std::mutex> lock(impl_->listeners_mutex);
             impl_->udp_links.push_back(ulink);
@@ -11708,7 +11994,8 @@ private:
 
         auto link = std::make_shared<MieruLink>(
             Role::Client, cfg_.transport == Transport::Tcp, fd, /*mtu=*/1400, peer,
-            replay_, nullptr, nullptr, nullptr);
+            replay_, nullptr, nullptr, nullptr, MieruIdleConfig{},
+            cfg_.traffic_pattern);
         link->init_client(cfg_.username, key_entry);
         if (cfg_.transport == Transport::Tcp) {
             link->enable_tcp_send_ready();
