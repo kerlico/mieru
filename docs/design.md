@@ -1,154 +1,197 @@
 # mieru Design
 
-- Repository: `kerlico/mieru` (module `mieru`, config alias `mieru`)
-- Role: server inbound (TCP or UDP outer carrier) and landing dialer
-- Interoperability: official `mita` server and `mihomo` (enfein/mieru v3)
-- Upstream design: [kerlico/kerlico docs/architecture.md](https://github.com/kerlico/kerlico/blob/main/docs/architecture.md)
+[English](design.md) · [简体中文](zh/design.md)
 
 ## 1. Scope
 
-**Supported inbound**: `mieru` over a TCP outer carrier or a UDP outer carrier, IPv4 and IPv6 (`IPV6_V6ONLY=1`), multiplexed sessions with inner SOCKS5 CONNECT (0x01) and UDP ASSOCIATE (0x03).
-**Supported landing**: `make_mieru_landing` over TCP or UDP.
-**Not supported**: other mieru versions (v1/v2), and the official client's other authentication modes.
+`kerlico/mieru` provides the mieru inbound and `make_mieru_landing` dialer for [Kerlico](https://github.com/kerlico/kerlico/blob/main/docs/architecture.md). Both roles accept `mieru`.
+
+Both roles multiplex sessions over TCP or UDP and support IPv4 and IPv6 (`IPV6_V6ONLY=1`). The outer transport is independent of the inner SOCKS5 command, `CONNECT` (`0x01`) or `UDP ASSOCIATE` (`0x03`). The module excludes mieru v1/v2 and authentication modes other than username and password.
 
 ## 2. Interoperability
 
-The reference is the official mieru v3 specification (enfein/mieru `docs/protocol.md`, `pkg/cipher`, `pkg/protocol`). `tests/mieru.cpp` checks the crypto and metadata against the official formulas and test vectors; `tests/inbound.cpp` runs a raw official wire client; `tests/stress_boundary.cpp` is a capped stress and fuzz suite.
+The reference is enfein/mieru v3 (`docs/protocol.md`, `pkg/cipher` and `pkg/protocol`), as used by the official `mita` server and `mihomo`. `tests/mieru.cpp` checks cryptography and metadata against the reference formulas and vectors. `tests/inbound.cpp` exercises a client that implements the wire format directly. `tests/stress_boundary.cpp` bounds resource use during stress and fuzz tests.
 
 ## 3. Architecture
 
 ```mermaid
 flowchart TB
-    CLI["external mita / mihomo client"]
-    subgraph IN["src/inbound.cpp · MieruInbound"]
-        DISC["stateless user discovery<br/>4-byte hint + 3 timeSalt keys"]
-        TCPS["TCP sessions: implicit-nonce<br/>XChaCha20-Poly1305 stream"]
-        UDPS["UDP sessions: explicit nonce,<br/>sliding-window ACK / retransmit"]
-        REAS["multi-fragment reassembly"]
-    end
-    CORE["src/mieru.cpp<br/>crypto + metadata + codecs"]
-    URING["src/uring.hpp<br/>zero-dependency io_uring"]
-    BBR["src/bbr.hpp<br/>user-space BBRv3 + pacer"]
-    CONT["src/containers.hpp<br/>flat open-addressing maps"]
-    OUT["kerlico-outbound (SDK)"]
-    LAND["make_mieru_landing"]
-    RMT["remote mieru server"]
-    CLI --> DISC --> CORE
-    DISC --> TCPS & UDPS
-    UDPS --> BBR
-    TCPS & UDPS --> REAS
-    UDPS -->|"Linux"| URING
-    REAS -- "Handoff per session" --> OUT
-    OUT --> LAND --> RMT
+    CLI["mieru / mihomo client"] --> IN["src/inbound.cpp<br/>MieruInbound"]
+    IN --> USERS["src/users.cpp<br/>UserDirectory"]
+    IN --> LINK["src/link.cpp<br/>MieruLink"]
+    LINK --> TCP["tcp_read.cpp / tcp_write.cpp<br/>implicit nonce"]
+    LINK --> UDP["udp_read.cpp / udp_write.cpp<br/>ACK and retransmission"]
+    TCP & UDP --> SESSION["session.cpp<br/>session_read.cpp / session_write.cpp"]
+    SESSION --> CORE["src/mieru.cpp<br/>crypto and metadata"]
+    SESSION --> SOCKS["src/inner_socks.cpp"]
+    IN -->|"Handoff per flow"| OUT["kerlico-outbound (SDK)"]
+    OUT -. "native sockets" .-> RELAY["tcp_relay.cpp / udp_relay.cpp"]
+    RELAY --> SESSION
+    OUT --> LAND["src/landing.cpp<br/>make_mieru_landing"]
+    LAND --> LINK
+    LAND --> RMT["remote mieru server"]
 ```
 
+`MieruInbound` identifies the user and hands off each flow. The SDK selects the exit and invokes the landing dialer when the route requires one.
+
 | File | Role |
-|---|---|
-| `src/mieru.cpp/.hpp` | crypto core, metadata, nonce / replay handling, low-entropy codec (`kerlico::mieru`) |
-| `src/inbound.cpp/.hpp` | `MieruInbound` (TCP + UDP carriers, sessions, reassembly) and `make_mieru_landing` |
-| `src/uring.hpp` | zero-liburing `io_uring` engine and `SENDMSG_ZC` slab tracker (Linux; falls back to epoll / recvmmsg / sendmmsg) |
-| `src/bbr.hpp` | self-contained 64-bit fixed-point user-space BBRv3 with a packet pacer for UDP sessions |
-| `src/containers.hpp` | flat open-addressing hash maps and bitmap rings for the hot paths |
-| `src/module.cpp` | `kerlico::modules::mieru()`: JSON → inbound / landing |
+| --- | --- |
+| `src/mieru.cpp`, `src/mieru.hpp` | Cryptography, metadata, nonce and replay handling, low-entropy codec (`kerlico::mieru`) |
+| `src/inbound.cpp`, `src/inbound.hpp` | `MieruInbound`, listeners, stream adapters, UDP target selection and handoff |
+| `src/landing.cpp` | `make_mieru_landing`, carrier dialing, the client pool and landing streams |
+| `src/link.hpp`, `src/link.cpp` | `MieruLink` owns one carrier, the reader, the session index and timers |
+| `src/users.hpp`, `src/users.cpp` | User snapshots, first-segment discovery and three adjacent key windows |
+| `src/session_types.hpp`, `src/session_types.cpp` | Shared session limits, peer addresses, timestamps, segment metadata and padding |
+| `src/session.hpp`, `src/session.cpp` | `MieruSession` lifecycle, ordering, acknowledgment processing, timers and retransmission |
+| `src/session_read.cpp`, `src/session_write.cpp` | Application reads, reassembly, backpressure, batching and send-window accounting |
+| `src/tcp_read.cpp`, `src/tcp_write.cpp` | Carrier input, implicit-nonce frames, in-place sealing and coalesced TCP sends |
+| `src/udp_read.cpp`, `src/udp_write.cpp` | UDP reactor, deferred ACKs, receive caches, queued batches and kernel offload |
+| `src/tcp_relay.hpp`, `src/tcp_relay.cpp` | `NativeRelayReactor` assigns native TCP descriptors to carrier-affine shards |
+| `src/inner_socks.cpp`, `src/inner_socks.hpp` | Inner SOCKS5 addressing, request parsing, normalized UDP target keys and reply templates |
+| `src/udp_relay.cpp`, `src/udp_relay.hpp` | `MieruUdpRelayReactor` manages adopted UDP target descriptors, readiness and idle expiry |
+| `src/pending_socket.hpp` | Owns a socket until its listener or link takes over and closes it on setup failure |
+| `src/socket_utils.hpp` | Monotonic timestamps, nonblocking descriptor flags and IPv6 bracket handling |
+| `src/uring.hpp` | Linux `io_uring` engine without liburing, `SENDMSG_ZC` slab tracking and `epoll` / `recvmmsg` / `sendmmsg` fallback |
+| `src/bbr.hpp` | Self-contained 64-bit fixed-point user-space BBRv3 and packet pacing for UDP sessions |
+| `src/containers.hpp` | Flat open-addressing hash maps and bitmap rings on hot paths |
+| `src/module.cpp` | `kerlico::modules::mieru()` parses inbound and landing JSON |
 
 ## 4. Wire format
 
-Per the official spec:
+The protocol uses XChaCha20-Poly1305 with a 24-byte nonce. In the expressions below, slice end indices are exclusive and `t` is Unix time rounded to the nearest 120 seconds.
 
-- `hashedPassword = sha256(password || 0x00 || username)`, `timeSalt = sha256(BE64(seconds rounded to 2 min))`, `key = pbkdf2-hmac-sha256(hashedPassword, timeSalt, 64, 32)`, AEAD = XChaCha20-Poly1305 with a 24-byte nonce.
-- User hint: `nonce[20..24] = sha256(username || nonce[0..16])[0..4]` — the inbound tries three timeSalt keys (±1 minute) and rejects nonce replays.
-- Segment: `nonce? | sealed(metadata 32) | tag 16 | prefixPadding? | (sealed(payload) | tag 16)? | suffixPadding?`.
-- Sessions: OpenSessionRequest/Response, data segments (low-entropy modes 1–4), AckClientToServer / AckServerToClient (empty payloads do not advance the nonce), CloseSessionRequest/Response.
-- Inner target: SOCKS5 style; UDP ASSOCIATE datagrams framed as `0x00 | BE16(len) | socks_udp_pkt | 0xff`.
+| Value | Definition |
+| --- | --- |
+| `hashedPassword` | `sha256(password ∥ 0x00 ∥ username)` |
+| `timeSalt` | `sha256(BE64(t))` |
+| `key` | `pbkdf2-hmac-sha256(hashedPassword, timeSalt, 64, 32)` |
+| `nonce[20..24]` | `sha256(username ∥ nonce[0..16])[0..4]` |
+
+| Message | Fields in wire order |
+| --- | --- |
+| Segment | Optional nonce, encrypted 32-byte metadata, 16-byte tag, optional prefix padding, optional encrypted payload with a 16-byte tag, optional suffix padding |
+| `UDP ASSOCIATE` | `0x00`, `BE16(len)`, `socks_udp_pkt`, `0xff` |
+
+`OpenSessionRequest` and `OpenSessionResponse` establish a session. Its inner request uses SOCKS5 addressing. Data segments support low-entropy modes 1–4. Empty `AckClientToServer` and `AckServerToClient` payloads do not advance the payload nonce. `CloseSessionRequest` and `CloseSessionResponse` close the session.
 
 ## 5. Handshake and session lifecycle
 
 ```mermaid
 sequenceDiagram
-    participant C as mita / mihomo client
+    participant C as mieru / mihomo client
     participant I as MieruInbound
     participant O as Outbound
-    participant T as target
+    participant T as Target
     C->>I: OpenSessionRequest (nonce, sealed metadata, user hint)
-    I->>I: try 3 timeSalt keys, find user, check nonce replay
-    alt user found and fresh
-        I-->>C: OpenSessionResponse (+ inner SOCKS5 reply)
-        I->>O: Handoff(tag, user, target, session)
-        O->>T: dial
-        loop data segments / ACKs
-            C->>I: low-entropy payloads (modes 1..4, padding)
-            I-->>C: server data + ACKs
+    I->>I: Check three timeSalt keys and nonce freshness
+    alt Authenticated
+        I-->>C: OpenSessionResponse
+        I->>I: Read inner SOCKS5 request
+        alt CONNECT
+            I->>O: Handoff(tag, user, target, stream)
+            O->>T: Dial TCP
+            I-->>C: SOCKS5 connect result
+        else UDP ASSOCIATE
+            I-->>C: SOCKS5 association accepted
+            C->>I: UDP datagram
+            I->>O: Handoff per target
+            O->>T: Dial UDP
+        end
+        loop Data and acknowledgments
+            C->>I: Data segments with optional encoding and padding
+            I-->>C: Server data and ACKs
         end
         C->>I: CloseSessionRequest
         I-->>C: CloseSessionResponse
-    else unknown user or replayed nonce
-        I-->>C: drop (no reply)
+    else Unknown user or replay
+        I->>I: Drop without reply
     end
 ```
+
+`OpenSessionResponse` acknowledges only the mieru session. `CONNECT` reports the outbound dial result, while `UDP ASSOCIATE` acknowledges the association before the first target is known.
 
 ```mermaid
 stateDiagram-v2
     [*] --> OpenRequest
     OpenRequest --> Open : user + time window ok, nonce fresh
     OpenRequest --> Dropped : otherwise
+    Dropped --> [*]
     Open --> Relaying
     Relaying --> Relaying : fragments reassembled, ACKs exchanged
     Relaying --> CloseWait : CloseSessionRequest
     CloseWait --> [*] : CloseSessionResponse
 ```
 
-The UDP reader holds a shared reference to its link until the reactor exits. An external owner closes the wake pipe after joining the reader. If the client pool evicts a dead link and the reader releases the last reference, the reader detaches during destruction and the destructor closes both pipe ends. The pipe lock protects closure and each closed descriptor is reset to -1.
+If the TCP accept thread or a UDP shard reader fails to start, `listen()` returns `false`. It first stops and joins the readers started by that call and releases all sockets bound by the call. The caller can retry on the same port. Existing listeners remain active.
+
+The UDP reader holds a shared reference to its link until the reactor exits. An external owner joins the reader before closing the wake pipe. If the client pool evicts a dead link and the reader releases the last reference, the reader detaches during destruction. The destructor closes both pipe ends under the pipe lock and resets each closed descriptor to `-1`.
+
+The UDP reader owns its receive cache and delayed ACK list. It pins due sessions under `sessions_mutex_` and releases the lock before firing timers. Callbacks can remove sessions, so the reader reschedules only those that remain open.
 
 ## 6. Data plane
 
-- TCP: implicit-nonce stream AEAD; `K_sub = HChaCha20(K, nonce[0..16))` cached across 2^64 counter increments, re-derived only on carry wrap. Per-session soft (`2 MiB`) and hard (`8 MiB`) receive buffer caps bound memory and reset stalled streams without head-of-line blocking sibling multiplexed sessions or control frames on the shared TCP carrier.
-- UDP: per-datagram subkey derivation shared across metadata and payload AEAD; active sessions dynamically derive outbound keys for the current 2-minute time window and accept current `{-1, 0, +1}` window keys as time advances beyond the initial slot without evicting active sessions in `PeerContext`; reliable delivery via sliding-window ACK, retransmission and reordering; user-space BBRv3 paces sends so lossy cross-border links hold bottleneck bandwidth without kernel `TCP_CONGESTION` dependence; Linux `UDP_SEGMENT` (GSO) / `UDP_GRO` and `io_uring` `SENDMSG_ZC` where available.
-- Backend selection is runtime: io_uring when the kernel allows (`available()`), else epoll / kqueue; `KERLICO_NO_URING=1` forces the fallback. On Linux 6.x, `NativeRelayShard` and UDP carrier rings use raw descriptors rather than `IORING_REGISTER_FILES` so long-lived multishot `POLL_ADD`/`RECV` operations never pin `io_rsrc_node` epochs on `ctx->rsrc_ref_list`, and `deregister_entry_events()` submits queued cancellations immediately. Accepted Mieru TCP carriers use `SO_RCVTIMEO` `::recv()` directly instead of allocating a per-connection `io_uring` instance.
-- UDP fanout (`cmd == 0x03`): `MieruInboundUdpTargetStream` adopts native UDP sockets onto a lazy 4-shard `MieruUdpRelayReactor` (`kqueue` / `epoll`, zero per-target threads), caps active targets at `256` per session (sweeping closed entries and evicting the least-recently-active adopted target), wakes blocked readers and writers immediately on `abort()`, bounds `SessionWorkerPool` to `256` workers with mutex-synchronized thread creation and unconditional join on shutdown, and catches thread-creation `EAGAIN` errors cleanly.
+```mermaid
+flowchart TB
+    T["TCP carrier<br/>recv + SO_RCVTIMEO"] --> D["Decrypt and reassemble"]
+    U["UDP carrier<br/>io_uring / epoll / kqueue"] --> A["ACK and reorder"] --> D
+    D --> S["MieruSession"]
+    S --> C["CONNECT"] --> N["NativeRelayShard or stream"]
+    S --> F["UDP ASSOCIATE"] --> R["MieruUdpRelayReactor or stream"]
+    N & R --> Q["Encode and seal"]
+    Q --> T
+    Q --> B["BBRv3 and pacing"] --> U
+```
 
-Details and measured effects: [optimization.md §6.4](https://github.com/kerlico/kerlico/blob/main/docs/optimization.md) (io_uring), §6.1 (UDP GSO/GRO), §4.7 (auto-fork parallel AEAD), §7.3 (verification discipline and measured baselines).
+The outer carrier controls reliability and pacing. The inner command selects a stream or a set of UDP destinations.
+
+**TCP.** The implicit-nonce AEAD stream caches `K_sub = HChaCha20(K, nonce[0..16))` across 2⁶⁴ counter values and derives it again only on carry. Each session has soft (`2 MiB`) and hard (`8 MiB`) receive limits. Stalled streams can reset without blocking sibling sessions or control frames on the same carrier.
+
+**UDP.** Metadata and payload AEAD share a per-datagram subkey. Active sessions send with the current 2-minute window key and accept keys for windows `{-1, 0, +1}` as time advances. Rotation keeps sessions in `PeerContext`. Sliding-window ACKs, retransmission and reordering provide reliable delivery. User-space BBRv3 paces sends over lossy long-distance links independently of kernel `TCP_CONGESTION`. Linux uses `UDP_SEGMENT` (GSO), `UDP_GRO` and `io_uring` `SENDMSG_ZC` when available.
+
+**I/O.** Runtime `available()` selects `io_uring` when permitted. Otherwise the module uses `epoll` or `kqueue`. `KERLICO_NO_URING=1` forces this fallback. On Linux 6.x, `NativeRelayShard` and UDP carrier rings use raw descriptors without `IORING_REGISTER_FILES`. This keeps long-lived multishot `POLL_ADD` / `RECV` operations from pinning `io_rsrc_node` epochs on `ctx->rsrc_ref_list`. `deregister_entry_events()` submits queued cancellations immediately. Accepted TCP carriers use `::recv()` with `SO_RCVTIMEO` and need no per-connection `io_uring` instance.
+
+`write_serialize_mu_` serializes application writes. TCP and UDP use separate batch writers. Blocking UDP writes wait for a send window and reserve pacing credit before framing. Reactor writes skip the wait and account for actual bytes after framing. Both paths share retransmission tracking and roll back unacknowledged flights on fatal send errors.
+
+**UDP targets.** For `cmd == 0x03`, `MieruInboundUdpTargetStream` transfers native UDP sockets to `MieruUdpRelayReactor`. Its four lazy `kqueue` / `epoll` shards need no per-target thread. `UdpSessionTargets` limits each session to `256` targets. It removes closed entries and evicts the least recently active adopted target when necessary. `abort()` wakes blocked readers and writers immediately. `SessionWorkerPool` limits concurrency to `256` workers, serializes thread creation with a mutex, handles `EAGAIN` on launch and joins every worker at shutdown.
+
+See the [optimization guide](https://github.com/kerlico/kerlico/blob/main/docs/optimization.md) for `io_uring` (6.4), UDP GSO/GRO (6.1), auto-fork parallel AEAD (4.7) and measurement methods and baselines (7.3).
 
 ## 7. Configuration
 
-Inbound `settings` (`src/module.cpp`):
+`src/module.cpp` reads the following `settings` for both roles.
 
 | Key | Type | Default | Alias | Notes |
-|---|---|---|---|---|
-| `transport` | string | `"tcp"` | `network` | `tcp` or `udp` outer carrier |
-| `mtu` | number | `1400` | | |
-| `nonceType` | string | `"random"` | | `random`, `printable`, or `fixed` (defaults to `fixed` if a prefix is set) |
-| `noncePrefix` | string | `""` | | Up to 12 bytes placed at `nonce[0..len)` before the user hint |
-| `noncePrefixHex` | string | `""` | | Even-length hex string up to 12 bytes; mutually exclusive with `noncePrefix` |
-| `applyToAllUdpPackets` | bool | `true` | | Applies the nonce pattern to every outbound UDP datagram instead of only the first |
-| `expandSessionPadding` | bool | auto | | Uses 64–160 B printable ASCII suffix padding on TCP session frames; defaults to `true` when nonce shaping or low-entropy TX is enabled |
-| `lowEntropyMode` | int / string | `0` (`"off"`) | | `0`/`"off"`, `1`/`32`, `2`/`40`, `3`/`48`, or `4`/`56`/`"ascii7"` for outbound data frames (disables raw-ciphertext native TCP downlink adoption) |
-| `lowEntropyPaddingBit` | int | `0` | | Padding bit (`0` or `1`) inserted by low-entropy encoding |
+| --- | --- | --- | --- | --- |
+| `transport` | string | `"tcp"` | `network` | `udp` or `UDP` selects UDP. Other values select TCP. |
+| `nonceType` | string | `"random"` | — | `random`, `printable` or `fixed`. A prefix changes the default to `fixed`. |
+| `noncePrefix` | string | `""` | — | Up to 12 bytes in `nonce[0..len)` before the user hint |
+| `noncePrefixHex` | string | `""` | — | Even-length hex encoding of up to 12 bytes. Mutually exclusive with `noncePrefix`. |
+| `applyToAllUdpPackets` | bool | `true` | — | Apply the nonce pattern to every outgoing UDP datagram. `false` restricts it to the first. |
+| `expandSessionPadding` | bool | automatic | — | 64–160 B printable ASCII suffix padding on TCP session frames. Defaults to `true` for nonrandom nonce types or low-entropy transmission. |
+| `lowEntropyMode` | int / string | `0` (`"off"`) | — | Outgoing data frames accept `0`/`"off"`, `1`/`32`, `2`/`40`, `3`/`48`, `4`/`56`/`"ascii7"` and numeric strings. Enabling encoding disables native TCP downlink adoption for raw ciphertext. |
+| `lowEntropyPaddingBit` | int | `0` | — | Bit inserted by low-entropy encoding, `0` or `1` |
 
-Per-user fields: `email`, `username` (alias `user`), `password` (alias `pass`).
-
-Landing `settings`:
+Only the inbound reads `mtu` (number, default `1400` bytes) for fragmentation and padding. Each inbound user has `email` and must supply the two credentials below. A landing requires them directly in `settings`.
 
 | Key | Type | Default | Alias | Notes |
-|---|---|---|---|---|
-| `transport` | string | `"tcp"` | `network` | |
-| `username` | string | required | `user` | |
-| `password` | string | required | `pass` | |
-| `nonceType` / `noncePrefix` / `noncePrefixHex` / `applyToAllUdpPackets` / `expandSessionPadding` / `lowEntropyMode` / `lowEntropyPaddingBit` | same as inbound | off | | Outbound traffic-pattern shaping matching upstream `enfein/mieru` v3 |
+| --- | --- | --- | --- | --- |
+| `username` | string | required | `user` | mieru username |
+| `password` | string | required | `pass` | mieru password |
 
 ## 8. Security notes
 
-- Discovery is stateless: three timeSalt keys are tried per first segment; full 24-byte nonce replay is rejected across both handshake and active UDP sessions (inbound and client landing) alongside per-session sliding-window sequence validation.
-- Auth failures drop silently, indistinguishable from a dropped segment.
-- Landing usernames and passwords never appear in logs, the API or error messages.
+- Stateless discovery checks the first segment against three `timeSalt` keys for `t` and `t ± 120 s`. Authentication failures receive no reply.
+- Inbound and landing reject repeated 24-byte nonces during the handshake and on active UDP sessions. Each session also checks sequence numbers with a sliding window.
+- Keep landing usernames and passwords out of logs, API responses and errors.
 
 ## 9. Testing
 
 | Test | Covers |
 |---|---|
-| `mieru` | crypto, metadata, nonce, low-entropy codec, `SimdReplayFilter` 16/24-byte replay rejection, and `SessionWorkerPool` concurrent dispatch/shutdown join |
-| `mieru_inbound` | raw official wire TCP client (open/data/ACK/close, rotation, padding, wrong password, nonce replay); inbound ↔ landing TCP and UDP; official UDP carrier; `abort()` wakeup on landing and UDP target streams; active-session UDP anti-replay; multi-window (> 4 min) UDP key continuity; multiplexed TCP stalled-stream HoL recovery |
+| `mieru` | short SOCKS5 UDP domain frames and truncated headers, crypto, metadata, nonce, low-entropy codec, `SimdReplayFilter` 16/24-byte replay rejection, and `SessionWorkerPool` concurrent dispatch/shutdown join |
+| `mieru_inbound` | descriptor cleanup and same-port retry after TCP and UDP listener startup failures, raw official wire TCP client (open/data/ACK/close, rotation, padding, wrong password, nonce replay); inbound ↔ landing TCP and UDP; official UDP carrier; `abort()` wakeup on landing and UDP target streams; active-session UDP anti-replay; multi-window (> 4 min) UDP key continuity; multiplexed TCP stalled-stream HoL recovery |
 | `mieru_stress` | last UDP link reference released on its reader thread, capped boundary, fuzz, RACK-TLP, out-of-order permutations, user churn, teardown races, FD / memory leak checks, micro-benchmarks (≤ 4 workers, ≤ 16 MiB transfers) |
 
 ## 10. Performance
 
-Measured baselines and the verification method are in [optimization.md §7.3](https://github.com/kerlico/kerlico/blob/main/docs/optimization.md); the technique inventory is §1 (SIMD algebra), §2 (zero-copy pipeline), §4 (threadless relay and affinity), §6 (kernel offload).
+Section 7.3 of the [optimization guide](https://github.com/kerlico/kerlico/blob/main/docs/optimization.md) reports measured baselines and the verification method. Sections 1, 2, 4 and 6 cover SIMD algebra, the zero-copy pipeline, relay without dedicated threads and CPU affinity, and kernel offload.
