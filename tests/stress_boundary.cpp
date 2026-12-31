@@ -1,15 +1,12 @@
-// Resource-throttled comprehensive boundary, fuzzing, RACK-TLP, out-of-order
-// permutation, multi-user hot-churn, abrupt teardown race, FD/memory leak, and
-// micro-benchmark test suite for kerlico-mieru.
-//
-// Strictly capped to <= 4 concurrent client worker threads, paced bursts, and
-// bounded transfer sizes (<= 16 MiB) so local machines never stall or saturate.
+// Keep local stress runs at or below four concurrent clients and 16 MiB per transfer.
 
 #include "bbr.hpp"
 #include "containers.hpp"
 #include "inbound.hpp"
 #include "kerlico/core/listener.hpp"
 #include "mieru.hpp"
+#include "session.hpp"
+#include "tcp_relay.hpp"
 
 #include <algorithm>
 #include <arpa/inet.h>
@@ -36,6 +33,10 @@
 using namespace kerlico;
 namespace m = kerlico::mieru;
 
+namespace kerlico::mieru_internal {
+void fail_next_relay_start_for_test() noexcept;
+}
+
 namespace kerlico {
 void test_mieru_reader_release();
 }
@@ -50,6 +51,33 @@ size_t count_open_fds() noexcept {
         }
     }
     return open_cnt;
+}
+
+void test_relay_launch_rollback() {
+    using namespace kerlico::mieru_internal;
+    NativeRelayReactor reactor;
+    auto session = std::make_shared<MieruSession>(
+        std::weak_ptr<MieruLink>{}, 1, Role::Server, true, 1400, 1, PeerKey{},
+        "user", m::UserHintHasher{}, "local@example", std::weak_ptr<void>{}, nullptr);
+    int pair[2];
+    assert(::socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0);
+    const int original = ::fcntl(pair[0], F_GETFL, 0);
+    const uint8_t initial = 42;
+    fail_next_relay_start_for_test();
+    assert(!reactor.adopt(pair[0], 0, session, {}, 60, &initial, 1));
+    assert(!session->has_adopted_target());
+    assert(::fcntl(pair[0], F_GETFL, 0) == original);
+    uint8_t byte{};
+    assert(::recv(pair[1], &byte, 1, MSG_DONTWAIT) == -1);
+    assert(errno == EWOULDBLOCK || errno == EAGAIN);
+
+    // A retry on the same shard can still send the initial bytes exactly once.
+    assert(reactor.adopt(pair[0], 0, session, {}, 60, &initial, 1));
+    assert(::recv(pair[1], &byte, 1, MSG_DONTWAIT) == 1 && byte == initial);
+    reactor.shutdown();
+    assert(!session->has_adopted_target());
+    assert(::recv(pair[1], &byte, 1, MSG_DONTWAIT) == 0);
+    ::close(pair[1]);
 }
 
 size_t current_rss_bytes() noexcept {
@@ -258,6 +286,8 @@ int main() {
     }
     const size_t baseline_fds = count_open_fds();
 
+    test_relay_launch_rollback();
+    assert(count_open_fds() == baseline_fds);
     test_mieru_reader_release();
     assert(count_open_fds() == baseline_fds);
 

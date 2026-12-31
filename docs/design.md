@@ -150,6 +150,8 @@ The outer carrier controls reliability and pacing. The inner command selects a s
 
 **I/O.** Runtime `available()` selects `io_uring` when permitted. Otherwise the module uses `epoll` or `kqueue`. `KERLICO_NO_URING=1` forces this fallback. On Linux 6.x, `NativeRelayShard` and UDP carrier rings use raw descriptors without `IORING_REGISTER_FILES`. This keeps long-lived multishot `POLL_ADD` / `RECV` operations from pinning `io_rsrc_node` epochs on `ctx->rsrc_ref_list`. `deregister_entry_events()` submits queued cancellations immediately. Accepted TCP carriers use `::recv()` with `SO_RCVTIMEO` and need no per-connection `io_uring` instance.
 
+A TCP relay shard registers its wake pipe and starts its worker before adopting a target socket. On launch failure the caller retains the descriptor with its original flags and no initial bytes sent. Binding a session can write data immediately. If queuing then fails, the shard closes the target itself so the caller cannot replay those bytes.
+
 `write_serialize_mu_` serializes application writes. TCP and UDP use separate batch writers. Blocking UDP writes wait for a send window and reserve pacing credit before framing. Reactor writes skip the wait and account for actual bytes after framing. Both paths share retransmission tracking and roll back unacknowledged flights on fatal send errors.
 
 **UDP targets.** For `cmd == 0x03`, `MieruInboundUdpTargetStream` transfers native UDP sockets to `MieruUdpRelayReactor`. Its four lazy `kqueue` / `epoll` shards need no per-target thread. `UdpSessionTargets` limits each session to `256` targets. It removes closed entries and evicts the least recently active adopted target when necessary. `abort()` wakes blocked readers and writers immediately. `SessionWorkerPool` limits concurrency to `256` workers, serializes thread creation with a mutex, handles `EAGAIN` on launch and joins every worker at shutdown.
@@ -190,7 +192,7 @@ Only the inbound reads `mtu` (number, default `1400` bytes) for fragmentation an
 |---|---|
 | `mieru` | short SOCKS5 UDP domain frames and truncated headers, crypto, metadata, nonce, low-entropy codec, `SimdReplayFilter` 16/24-byte replay rejection, and `SessionWorkerPool` concurrent dispatch/shutdown join |
 | `mieru_inbound` | descriptor cleanup and same-port retry after TCP and UDP listener startup failures, raw official wire TCP client (open/data/ACK/close, rotation, padding, wrong password, nonce replay); inbound ↔ landing TCP and UDP; official UDP carrier; `abort()` wakeup on landing and UDP target streams; active-session UDP anti-replay; multi-window (> 4 min) UDP key continuity; multiplexed TCP stalled-stream HoL recovery |
-| `mieru_stress` | last UDP link reference released on its reader thread, capped boundary, fuzz, RACK-TLP, out-of-order permutations, user churn, teardown races, FD / memory leak checks, micro-benchmarks (≤ 4 workers, ≤ 16 MiB transfers) |
+| `mieru_stress` | TCP relay launch failure and retry with the same socket and a single initial write, last UDP link reference released on its reader thread, capped boundary, fuzz, RACK-TLP, out-of-order permutations, user churn, teardown races, FD / memory leak checks, micro-benchmarks (≤ 4 workers, ≤ 16 MiB transfers) |
 
 ## 10. Performance
 
