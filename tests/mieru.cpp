@@ -1097,6 +1097,74 @@ int main() {
         }
     }
 
+    // Full 24-byte nonce replay filter (`reject_and_record_nonce24`) distinguishes
+    // nonces that share an identical 16-byte prefix (e.g. 12B fixed prefix + 4B collision)
+    // while rejecting exact 24-byte replays.
+    {
+        SimdReplayFilter rf24;
+        uint8_t n_a[NONCE_LEN]{};
+        std::memcpy(n_a, "SSH-2.0-OpenABCD", 16);
+        n_a[16] = 0x11;
+        n_a[17] = 0x22;
+        n_a[20] = 0xAA;
+        uint8_t n_b[NONCE_LEN]{};
+        std::memcpy(n_b, n_a, NONCE_LEN);
+        n_b[16] = 0x33;  // Identical first 16 bytes, distinct byte 16.
+
+        assert(!rf24.reject_and_record_nonce24(0, n_a));
+        assert(!rf24.reject_and_record_nonce24(0, n_b));
+        assert(rf24.reject_and_record_nonce24(0, n_a));
+        assert(rf24.reject_and_record_nonce24(0, n_b));
+    }
+
+    // SessionWorkerPool::shutdown() clean join under concurrent dispatch & worker spawn:
+    // hammers `submit()` from 4 concurrent threads while `shutdown()` and destruction
+    // execute mid-burst, verifying zero unjoined `CompactThread` termination.
+    {
+        for (int round = 0; round < 32; ++round) {
+            const size_t cap = (round % 2 == 0) ? 8 : 32;
+            SessionWorkerPool pool(cap);
+            std::atomic<bool> start_flag{false};
+            std::atomic<int> started_tasks{0};
+            std::atomic<int> finished_tasks{0};
+
+            std::vector<std::thread> producers;
+            producers.reserve(4);
+            for (int p = 0; p < 4; ++p) {
+                producers.emplace_back([&, p]() {
+                    while (!start_flag.load(std::memory_order_acquire)) {
+                        std::this_thread::yield();
+                    }
+                    for (int i = 0; i < 48; ++i) {
+                        pool.submit([&, p, i]() {
+                            started_tasks.fetch_add(1, std::memory_order_relaxed);
+                            if (((p + i) & 7) == 0) {
+                                std::this_thread::sleep_for(
+                                    std::chrono::milliseconds(3));
+                            }
+                            finished_tasks.fetch_add(1, std::memory_order_relaxed);
+                        });
+                        if ((i & 3) == 0) std::this_thread::yield();
+                    }
+                });
+            }
+
+            start_flag.store(true, std::memory_order_release);
+            std::this_thread::sleep_for(
+                std::chrono::microseconds(200 * ((round % 5) + 1)));
+            pool.shutdown();
+            assert(pool.live_workers() == 0);
+            const int fin_at_shutdown =
+                finished_tasks.load(std::memory_order_acquire);
+            const int st_at_shutdown =
+                started_tasks.load(std::memory_order_acquire);
+            assert(fin_at_shutdown == st_at_shutdown);
+
+            for (auto& pr : producers) pr.join();
+            assert(pool.live_workers() == 0);
+        }
+    }
+
     std::printf("mieru crypto tests ok\n");
     return 0;
 }

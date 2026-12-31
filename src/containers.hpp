@@ -251,6 +251,25 @@ public:
 
         const uint64_t key_lo = n_lo ^ mix64(peer_hash ^ 0x9e3779b97f4a7c15ULL);
         const uint64_t key_hi = n_hi ^ (peer_hash * 0x517cc1b727220a95ULL);
+        return reject_and_record_keys(key_lo, key_hi);
+    }
+
+    bool reject_and_record_nonce24(uint64_t peer_hash,
+                                   const uint8_t nonce24[24]) noexcept {
+        uint64_t n0 = 0, n1 = 0, n2 = 0;
+        std::memcpy(&n0, nonce24, 8);
+        std::memcpy(&n1, nonce24 + 8, 8);
+        std::memcpy(&n2, nonce24 + 16, 8);
+
+        const uint64_t scope =
+            mix64(peer_hash ^ mix64(n2 ^ 0x9e3779b97f4a7c15ULL));
+        const uint64_t key_lo = n0 ^ mix64(scope ^ 0x9e3779b97f4a7c15ULL);
+        const uint64_t key_hi = n1 ^ (scope * 0x517cc1b727220a95ULL) ^ n2;
+        return reject_and_record_keys(key_lo, key_hi);
+    }
+
+private:
+    bool reject_and_record_keys(uint64_t key_lo, uint64_t key_hi) noexcept {
         const uint64_t h = mix64(key_lo ^ mix64(key_hi));
 
         const size_t shard_idx = static_cast<size_t>(h >> 58);  // top 6 bits -> 0..63
@@ -290,8 +309,6 @@ public:
         b.stamp[slot] = now_s;
         return false;
     }
-
-private:
     struct Bucket {
         alignas(16) uint8_t tags[kWays]{};
         uint64_t lo[kWays]{};
@@ -1322,57 +1339,117 @@ public:
     static constexpr size_t kDefaultMaxWorkers = 256;
 
     explicit SessionWorkerPool(size_t max_workers = kDefaultMaxWorkers)
-        : max_workers_(std::max<size_t>(1, max_workers)) {}
+        : max_workers_(std::max<size_t>(1, max_workers)) {
+        const size_t init_cap = std::min<size_t>(max_workers_, 256);
+        active_threads_.reserve(init_cap);
+        exited_threads_.reserve(init_cap);
+    }
     ~SessionWorkerPool() { shutdown(); }
 
     SessionWorkerPool(const SessionWorkerPool&) = delete;
     SessionWorkerPool& operator=(const SessionWorkerPool&) = delete;
 
     void submit(std::function<void()> task) {
-        bool need_spawn = false;
+        std::vector<CompactThread> to_reap;
+        bool notify_waiter = false;
         {
             std::lock_guard<std::mutex> lock(mu_);
             if (stopped_) return;
+            if (!exited_threads_.empty()) {
+                to_reap.swap(exited_threads_);
+                ++active_reapers_;
+            }
             queue_.push_back(std::move(task));
             if (queue_.size() > idle_workers_ && live_workers_ < max_workers_) {
+                const uint64_t id = ++next_id_;
                 ++live_workers_;
-                need_spawn = true;
+                try {
+                    active_threads_.reserve(active_threads_.size() + 1);
+                    exited_threads_.reserve(active_threads_.size() +
+                                            exited_threads_.size() + 1);
+                    CompactThread th([this, id]() { worker_loop(id); });
+                    active_threads_.emplace_back(id, std::move(th));
+                } catch (...) {
+                    if (live_workers_ > 0) --live_workers_;
+                    if (live_workers_ > 0) {
+                        notify_waiter = true;
+                    } else {
+                        queue_.clear();
+                        drained_cv_.notify_all();
+                    }
+                }
+            } else {
+                notify_waiter = true;
             }
         }
-        if (need_spawn) {
-            spawn_worker();
-        } else {
-            cv_.notify_all();
+        if (notify_waiter) {
+            cv_.notify_one();
+        }
+        if (!to_reap.empty()) {
+            join_threads(to_reap);
+            std::lock_guard<std::mutex> lock(mu_);
+            if (active_reapers_ > 0) --active_reapers_;
+            if (active_reapers_ == 0) {
+                drained_cv_.notify_all();
+            }
         }
     }
 
     void shutdown() {
         {
             std::lock_guard<std::mutex> lock(mu_);
-            if (stopped_) return;
-            stopped_ = true;
-        }
-        cv_.notify_all();
-        std::vector<CompactThread> to_join;
-        std::vector<std::pair<uint64_t, CompactThread>> rem_active;
-        {
-            std::unique_lock<std::mutex> lock(mu_);
-            drained_cv_.wait_for(lock, std::chrono::seconds(3),
-                                 [&] { return live_workers_ == 0; });
-            to_join.swap(exited_threads_);
-            rem_active.swap(active_threads_);
-        }
-        for (auto& t : to_join) {
-            if (t.joinable()) {
-                if (t.is_current_thread()) t.detach();
-                else t.join();
+            if (!stopped_) {
+                stopped_ = true;
+                cv_.notify_all();
             }
         }
-        for (auto& [_, t] : rem_active) {
-            if (t.joinable()) {
-                if (t.is_current_thread()) t.detach();
-                else t.join();
+        for (;;) {
+            std::vector<CompactThread> to_join;
+            CompactThread self_thread;
+            bool done = false;
+            {
+                std::unique_lock<std::mutex> lock(mu_);
+                const size_t self_live =
+                    is_caller_active_worker_locked() ? 1u : 0u;
+                drained_cv_.wait(lock, [&] {
+                    return !exited_threads_.empty() ||
+                           (live_workers_ <= self_live &&
+                            active_reapers_ == 0);
+                });
+                if (!exited_threads_.empty()) {
+                    to_join.swap(exited_threads_);
+                    ++active_reapers_;
+                } else if (live_workers_ <= self_live &&
+                           active_reapers_ == 0) {
+                    for (auto it = active_threads_.begin();
+                         it != active_threads_.end();) {
+                        if (it->second.is_current_thread()) {
+                            self_thread = std::move(it->second);
+                            it = active_threads_.erase(it);
+                        } else {
+                            to_join.push_back(std::move(it->second));
+                            it = active_threads_.erase(it);
+                        }
+                    }
+                    if (!to_join.empty()) {
+                        ++active_reapers_;
+                    } else {
+                        done = true;
+                    }
+                }
             }
+            if (self_thread.joinable()) {
+                self_thread.detach();
+            }
+            if (!to_join.empty()) {
+                join_threads(to_join);
+                std::lock_guard<std::mutex> lock(mu_);
+                if (active_reapers_ > 0) --active_reapers_;
+                if (active_reapers_ == 0) {
+                    drained_cv_.notify_all();
+                }
+            }
+            if (done) break;
         }
     }
 
@@ -1382,43 +1459,20 @@ public:
     }
 
 private:
-    void spawn_worker() {
-        uint64_t id = 0;
-        std::vector<CompactThread> to_join;
-        {
-            std::lock_guard<std::mutex> lock(mu_);
-            id = ++next_id_;
-            to_join.swap(exited_threads_);
-        }
-        for (auto& t : to_join) {
+    static void join_threads(std::vector<CompactThread>& list) noexcept {
+        for (auto& t : list) {
             if (t.joinable()) {
                 if (t.is_current_thread()) t.detach();
                 else t.join();
             }
         }
+    }
 
-        CompactThread th;
-        try {
-            th = CompactThread([this, id]() { worker_loop(id); });
-        } catch (...) {
-            std::lock_guard<std::mutex> lock(mu_);
-            if (live_workers_ > 0) --live_workers_;
-            if (live_workers_ > 0) {
-                cv_.notify_all();
-            } else {
-                queue_.clear();
-                drained_cv_.notify_all();
-            }
-            return;
+    bool is_caller_active_worker_locked() const noexcept {
+        for (const auto& [_, t] : active_threads_) {
+            if (t.is_current_thread()) return true;
         }
-        std::lock_guard<std::mutex> lock(mu_);
-        if (stopped_) {
-            exited_threads_.push_back(std::move(th));
-        } else if (worker_finished_.erase(id)) {
-            exited_threads_.push_back(std::move(th));
-        } else {
-            active_threads_.emplace_back(id, std::move(th));
-        }
+        return false;
     }
 
     void worker_loop(uint64_t id) {
@@ -1459,20 +1513,15 @@ private:
     }
 
     void retire_self_locked(uint64_t id) {
-        bool moved = false;
         for (auto it = active_threads_.begin(); it != active_threads_.end(); ++it) {
             if (it->first == id) {
                 exited_threads_.push_back(std::move(it->second));
                 active_threads_.erase(it);
-                moved = true;
                 break;
             }
         }
-        if (!moved) {
-            worker_finished_.upsert(id, true);
-        }
         if (live_workers_ > 0) --live_workers_;
-        if (live_workers_ == 0) drained_cv_.notify_all();
+        if (stopped_ || live_workers_ == 0) drained_cv_.notify_all();
     }
 
     mutable std::mutex mu_;
@@ -1481,11 +1530,11 @@ private:
     std::vector<std::function<void()>> queue_;
     std::vector<std::pair<uint64_t, CompactThread>> active_threads_;
     std::vector<CompactThread> exited_threads_;
-    FlatHashMap<uint64_t, bool> worker_finished_;
     uint64_t next_id_{0};
     size_t max_workers_{kDefaultMaxWorkers};
     size_t live_workers_{0};
     size_t idle_workers_{0};
+    size_t active_reapers_{0};
     bool stopped_{false};
 };
 
