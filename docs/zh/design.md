@@ -150,6 +150,8 @@ flowchart TB
 
 **I/O。** 运行时通过 `available()` 判断能否使用 `io_uring`，不可用时回退到 `epoll` 或 `kqueue`。设置 `KERLICO_NO_URING=1` 可强制回退。Linux 6.x 上的 `NativeRelayShard` 和 UDP 外层传输环直接使用原始描述符，不调用 `IORING_REGISTER_FILES`，以免长期运行的多次触发操作 `POLL_ADD` / `RECV` 持续占用 `ctx->rsrc_ref_list` 上的 `io_rsrc_node` 代次。`deregister_entry_events()` 立即提交排队的取消请求。已接受的 TCP 连接通过 `SO_RCVTIMEO` 配合 `::recv()` 读取，无需为每条连接分配 `io_uring` 实例。
 
+TCP 转发分片先注册唤醒管道并启动工作线程，再接管目标套接字。启动失败时，原调用方仍持有描述符，文件状态标志保持不变，首段上行数据尚未发送。会话接管后可能立即写入数据。此时即使入队失败，分片也会自行关闭目标，防止调用方重发数据。
+
 `write_serialize_mu_` 串行化应用层写入。TCP 和 UDP 各自批量发送。阻塞式 UDP 写入等待发送窗口，并在组帧前预留发包额度。事件循环发包时跳过等待，组帧后按实际字节数记账。两条路径共用重传记录，发生致命发送错误时回滚该批中尚未确认的记录。
 
 **UDP 目标。** 当 `cmd == 0x03` 时，`MieruInboundUdpTargetStream` 将原生 UDP 套接字移交给 `MieruUdpRelayReactor`。事件循环按需启动四个 `kqueue` / `epoll` 分片，无需为每个目标单独创建线程。`UdpSessionTargets` 将每个会话限制为最多 `256` 个目标，会清理已关闭的条目，必要时淘汰最久未活动的已接管目标。`abort()` 立即唤醒阻塞的读写线程。`SessionWorkerPool` 最多运行 `256` 个工作线程，使用互斥锁串行创建线程，处理启动时的 `EAGAIN`，并在关闭时等待所有线程退出。
@@ -190,7 +192,7 @@ flowchart TB
 |---|---|
 | `mieru` | 短域名 SOCKS5 UDP 报文和截断帧头、密码算法、元数据、nonce、低熵编解码器、`SimdReplayFilter` 对 16/24 字节重放的拒绝，以及 `SessionWorkerPool` 并发分派和关闭时等待线程退出 |
 | `mieru_inbound` | TCP 和 UDP 监听器启动失败后的描述符回收和同端口重试、直接实现官方报文格式的 TCP 客户端（打开、数据、ACK、关闭、轮换、填充、错误密码和 nonce 重放）、入站与落地之间的 TCP 和 UDP、官方 UDP 外层传输、落地和 UDP 目标流的 `abort()` 唤醒、活跃 UDP 会话的重放防护、跨多个窗口（> 4 分钟）的 UDP 密钥连续性，以及多路复用 TCP 中停滞流造成的队头阻塞恢复 |
-| `mieru_stress` | 读取线程释放 UDP 链路的最后一个引用、资源受限的边界测试、模糊测试、RACK-TLP、乱序排列、频繁增删用户、关闭竞态、描述符和内存泄漏检查、微基准测试（最多 4 个工作线程，传输量最多 16 MiB） |
+| `mieru_stress` | TCP 转发线程启动失败后保留套接字并重试、首段数据只发送一次、读取线程释放 UDP 链路的最后一个引用、资源受限的边界测试、模糊测试、RACK-TLP、乱序排列、频繁增删用户、关闭竞态、描述符和内存泄漏检查、微基准测试（最多 4 个工作线程，传输量最多 16 MiB） |
 
 ## 10. 性能
 

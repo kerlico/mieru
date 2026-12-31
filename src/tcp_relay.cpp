@@ -13,119 +13,79 @@
 #include <sys/event.h>
 #endif
 #include <poll.h>
+#ifdef KERLICO_MIERU_TESTS
+#include <system_error>
+#endif
 #include <unistd.h>
 
 namespace kerlico::mieru_internal {
+
+#ifdef KERLICO_MIERU_TESTS
+static thread_local bool fail_relay_start = false;
+void fail_next_relay_start_for_test() noexcept {
+    fail_relay_start = true;
+}
+#endif
 
 class NativeRelayShard {
 public:
     enum class OpKind : uint8_t { ArmWrite = 0, ResumeRead = 1, CheckClose = 2 };
 
-    NativeRelayShard() {
-        if (::pipe(wake_pipe_) == 0) {
-            set_nonblocking(wake_pipe_[0], true);
-            set_nonblocking(wake_pipe_[1], true);
-        }
-#if defined(__APPLE__) || defined(__FreeBSD__)
-        kq_fd_ = ::kqueue();
-        if (kq_fd_ >= 0 && wake_pipe_[0] >= 0) {
-            struct kevent kev{};
-            EV_SET(&kev, static_cast<uintptr_t>(wake_pipe_[0]), EVFILT_READ,
-                   EV_ADD | EV_ENABLE | EV_CLEAR, 0, 0, nullptr);
-            (void)::kevent(kq_fd_, &kev, 1, nullptr, 0, nullptr);
-        }
-#elif defined(__linux__)
-        ep_fd_ = ::epoll_create1(EPOLL_CLOEXEC);
-        if (ep_fd_ >= 0 && wake_pipe_[0] >= 0) {
-            struct epoll_event ev{};
-            ev.events = EPOLLIN;
-            ev.data.u64 = 0;
-            (void)::epoll_ctl(ep_fd_, EPOLL_CTL_ADD, wake_pipe_[0], &ev);
-        }
-#endif
-    }
-
     ~NativeRelayShard() { shutdown(); }
 
-    bool valid() const noexcept {
-        if (wake_pipe_[0] < 0 || wake_pipe_[1] < 0) return false;
-#if defined(__APPLE__) || defined(__FreeBSD__)
-        return kq_fd_ >= 0;
-#elif defined(__linux__)
-#if KERLICO_HAS_LINUX_IO_URING
-        if (use_uring_.load(std::memory_order_acquire)) return true;
+    // The reactor publishes a shard only after its command pipe, readiness
+    // backend and reader are live. The worker alone may switch to io_uring.
+    bool start() {
+        if (::pipe(wake_pipe_) != 0) return false;
+        for (int fd : wake_pipe_) {
+            const int flags = ::fcntl(fd, F_GETFL, 0);
+            if (flags < 0 || ::fcntl(fd, F_SETFL, flags | O_NONBLOCK) != 0) return false;
+        }
+        if (!open_poller()) return false;
+#ifdef KERLICO_MIERU_TESTS
+        if (std::exchange(fail_relay_start, false)) {
+            throw std::system_error(std::make_error_code(std::errc::resource_unavailable_try_again));
+        }
 #endif
-        return ep_fd_ >= 0;
-#else
+        thread_ = CompactThread([this] { run_loop(); });
         return true;
-#endif
     }
 
     bool adopt(int fd, const std::shared_ptr<MieruSession>& sess,
                const TrafficCounters& counters, int idle_timeout_sec,
                const uint8_t* initial_uplink, size_t initial_uplink_len) {
-        if (!valid() || stopping_.load(std::memory_order_acquire) || !sess) {
-            return false;
-        }
-        set_nonblocking(fd, true);
-
-        const uint64_t id = next_id_.fetch_add(1, std::memory_order_relaxed);
-        auto activity_ns =
-            std::make_shared<std::atomic<int64_t>>(steady_now_ns());
-
-        AdoptedTargetCallbacks cb{};
-        cb.shard = this;
-        cb.entry_id = id;
-        cb.on_need_writable = &NativeRelayShard::cb_need_writable;
-        cb.on_tx_unblocked = &NativeRelayShard::cb_tx_unblocked;
-        cb.on_session_closed = &NativeRelayShard::cb_session_closed;
-
-        bool need_write = false;
-        bool fatal_err = false;
-        if (!sess->bind_adopted_target(fd, counters, cb, activity_ns,
-                                       initial_uplink, initial_uplink_len,
-                                       need_write, fatal_err)) {
-            return false;
-        }
-        if (fatal_err) {
-            const int cfd = sess->detach_adopted_fd();
-            if (cfd >= 0) {
-                (void)::shutdown(cfd, SHUT_RDWR);
-                (void)::close(cfd);
-            }
-            sess->close_session(true);
-            return true;
-        }
-
+        if (stopping_.load(std::memory_order_acquire) || !sess) return false;
         auto entry = std::make_unique<Entry>();
-        entry->id = id;
+        entry->id = next_id_.fetch_add(1, std::memory_order_relaxed);
         entry->fd = fd;
         entry->sess = sess;
         entry->counters = counters;
         entry->idle_timeout_ns =
             static_cast<int64_t>(std::max(1, idle_timeout_sec)) * 1'000'000'000LL;
-        entry->last_activity_ns = std::move(activity_ns);
-        entry->initial_need_write = need_write;
+        entry->last_activity_ns = std::make_shared<std::atomic<int64_t>>(steady_now_ns());
 
-        {
-            std::lock_guard<std::mutex> lock(mu_);
-            if (stopping_.load(std::memory_order_relaxed)) {
-                const int cfd = sess->detach_adopted_fd();
-                if (cfd >= 0) {
-                    (void)::shutdown(cfd, SHUT_RDWR);
-                    (void)::close(cfd);
-                }
-                sess->close_session(false);
-                return true;
-            }
-            if (!started_) {
-                started_ = true;
-                thread_ = CompactThread([this]() { run_loop(); });
-            }
-            incoming_.push_back(std::move(entry));
-            has_pending_.store(true, std::memory_order_release);
+        AdoptedTargetCallbacks cb{};
+        cb.shard = this;
+        cb.entry_id = entry->id;
+        cb.on_need_writable = &NativeRelayShard::cb_need_writable;
+        cb.on_tx_unblocked = &NativeRelayShard::cb_tx_unblocked;
+        cb.on_session_closed = &NativeRelayShard::cb_session_closed;
+
+        const int flags = ::fcntl(fd, F_GETFL, 0);
+        if (flags < 0 || ::fcntl(fd, F_SETFL, flags | O_NONBLOCK) != 0) return false;
+        bool fatal_err = false;
+        if (!sess->bind_adopted_target(fd, counters, cb, entry->last_activity_ns,
+                                       initial_uplink, initial_uplink_len,
+                                       entry->initial_need_write, fatal_err)) {
+            (void)::fcntl(fd, F_SETFL, flags);
+            return false;
         }
-        signal_wake();
+
+        // Binding can send initial bytes. From here onward the caller must
+        // never replay them or close the descriptor a second time.
+        if (fatal_err || !enqueue_target(std::move(entry))) {
+            close_unregistered(*sess, fatal_err);
+        }
         return true;
     }
 
@@ -164,13 +124,7 @@ public:
             has_pending_.store(false, std::memory_order_relaxed);
         }
         for (auto& e : rem_in) {
-            if (!e) continue;
-            const int cfd = e->sess ? e->sess->detach_adopted_fd() : e->fd;
-            if (cfd >= 0) {
-                (void)::shutdown(cfd, SHUT_RDWR);
-                (void)::close(cfd);
-            }
-            if (e->sess) e->sess->close_session(false);
+            if (e) close_unregistered(*e->sess, false);
         }
 
         std::vector<uint64_t> rem_ids;
@@ -228,6 +182,49 @@ private:
 #endif
     };
 
+    bool open_poller() {
+#if defined(__APPLE__) || defined(__FreeBSD__)
+        kq_fd_ = ::kqueue();
+        if (kq_fd_ < 0) return false;
+        struct kevent ev{};
+        EV_SET(&ev, static_cast<uintptr_t>(wake_pipe_[0]), EVFILT_READ,
+               EV_ADD | EV_ENABLE | EV_CLEAR, 0, 0, nullptr);
+        return ::kevent(kq_fd_, &ev, 1, nullptr, 0, nullptr) == 0;
+#elif defined(__linux__)
+        ep_fd_ = ::epoll_create1(EPOLL_CLOEXEC);
+        if (ep_fd_ < 0) return false;
+        struct epoll_event ev{};
+        ev.events = EPOLLIN;
+        ev.data.u64 = 0;
+        return ::epoll_ctl(ep_fd_, EPOLL_CTL_ADD, wake_pipe_[0], &ev) == 0;
+#else
+        return true;
+#endif
+    }
+
+    bool enqueue_target(std::unique_ptr<Entry> entry) {
+        try {
+            std::lock_guard<std::mutex> lock(mu_);
+            if (stopping_.load(std::memory_order_relaxed)) return false;
+            incoming_.push_back(std::move(entry));
+            has_pending_.store(true, std::memory_order_release);
+        } catch (...) {
+            return false;
+        }
+        signal_wake();
+        return true;
+    }
+
+    // Detaching and closing a session can invoke callbacks that need mu_.
+    static void close_unregistered(MieruSession& session, bool send_close) {
+        const int fd = session.detach_adopted_fd();
+        if (fd >= 0) {
+            (void)::shutdown(fd, SHUT_RDWR);
+            (void)::close(fd);
+        }
+        session.close_session(send_close);
+    }
+
     struct PendingOp {
         uint64_t id{0};
         OpKind kind{OpKind::CheckClose};
@@ -259,7 +256,7 @@ private:
         std::lock_guard<std::mutex> plock(wake_mu_);
         if (wake_pipe_[1] >= 0) {
             const uint8_t b = 1;
-            (void)::write(wake_pipe_[1], &b, 1);
+            while (::write(wake_pipe_[1], &b, 1) < 0 && errno == EINTR) {}
         }
     }
 
@@ -1416,7 +1413,6 @@ private:
     std::atomic<uint64_t> next_id_{1};
 
     std::mutex mu_;
-    bool started_{false};
     CompactThread thread_;
     std::vector<std::unique_ptr<Entry>> incoming_;
     std::vector<PendingOp> pending_ops_;
@@ -1444,7 +1440,13 @@ bool NativeRelayReactor::adopt(int fd, uint32_t shard_hint,
         std::lock_guard<std::mutex> lock(init_mu_);
         if (stopping_.load(std::memory_order_relaxed)) return false;
         if (!shards_[idx]) {
-            shards_[idx] = std::make_unique<NativeRelayShard>();
+            try {
+                auto candidate = std::make_unique<NativeRelayShard>();
+                if (!candidate->start()) return false;
+                shards_[idx] = std::move(candidate);
+            } catch (...) {
+                return false;
+            }
         }
         shard = shards_[idx].get();
     }
