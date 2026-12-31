@@ -4,6 +4,7 @@
 #include "mieru.hpp"
 #include "bbr.hpp"
 #include "containers.hpp"
+#include "inner_socks.hpp"
 #include "uring.hpp"
 #include "kerlico/core/parallel_crypto.hpp"
 
@@ -23,7 +24,31 @@
 
 using namespace kerlico::mieru;
 
+namespace {
+
+void test_short_udp_domain_frames() {
+    using namespace kerlico::mieru_internal;
+    // One-byte host and payload fit in nine bytes, shorter than an IPv4 header.
+    const uint8_t packet[]{0, 0, 0, 3, 1, 'A', 0, 53, 0x42};
+    ParsedUdpFrameFast frame;
+    assert(parse_socks_udp_packet_fast(packet, sizeof(packet), frame));
+    assert(frame.key.len == 1 && frame.key.addr[0] == 'a' && frame.key.port == 53);
+    assert(frame.payload.size() == 1 && frame.payload[0] == 0x42);
+    kerlico::Destination destination;
+    assert(frame.to_destination(destination));
+    assert(destination.host == "A" && destination.port == 53);
+    assert(parse_socks_udp_packet_fast(packet, sizeof(packet) - 1, frame));
+    assert(frame.payload.empty());
+    assert(!parse_socks_udp_packet_fast(packet, sizeof(packet) - 2, frame));
+    const uint8_t ipv4_prefix[]{0, 0, 0, 1, 127, 0, 0, 1, 0};
+    assert(!parse_socks_udp_packet_fast(ipv4_prefix, sizeof(ipv4_prefix), frame));
+}
+
+}  // namespace
+
 int main() {
+    test_short_udp_domain_frames();
+
     // hashedPassword = sha256(password || 0x00 || username)
     auto hashed = hash_password("secret-pass", "alice");
     assert(hashed.size() == 32);

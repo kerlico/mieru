@@ -1,27 +1,37 @@
 # kerlico/mieru
 
-mieru server inbound and landing dialer for [Kerlico](https://github.com/kerlico/kerlico), interoperable with the official `mita` server and `mihomo` (enfein/mieru v3):
+[English](README.md) · [简体中文](README.zh-CN.md)
 
-- **TCP and UDP outer carriers**, IPv4 and IPv6, multiplexed sessions with inner SOCKS5 CONNECT and UDP ASSOCIATE.
-- **Official crypto**: PBKDF2 + XChaCha20-Poly1305 with stateless user discovery (4-byte hint, ±1 minute timeSalt window, nonce replay rejection).
-- **Data plane**: vectorized HChaCha20 (NEON / SSE2 / AVX2), auto-fork parallel AEAD, user-space BBRv3 with a packet pacer, Linux `io_uring` (zero liburing dependency) with `UDP_SEGMENT` GSO / `UDP_GRO` and automatic fallback to epoll.
+[Kerlico](https://github.com/kerlico/kerlico) uses `mieru` for both the inbound and the landing dialer. The module targets the official `mita` server and `mihomo` (enfein/mieru v3).
 
-Server inbound alias: `mieru`. Landing role: yes.
+- TCP and UDP carriers support IPv4, IPv6 and multiplexed sessions. Either carrier can carry SOCKS5 `CONNECT` and `UDP ASSOCIATE`.
+- PBKDF2 and XChaCha20-Poly1305 support stateless user discovery with a 4-byte hint, three adjacent 2-minute `timeSalt` windows and nonce replay rejection.
+- The data plane uses vectorized HChaCha20 (NEON / SSE2 / AVX2), auto-fork parallel AEAD and user-space BBRv3 with packet pacing.
+- Linux supports `io_uring` without liburing, `UDP_SEGMENT` (GSO), `UDP_GRO` and automatic fallback to `epoll`.
 
-## Build and test
+## Build, test and run
+
+Use CMake 3.22 or newer and a C++20 compiler. Run these commands from the repository root with a Kerlico checkout at `../kerlico`. To fetch the SDK instead, use a fresh build directory and omit `-DKERLICO_SDK_DIR`. Select a branch or tag with `-DKERLICO_SDK_REF` (default `main`).
 
 ```bash
-cmake -S . -B build -DKERLICO_SDK_DIR=<path to a kerlico checkout>   # omit to fetch kerlico/kerlico
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DKERLICO_SDK_DIR="$PWD/../kerlico"
 cmake --build build -j8
-ctest --test-dir build --output-on-failure
-./build/kerlico-mieru-server -t -c examples/config.json   # check a config
+ctest --test-dir build --output-on-failure --no-tests=error
+./build/kerlico-mieru-server --version
+./build/kerlico-mieru-server -t -c examples/config.json
+```
+
+The standalone server accepts the same configuration format as `kerlico-server`. Replace every `REPLACE_ME` in [the example configuration](examples/config.json) before starting the server.
+
+```bash
 ./build/kerlico-mieru-server -c examples/config.json
 ```
 
 ## Documentation
 
-- [docs/design.md](docs/design.md): wire format, lifecycle, data plane, configuration.
-- [kerlico/kerlico docs/optimization.md](https://github.com/kerlico/kerlico/blob/main/docs/optimization.md) §6.4, §7.3: io_uring engine and the measured baselines.
+- [Protocol design](docs/design.md) covers the wire format, lifecycle, data plane and configuration.
+- [Kerlico architecture](https://github.com/kerlico/kerlico/blob/main/docs/architecture.md)
+- [Optimization guide](https://github.com/kerlico/kerlico/blob/main/docs/optimization.md) (sections 6.4 and 7.3 cover `io_uring` and measured baselines)
 
 ## License
 
