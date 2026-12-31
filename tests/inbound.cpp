@@ -41,6 +41,10 @@
 using namespace kerlico;
 namespace m = kerlico::mieru;
 
+namespace kerlico {
+void set_mieru_test_clock_offset_sec(int64_t offset_sec) noexcept;
+}
+
 namespace {
 
 uint16_t free_tcp_port(int family = AF_INET) {
@@ -2327,6 +2331,670 @@ int main() {
                 s.reset();
             }
         }
+    }
+
+    // 12. Stream abort() regression tests:
+    //     12a. MieruLandingTcpStream::abort() immediately wakes a blocked read()
+    //          (over both TCP and UDP outer carriers) without breaking sibling
+    //          streams multiplexed on the same landing dialer.
+    //     12b. MieruInboundUdpTargetStream::abort() immediately wakes a blocked
+    //          read() when Outbound's UDP downlink closes/aborts instead of
+    //          hanging for the 30s UDP target idle timeout.
+    {
+        // Quiet TCP target that accepts connections and holds them silent until stop.
+        int quiet_lfd = ::socket(AF_INET, SOCK_STREAM, 0);
+        assert(quiet_lfd >= 0);
+        int yes = 1;
+        ::setsockopt(quiet_lfd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+        sockaddr_in qaddr{};
+        qaddr.sin_family = AF_INET;
+        qaddr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        qaddr.sin_port = 0;
+        assert(::bind(quiet_lfd, reinterpret_cast<sockaddr*>(&qaddr), sizeof(qaddr)) == 0);
+        assert(::listen(quiet_lfd, 16) == 0);
+        socklen_t qlen = sizeof(qaddr);
+        assert(::getsockname(quiet_lfd, reinterpret_cast<sockaddr*>(&qaddr), &qlen) == 0);
+        const uint16_t quiet_port = ntohs(qaddr.sin_port);
+
+        std::atomic<bool> stop_quiet{false};
+        std::thread quiet_srv([quiet_lfd, &stop_quiet]() {
+            std::vector<int> accepted;
+            while (!stop_quiet.load(std::memory_order_acquire)) {
+                pollfd pfd{quiet_lfd, POLLIN, 0};
+                if (::poll(&pfd, 1, 20) > 0 && (pfd.revents & POLLIN) != 0) {
+                    int c = ::accept(quiet_lfd, nullptr, nullptr);
+                    if (c >= 0) accepted.push_back(c);
+                }
+            }
+            for (int c : accepted) ::close(c);
+        });
+
+        const uint16_t live_echo = start_tcp_echo();
+        Outbound ab_ob;
+        Stats ab_st;
+        MieruInbound ab_in("mieru-abort-node", ab_ob, ab_st);
+        assert(ab_in.add_user({"ab@test", "abuser", "abpass"}));
+        const uint16_t ab_tcp = free_tcp_port(AF_INET);
+        const uint16_t ab_udp = free_udp_port(AF_INET);
+        assert(ab_in.listen("127.0.0.1", ab_tcp, Transport::Tcp));
+        assert(ab_in.listen_udp("127.0.0.1", ab_udp, 1400));
+
+        for (Transport carrier : {Transport::Tcp, Transport::Udp}) {
+            auto land = make_mieru_landing(MieruLandingConfig{
+                "127.0.0.1",
+                (carrier == Transport::Tcp) ? ab_tcp : ab_udp,
+                carrier,
+                "abuser",
+                "abpass",
+                nullptr,
+            });
+            auto s_blocked =
+                land(Destination{"127.0.0.1", quiet_port, Transport::Tcp});
+            auto s_sibling =
+                land(Destination{"127.0.0.1", live_echo, Transport::Tcp});
+            assert(s_blocked != nullptr && s_sibling != nullptr);
+
+            std::atomic<bool> entering_read{false};
+            std::atomic<bool> read_exited{false};
+            std::thread reader([&]() {
+                uint8_t rbuf[256];
+                entering_read.store(true, std::memory_order_release);
+                try {
+                    (void)s_blocked->read(rbuf, sizeof(rbuf));
+                } catch (const OpenError&) {
+                }
+                read_exited.store(true, std::memory_order_release);
+            });
+
+            while (!entering_read.load(std::memory_order_acquire)) {
+                std::this_thread::yield();
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(30));
+            assert(!read_exited.load(std::memory_order_acquire));
+
+            const auto t0 = std::chrono::steady_clock::now();
+            s_blocked->abort();
+            reader.join();
+            const auto wake_ms =
+                std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - t0)
+                    .count();
+            assert(read_exited.load(std::memory_order_acquire));
+            assert(wake_ms < 500);
+
+            // Sibling stream multiplexed on the same landing carrier still works.
+            const std::string ping = "sibling-alive-after-abort";
+            write_stream_all(*s_sibling,
+                             reinterpret_cast<const uint8_t*>(ping.data()),
+                             ping.size());
+            std::vector<uint8_t> pong(ping.size());
+            read_stream_exact(*s_sibling, pong.data(), pong.size());
+            assert(std::string(pong.begin(), pong.end()) == ping);
+        }
+
+        stop_quiet.store(true, std::memory_order_release);
+        quiet_srv.join();
+        ::close(quiet_lfd);
+
+        // 12b. MieruInboundUdpTargetStream::abort() wakes blocked uplink read()
+        //      immediately when a UDP landing stream closes from the remote side.
+        {
+            class ShortLivedUdpLandingStream final : public InboundStream {
+            public:
+                size_t read(uint8_t*, size_t) override {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(40));
+                    return 0;  // Triggers flow.stream->abort() in Outbound::dial_landing!
+                }
+                size_t write(const uint8_t*, size_t length) override {
+                    return length;
+                }
+                void abort() override {}
+            };
+
+            Outbound uob;
+            Stats ust;
+            uob.add_landing_endpoint(LandingEndpoint{
+                "short-udp-land",
+                [](const Destination&) -> std::shared_ptr<InboundStream> {
+                    return std::make_shared<ShortLivedUdpLandingStream>();
+                }});
+            uob.add_landing_policy(
+                LandingPolicy{"short-udp-pol", {"short-udp-land"}});
+            uob.set_default_landing_policy("short-udp-pol");
+            NodeRoute nr;
+            nr.default_choice = OutboundChoice::Landing;
+            uob.set_node_route("mieru-udp-target-abort", nr);
+
+            const auto t_start = std::chrono::steady_clock::now();
+            {
+                auto uin = std::make_unique<MieruInbound>(
+                    "mieru-udp-target-abort", uob, ust);
+                assert(uin->add_user({"ua@test", "uauser", "uapass"}));
+                const uint16_t uport = free_tcp_port(AF_INET);
+                assert(uin->listen("127.0.0.1", uport, Transport::Tcp));
+
+                auto land = make_mieru_landing(MieruLandingConfig{
+                    "127.0.0.1", uport, Transport::Tcp, "uauser", "uapass",
+                    nullptr});
+                auto ustream =
+                    land(Destination{"8.8.8.8", 5353, Transport::Udp});
+                assert(ustream != nullptr);
+                const uint8_t dgram[12] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
+                assert(ustream->write(dgram, sizeof(dgram)) == sizeof(dgram));
+                // Wait 120ms so ShortLivedUdpLandingStream::read() returns 0 and
+                // calls MieruInboundUdpTargetStream::abort() while the client
+                // UDP ASSOCIATE session itself is still open!
+                std::this_thread::sleep_for(std::chrono::milliseconds(120));
+                ustream->abort();
+                ustream.reset();
+                uin.reset();
+            }
+            const auto elapsed_ms =
+                std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - t_start)
+                    .count();
+            // Without MieruInboundUdpTargetStream::abort(), worker stayed parked
+            // for 30s kUdpTargetIdleTimeout; with abort() it finishes in < 1.5s.
+            assert(elapsed_ms < 2000);
+        }
+    }
+
+    // 13. Active-session & client-landing UDP anti-replay + out-of-window sequence
+    //     rejection test:
+    //     Captures live encrypted C->S and S->C data datagrams on an established
+    //     UDP session, replays them 8x into MieruInbound and make_mieru_landing,
+    //     and verifies zero duplicate payload bytes and zero reflected ACKs.
+    {
+        const uint16_t echo_port = start_tcp_echo();
+        Outbound rp_ob;
+        Stats rp_st;
+        MieruInbound rp_in("mieru-udp-replay", rp_ob, rp_st);
+        assert(rp_in.add_user({"rp@test", "rpuser", "rppass"}));
+        const uint16_t rp_udp_port = free_udp_port(AF_INET);
+        assert(rp_in.listen_udp("127.0.0.1", rp_udp_port, 1400));
+
+        const auto rp_hashed = m::hash_password("rppass", "rpuser");
+        const auto rp_key =
+            m::derive_key(rp_hashed, m::time_salts(unix_now())[1]);
+        m::Aead rp_aead(rp_key);
+
+        int pfd = ::socket(AF_INET, SOCK_DGRAM, 0);
+        assert(pfd >= 0);
+        sockaddr_in paddr{};
+        paddr.sin_family = AF_INET;
+        paddr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        paddr.sin_port = 0;
+        assert(::bind(pfd, reinterpret_cast<sockaddr*>(&paddr), sizeof(paddr)) == 0);
+        socklen_t plen = sizeof(paddr);
+        assert(::getsockname(pfd, reinterpret_cast<sockaddr*>(&paddr), &plen) == 0);
+        const uint16_t proxy_port = ntohs(paddr.sin_port);
+
+        int sfd = ::socket(AF_INET, SOCK_DGRAM, 0);
+        assert(sfd >= 0);
+        sockaddr_in srv{};
+        srv.sin_family = AF_INET;
+        srv.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        srv.sin_port = htons(rp_udp_port);
+        assert(::connect(sfd, reinterpret_cast<sockaddr*>(&srv), sizeof(srv)) == 0);
+
+        std::mutex tap_mu;
+        std::vector<uint8_t> captured_c2s_data;
+        std::vector<uint8_t> captured_s2c_data;
+        sockaddr_in last_client_sa{};
+        socklen_t last_client_len = 0;
+        std::atomic<bool> capture_arm{false};
+        std::atomic<bool> count_server_replies{false};
+        std::atomic<int> server_pkts_during_replay{0};
+        std::atomic<bool> stop_tap{false};
+
+        std::thread tap([&]() {
+            uint8_t buf[65535];
+            while (!stop_tap.load(std::memory_order_acquire)) {
+                pollfd pfds[2] = {{pfd, POLLIN, 0}, {sfd, POLLIN, 0}};
+                if (::poll(pfds, 2, 10) <= 0) continue;
+                if (pfds[0].revents & POLLIN) {
+                    sockaddr_in from{};
+                    socklen_t flen = sizeof(from);
+                    ssize_t n = ::recvfrom(pfd, buf, sizeof(buf), 0,
+                                           reinterpret_cast<sockaddr*>(&from),
+                                           &flen);
+                    if (n > 0) {
+                        uint8_t meta[m::METADATA_LEN];
+                        const bool is_data =
+                            n >= 72 &&
+                            rp_aead.open_to(buf, buf + 24, 48, meta) &&
+                            m::is_data_protocol(meta[0]);
+                        {
+                            std::lock_guard<std::mutex> lock(tap_mu);
+                            last_client_sa = from;
+                            last_client_len = flen;
+                            if (capture_arm.load(std::memory_order_acquire) &&
+                                is_data && captured_c2s_data.empty()) {
+                                captured_c2s_data.assign(buf, buf + n);
+                            }
+                        }
+                        (void)::send(sfd, buf, static_cast<size_t>(n), 0);
+                    }
+                }
+                if (pfds[1].revents & POLLIN) {
+                    ssize_t n = ::recv(sfd, buf, sizeof(buf), 0);
+                    if (n > 0) {
+                        if (count_server_replies.load(std::memory_order_acquire)) {
+                            server_pkts_during_replay.fetch_add(
+                                1, std::memory_order_relaxed);
+                        }
+                        uint8_t meta[m::METADATA_LEN];
+                        const bool is_data =
+                            n >= 72 &&
+                            rp_aead.open_to(buf, buf + 24, 48, meta) &&
+                            m::is_data_protocol(meta[0]);
+                        sockaddr_in dst_sa{};
+                        socklen_t dst_len = 0;
+                        {
+                            std::lock_guard<std::mutex> lock(tap_mu);
+                            dst_sa = last_client_sa;
+                            dst_len = last_client_len;
+                            if (capture_arm.load(std::memory_order_acquire) &&
+                                is_data && captured_s2c_data.empty()) {
+                                captured_s2c_data.assign(buf, buf + n);
+                            }
+                        }
+                        if (dst_len > 0) {
+                            (void)::sendto(pfd, buf, static_cast<size_t>(n), 0,
+                                           reinterpret_cast<sockaddr*>(&dst_sa),
+                                           dst_len);
+                        }
+                    }
+                }
+            }
+        });
+
+        {
+            auto land = make_mieru_landing(MieruLandingConfig{
+                "127.0.0.1", proxy_port, Transport::Udp, "rpuser", "rppass",
+                nullptr});
+            auto s = land(Destination{"127.0.0.1", echo_port, Transport::Tcp});
+            assert(s != nullptr);
+
+            // Warmup populates ReactorRxCache & PeerContext on both sides.
+            const std::string warm = "warmup-active-udp-session";
+            write_stream_all(*s, reinterpret_cast<const uint8_t*>(warm.data()),
+                             warm.size());
+            std::vector<uint8_t> warm_got(warm.size());
+            read_stream_exact(*s, warm_got.data(), warm_got.size());
+            assert(std::string(warm_got.begin(), warm_got.end()) == warm);
+
+            capture_arm.store(true, std::memory_order_release);
+            const std::string msg1 = "captured-udp-data-segment-1";
+            write_stream_all(*s, reinterpret_cast<const uint8_t*>(msg1.data()),
+                             msg1.size());
+            std::vector<uint8_t> got1(msg1.size());
+            read_stream_exact(*s, got1.data(), got1.size());
+            assert(std::string(got1.begin(), got1.end()) == msg1);
+
+            // Allow any trailing delayed ACK from msg1 to settle.
+            std::this_thread::sleep_for(std::chrono::milliseconds(40));
+
+            std::vector<uint8_t> c2s_pkt, s2c_pkt;
+            sockaddr_in cli_sa{};
+            socklen_t cli_len = 0;
+            uint32_t active_sid = 0;
+            {
+                std::lock_guard<std::mutex> lock(tap_mu);
+                c2s_pkt = captured_c2s_data;
+                s2c_pkt = captured_s2c_data;
+                cli_sa = last_client_sa;
+                cli_len = last_client_len;
+            }
+            assert(!c2s_pkt.empty() && !s2c_pkt.empty() && cli_len > 0);
+            {
+                uint8_t raw_meta[m::METADATA_LEN];
+                assert(rp_aead.open_to(c2s_pkt.data(), c2s_pkt.data() + 24, 48,
+                                       raw_meta));
+                auto dm = m::decode_data_metadata(raw_meta, m::METADATA_LEN);
+                assert(dm.has_value());
+                active_sid = dm->session_id;
+            }
+
+            server_pkts_during_replay.store(0, std::memory_order_relaxed);
+            count_server_replies.store(true, std::memory_order_release);
+
+            // Replay captured C->S data packet 8x to inbound & S->C data packet
+            // 8x to client landing, plus an out-of-window fresh-nonce packet.
+            for (int r = 0; r < 8; ++r) {
+                assert(::send(sfd, c2s_pkt.data(), c2s_pkt.size(), 0) ==
+                       static_cast<ssize_t>(c2s_pkt.size()));
+                assert(::sendto(pfd, s2c_pkt.data(), s2c_pkt.size(), 0,
+                                reinterpret_cast<sockaddr*>(&cli_sa),
+                                cli_len) ==
+                       static_cast<ssize_t>(s2c_pkt.size()));
+            }
+
+            // Craft an out-of-window sequence packet (seq = 900000) with a
+            // brand-new valid nonce for `active_sid` and verify silent drop.
+            {
+                uint8_t fresh_nonce[m::NONCE_LEN];
+                m::csprng_bytes(fresh_nonce, sizeof(fresh_nonce));
+                m::apply_user_hint(fresh_nonce, "rpuser");
+                m::DataMetadata bad_dm{};
+                bad_dm.protocol = m::DataClientToServer;
+                bad_dm.timestamp_minutes = minutes_now();
+                bad_dm.session_id = active_sid;
+                bad_dm.sequence = 900000;
+                bad_dm.unack_sequence = 1;
+                bad_dm.window_size = 4096;
+                bad_dm.payload_length = 4;
+                uint8_t bad_meta[m::METADATA_LEN];
+                m::encode_data_metadata_to(bad_dm, bad_meta);
+                const uint8_t bogus_pay[4] = {'X', 'X', 'X', 'X'};
+                std::vector<uint8_t> oow_pkt(24 + 48 + 4 + 16);
+                std::memcpy(oow_pkt.data(), fresh_nonce, 24);
+                assert(rp_aead.seal_to(fresh_nonce, bad_meta, 32,
+                                       oow_pkt.data() + 24));
+                assert(rp_aead.seal_to(fresh_nonce, bogus_pay, 4,
+                                       oow_pkt.data() + 72));
+                assert(::send(sfd, oow_pkt.data(), oow_pkt.size(), 0) ==
+                       static_cast<ssize_t>(oow_pkt.size()));
+            }
+
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            count_server_replies.store(false, std::memory_order_release);
+            assert(server_pkts_during_replay.load(std::memory_order_relaxed) == 0);
+
+            // Subsequent fresh data on the same session still echoes cleanly
+            // with zero duplicate bytes from replayed msg1 or bogus_pay!
+            const std::string msg2 = "fresh-udp-data-segment-2-clean";
+            write_stream_all(*s, reinterpret_cast<const uint8_t*>(msg2.data()),
+                             msg2.size());
+            std::vector<uint8_t> got2(msg2.size());
+            read_stream_exact(*s, got2.data(), got2.size());
+            assert(std::string(got2.begin(), got2.end()) == msg2);
+        }
+
+        stop_tap.store(true, std::memory_order_release);
+        tap.join();
+        ::close(sfd);
+        ::close(pfd);
+    }
+
+    // 14. Multi-window (> 4 min) UDP key continuity & 3-slot PeerContext
+    //     non-eviction regression test:
+    //     Advances the protocol wall clock across 4 consecutive 2-minute slots
+    //     (0s -> +120s -> +240s -> +360s = 6 minutes) while an established UDP
+    //     session stays active, and verifies 3-key {-1, 0, +1} rotation plus
+    //     multi-user sharing on a single PeerContext without session eviction.
+    {
+        struct ScopedClockOffset {
+            ~ScopedClockOffset() { set_mieru_test_clock_offset_sec(0); }
+        } clock_guard;
+        set_mieru_test_clock_offset_sec(0);
+
+        const uint16_t echo_port = start_tcp_echo();
+        Outbound kw_ob;
+        Stats kw_st;
+        MieruInbound kw_in("mieru-udp-keyrot", kw_ob, kw_st);
+        assert(kw_in.add_user({"kw1@test", "kwuser1", "kwpass1"}));
+        assert(kw_in.add_user({"kw2@test", "kwuser2", "kwpass2"}));
+        const uint16_t kw_udp_port = free_udp_port(AF_INET);
+        assert(kw_in.listen_udp("127.0.0.1", kw_udp_port, 1400));
+
+        auto land1 = make_mieru_landing(MieruLandingConfig{
+            "127.0.0.1", kw_udp_port, Transport::Udp, "kwuser1", "kwpass1",
+            nullptr});
+        auto s_long =
+            land1(Destination{"127.0.0.1", echo_port, Transport::Tcp});
+        assert(s_long != nullptr);
+
+        const uint64_t base_unix = unix_now();
+        const uint64_t win_t0 = m::rounded_time_window(base_unix);
+
+        for (int slot = 0; slot <= 3; ++slot) {
+            set_mieru_test_clock_offset_sec(static_cast<int64_t>(slot) * 120);
+            const std::string msg =
+                "long-lived-udp-window-slot-" + std::to_string(slot);
+            write_stream_all(*s_long,
+                             reinterpret_cast<const uint8_t*>(msg.data()),
+                             msg.size());
+            std::vector<uint8_t> got(msg.size());
+            read_stream_exact(*s_long, got.data(), got.size());
+            assert(std::string(got.begin(), got.end()) == msg);
+        }
+
+        // At +360s (+6 min), open a raw UDP socket sharing ONE PeerContext and:
+        //   (a) open session 7101 for kwuser1 with key(center - 120),
+        //   (b) open session 7202 for kwuser2 on the SAME UDP socket/PeerContext,
+        //   (c) rotate session 7101 packets across all 3 valid {-1, 0, +1} keys
+        //       [center - 120, center, center + 120] without evicting either
+        //       session in PeerContext,
+        //   (d) verify a packet encrypted with the expired T0 (+0s) key is dropped.
+        {
+            const uint64_t now_t3 = base_unix + 360;
+            const uint64_t center_t3 = m::rounded_time_window(now_t3);
+            const uint32_t min_t3 = static_cast<uint32_t>(now_t3 / 60);
+
+            const auto h1 = m::hash_password("kwpass1", "kwuser1");
+            const auto h2 = m::hash_password("kwpass2", "kwuser2");
+            auto make_win_aead = [](const std::vector<uint8_t>& hpw,
+                                    uint64_t wsec) {
+                uint8_t salt[m::KEY_LEN];
+                uint8_t k[m::KEY_LEN];
+                m::time_salt_for_window(wsec, salt);
+                m::derive_key_raw(hpw.data(), salt, k);
+                return std::make_unique<m::Aead>(k);
+            };
+            auto aead1_minus = make_win_aead(h1, center_t3 - 120);
+            auto aead1_zero = make_win_aead(h1, center_t3);
+            auto aead1_plus = make_win_aead(h1, center_t3 + 120);
+            auto aead1_expired_t0 = make_win_aead(h1, win_t0);
+            auto aead2_zero = make_win_aead(h2, center_t3);
+
+            int rfd = ::socket(AF_INET, SOCK_DGRAM, 0);
+            assert(rfd >= 0);
+            sockaddr_in srv{};
+            srv.sin_family = AF_INET;
+            srv.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            srv.sin_port = htons(kw_udp_port);
+            assert(::connect(rfd, reinterpret_cast<sockaddr*>(&srv),
+                             sizeof(srv)) == 0);
+
+            std::vector<uint8_t> socks_req = {
+                5, 1, 0, 1, 127, 0, 0, 1,
+                static_cast<uint8_t>(echo_port >> 8),
+                static_cast<uint8_t>(echo_port & 0xFF)};
+
+            auto send_raw_open = [&](const std::string& uname,
+                                     const m::Aead& aead, uint32_t sid) {
+                uint8_t nonce[m::NONCE_LEN];
+                m::csprng_bytes(nonce, sizeof(nonce));
+                m::apply_user_hint(nonce, uname);
+                m::SessionMetadata sm{};
+                sm.protocol = m::OpenSessionRequest;
+                sm.timestamp_minutes = min_t3;
+                sm.session_id = sid;
+                sm.sequence = 0;
+                sm.payload_length = static_cast<uint16_t>(socks_req.size());
+                uint8_t m32[m::METADATA_LEN];
+                m::encode_session_metadata_to(sm, m32);
+                std::vector<uint8_t> pkt(24 + 48 + socks_req.size() + 16);
+                std::memcpy(pkt.data(), nonce, 24);
+                assert(aead.seal_to(nonce, m32, 32, pkt.data() + 24));
+                assert(aead.seal_to(nonce, socks_req.data(), socks_req.size(),
+                                    pkt.data() + 72));
+                assert(::send(rfd, pkt.data(), pkt.size(), 0) ==
+                       static_cast<ssize_t>(pkt.size()));
+            };
+
+            auto send_raw_data = [&](const std::string& uname,
+                                     const m::Aead& aead, uint32_t sid,
+                                     uint32_t seq, uint32_t unack,
+                                     const std::string& body) {
+                uint8_t nonce[m::NONCE_LEN];
+                m::csprng_bytes(nonce, sizeof(nonce));
+                m::apply_user_hint(nonce, uname);
+                m::DataMetadata dm{};
+                dm.protocol = m::DataClientToServer;
+                dm.timestamp_minutes = min_t3;
+                dm.session_id = sid;
+                dm.sequence = seq;
+                dm.unack_sequence = unack;
+                dm.window_size = 4096;
+                dm.payload_length = static_cast<uint16_t>(body.size());
+                uint8_t m32[m::METADATA_LEN];
+                m::encode_data_metadata_to(dm, m32);
+                std::vector<uint8_t> pkt(24 + 48 + body.size() + 16);
+                std::memcpy(pkt.data(), nonce, 24);
+                assert(aead.seal_to(nonce, m32, 32, pkt.data() + 24));
+                assert(aead.seal_to(
+                    nonce, reinterpret_cast<const uint8_t*>(body.data()),
+                    body.size(), pkt.data() + 72));
+                assert(::send(rfd, pkt.data(), pkt.size(), 0) ==
+                       static_cast<ssize_t>(pkt.size()));
+            };
+
+            auto wait_echo_substr = [&](const m::Aead& rx_aead, uint32_t sid,
+                                        const std::string& expected,
+                                        int timeout_ms) -> bool {
+                const auto dl = std::chrono::steady_clock::now() +
+                                std::chrono::milliseconds(timeout_ms);
+                std::string acc;
+                uint8_t buf[4096];
+                while (std::chrono::steady_clock::now() < dl) {
+                    pollfd pfd{rfd, POLLIN, 0};
+                    if (::poll(&pfd, 1, 20) <= 0) continue;
+                    ssize_t n = ::recv(rfd, buf, sizeof(buf), 0);
+                    if (n < 72) continue;
+                    uint8_t m32[m::METADATA_LEN];
+                    if (!rx_aead.open_to(buf, buf + 24, 48, m32)) continue;
+                    if (!m::is_data_protocol(m32[0])) continue;
+                    auto dm = m::decode_data_metadata(m32, 32);
+                    if (!dm.has_value() || dm->session_id != sid ||
+                        dm->payload_length == 0) {
+                        continue;
+                    }
+                    const size_t pay_off = 72 + dm->prefix_length;
+                    if (static_cast<size_t>(n) <
+                        pay_off + dm->payload_length + 16) {
+                        continue;
+                    }
+                    std::vector<uint8_t> plain(dm->payload_length);
+                    if (!rx_aead.open_to(buf, buf + pay_off,
+                                         dm->payload_length + 16,
+                                         plain.data())) {
+                        continue;
+                    }
+                    acc.append(reinterpret_cast<const char*>(plain.data()),
+                               plain.size());
+                    if (acc.find(expected) != std::string::npos) return true;
+                }
+                return false;
+            };
+
+            send_raw_open("kwuser1", *aead1_minus, 7101);
+            send_raw_open("kwuser2", *aead2_zero, 7202);
+            std::this_thread::sleep_for(std::chrono::milliseconds(60));
+
+            // Rotate across all 3 valid {-1, 0, +1} keys on session 7101 AND
+            // interleave user 2 on session 7202 on the exact same PeerContext!
+            send_raw_data("kwuser1", *aead1_minus, 7101, 1, 2, "slot-minus1");
+            assert(wait_echo_substr(*aead1_zero, 7101, "slot-minus1", 1000));
+
+            send_raw_data("kwuser1", *aead1_zero, 7101, 2, 3, "slot-center");
+            assert(wait_echo_substr(*aead1_zero, 7101, "slot-center", 1000));
+
+            send_raw_data("kwuser1", *aead1_plus, 7101, 3, 4, "slot-plus1");
+            assert(wait_echo_substr(*aead1_zero, 7101, "slot-plus1", 1000));
+
+            send_raw_data("kwuser2", *aead2_zero, 7202, 1, 2, "peerctx-user2-ok");
+            assert(wait_echo_substr(*aead2_zero, 7202, "peerctx-user2-ok", 1000));
+
+            // Expired initial key from T0 (+0s, 3 slots behind +360s) MUST fail.
+            send_raw_data("kwuser1", *aead1_expired_t0, 7101, 4, 5,
+                          "expired-t0-must-drop");
+            assert(!wait_echo_substr(*aead1_zero, 7101, "expired-t0-must-drop",
+                                     150));
+
+            ::close(rfd);
+        }
+        s_long.reset();
+    }
+
+    // 15. Multiplexed TCP `tcp_reader_loop()` HoL stall recovery test:
+    //     Floods 10 MiB (> 8 MiB per-stream hard cap) down a completely stalled
+    //     stream while a second stream shares the same TCP carrier, verifying
+    //     the sibling stream never deadlocks and the stalled stream resets.
+    {
+        int flood_lfd = ::socket(AF_INET, SOCK_STREAM, 0);
+        assert(flood_lfd >= 0);
+        int yes = 1;
+        ::setsockopt(flood_lfd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+        sockaddr_in faddr{};
+        faddr.sin_family = AF_INET;
+        faddr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        faddr.sin_port = 0;
+        assert(::bind(flood_lfd, reinterpret_cast<sockaddr*>(&faddr),
+                      sizeof(faddr)) == 0);
+        assert(::listen(flood_lfd, 8) == 0);
+        socklen_t flen = sizeof(faddr);
+        assert(::getsockname(flood_lfd, reinterpret_cast<sockaddr*>(&faddr),
+                             &flen) == 0);
+        const uint16_t flood_port = ntohs(faddr.sin_port);
+
+        std::thread flood_srv([flood_lfd]() {
+            int c = ::accept(flood_lfd, nullptr, nullptr);
+            ::close(flood_lfd);
+            if (c < 0) return;
+            std::vector<uint8_t> chunk(256 * 1024, 0x6A);
+            // Blast 10 MiB down the accepted target socket without waiting.
+            for (int i = 0; i < 40; ++i) {
+                if (!write_all(c, chunk.data(), chunk.size())) break;
+            }
+            ::close(c);
+        });
+
+        const uint16_t echo_port = start_tcp_echo();
+        Outbound hol_ob;
+        Stats hol_st;
+        MieruInbound hol_in("mieru-tcp-hol", hol_ob, hol_st);
+        assert(hol_in.add_user({"hol@test", "holuser", "holpass"}));
+        const uint16_t hol_tcp = free_tcp_port(AF_INET);
+        assert(hol_in.listen("127.0.0.1", hol_tcp, Transport::Tcp));
+
+        auto land = make_mieru_landing(MieruLandingConfig{
+            "127.0.0.1", hol_tcp, Transport::Tcp, "holuser", "holpass",
+            nullptr});
+
+        // Both streams multiplex onto the same TCP MieruLink (< 8 active sessions).
+        auto s_healthy =
+            land(Destination{"127.0.0.1", echo_port, Transport::Tcp});
+        auto s_stalled =
+            land(Destination{"127.0.0.1", flood_port, Transport::Tcp});
+        assert(s_healthy != nullptr && s_stalled != nullptr);
+
+        // Do NOT call s_stalled->read() while flood_srv blasts 10 MiB into it;
+        // verify s_healthy keeps exchanging traffic across the shared TCP link!
+        for (int iter = 0; iter < 12; ++iter) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            const std::string ping =
+                "mux-sibling-round-" + std::to_string(iter);
+            write_stream_all(*s_healthy,
+                             reinterpret_cast<const uint8_t*>(ping.data()),
+                             ping.size());
+            std::vector<uint8_t> pong(ping.size());
+            read_stream_exact(*s_healthy, pong.data(), pong.size());
+            assert(std::string(pong.begin(), pong.end()) == ping);
+        }
+
+        flood_srv.join();
+
+        bool stalled_reset = false;
+        try {
+            uint8_t tmp[4096];
+            while (s_stalled->read(tmp, sizeof(tmp)) > 0) {
+            }
+        } catch (const OpenError&) {
+            stalled_reset = true;
+        }
+        assert(stalled_reset);
     }
 
     std::printf("mieru inbound + landing end-to-end tests ok\n");

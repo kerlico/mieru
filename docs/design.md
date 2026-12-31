@@ -101,10 +101,10 @@ The UDP reader holds a shared reference to its link until the reactor exits. An 
 
 ## 6. Data plane
 
-- TCP: implicit-nonce stream AEAD; `K_sub = HChaCha20(K, nonce[0..16))` cached across 2^64 counter increments, re-derived only on carry wrap.
-- UDP: per-datagram subkey derivation shared across metadata and payload AEAD; reliable delivery via sliding-window ACK, retransmission and reordering; user-space BBRv3 paces sends so lossy cross-border links hold bottleneck bandwidth without kernel `TCP_CONGESTION` dependence; Linux `UDP_SEGMENT` (GSO) / `UDP_GRO` and `io_uring` `SENDMSG_ZC` where available.
+- TCP: implicit-nonce stream AEAD; `K_sub = HChaCha20(K, nonce[0..16))` cached across 2^64 counter increments, re-derived only on carry wrap. Per-session soft (`2 MiB`) and hard (`8 MiB`) receive buffer caps bound memory and reset stalled streams without head-of-line blocking sibling multiplexed sessions or control frames on the shared TCP carrier.
+- UDP: per-datagram subkey derivation shared across metadata and payload AEAD; active sessions dynamically derive outbound keys for the current 2-minute time window and accept current `{-1, 0, +1}` window keys as time advances beyond the initial slot without evicting active sessions in `PeerContext`; reliable delivery via sliding-window ACK, retransmission and reordering; user-space BBRv3 paces sends so lossy cross-border links hold bottleneck bandwidth without kernel `TCP_CONGESTION` dependence; Linux `UDP_SEGMENT` (GSO) / `UDP_GRO` and `io_uring` `SENDMSG_ZC` where available.
 - Backend selection is runtime: io_uring when the kernel allows (`available()`), else epoll / kqueue; `KERLICO_NO_URING=1` forces the fallback. On Linux 6.x, `NativeRelayShard` and UDP carrier rings use raw descriptors rather than `IORING_REGISTER_FILES` so long-lived multishot `POLL_ADD`/`RECV` operations never pin `io_rsrc_node` epochs on `ctx->rsrc_ref_list`, and `deregister_entry_events()` submits queued cancellations immediately. Accepted Mieru TCP carriers use `SO_RCVTIMEO` `::recv()` directly instead of allocating a per-connection `io_uring` instance.
-- UDP fanout (`cmd == 0x03`): `MieruInboundUdpTargetStream` adopts native UDP sockets onto a lazy 4-shard `MieruUdpRelayReactor` (`kqueue` / `epoll`, zero per-target threads), caps active targets at `256` per session (sweeping closed entries and evicting the least-recently-active adopted target), bounds `SessionWorkerPool` to `256` workers, and catches thread-creation `EAGAIN` errors cleanly.
+- UDP fanout (`cmd == 0x03`): `MieruInboundUdpTargetStream` adopts native UDP sockets onto a lazy 4-shard `MieruUdpRelayReactor` (`kqueue` / `epoll`, zero per-target threads), caps active targets at `256` per session (sweeping closed entries and evicting the least-recently-active adopted target), wakes blocked readers and writers immediately on `abort()`, bounds `SessionWorkerPool` to `256` workers with mutex-synchronized thread creation and unconditional join on shutdown, and catches thread-creation `EAGAIN` errors cleanly.
 
 Details and measured effects: [optimization.md §6.4](https://github.com/kerlico/kerlico/blob/main/docs/optimization.md) (io_uring), §6.1 (UDP GSO/GRO), §4.7 (auto-fork parallel AEAD), §7.3 (verification discipline and measured baselines).
 
@@ -137,7 +137,7 @@ Landing `settings`:
 
 ## 8. Security notes
 
-- Discovery is stateless: three timeSalt keys are tried per first segment; nonce replay is rejected per user.
+- Discovery is stateless: three timeSalt keys are tried per first segment; full 24-byte nonce replay is rejected across both handshake and active UDP sessions (inbound and client landing) alongside per-session sliding-window sequence validation.
 - Auth failures drop silently, indistinguishable from a dropped segment.
 - Landing usernames and passwords never appear in logs, the API or error messages.
 
@@ -145,8 +145,8 @@ Landing `settings`:
 
 | Test | Covers |
 |---|---|
-| `mieru` | crypto, metadata, nonce and low-entropy codec against the official formulas and test vectors |
-| `mieru_inbound` | raw official wire TCP client (open/data/ACK/close, rotation, padding, wrong password, nonce replay); inbound ↔ landing TCP and UDP; official UDP carrier |
+| `mieru` | crypto, metadata, nonce, low-entropy codec, `SimdReplayFilter` 16/24-byte replay rejection, and `SessionWorkerPool` concurrent dispatch/shutdown join |
+| `mieru_inbound` | raw official wire TCP client (open/data/ACK/close, rotation, padding, wrong password, nonce replay); inbound ↔ landing TCP and UDP; official UDP carrier; `abort()` wakeup on landing and UDP target streams; active-session UDP anti-replay; multi-window (> 4 min) UDP key continuity; multiplexed TCP stalled-stream HoL recovery |
 | `mieru_stress` | last UDP link reference released on its reader thread, capped boundary, fuzz, RACK-TLP, out-of-order permutations, user churn, teardown races, FD / memory leak checks, micro-benchmarks (≤ 4 workers, ≤ 16 MiB transfers) |
 
 ## 10. Performance
