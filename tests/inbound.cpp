@@ -1,19 +1,3 @@
-// mieru inbound + make_mieru_landing end-to-end tests:
-//   1. Official raw wire TCP client: OpenSessionRequest -> OpenSessionResponse
-//      + 10-byte inner SOCKS5 reply [5,0,0,1,0,0,0,0,0,0], multi-fragment data,
-//      DataClientToServerLowEntropy (mode 1 + rotation + prefix/suffix padding),
-//      AckClientToServer (empty payload does not advance nonce), and
-//      CloseSessionRequest -> CloseSessionResponse; wrong password & exact
-//      nonce replay rejection.
-//   2. MieruInbound <-> make_mieru_landing TCP (ATYP=0x03 domain preservation,
-//      large multi-segment relay, concurrent multiplexed sessions).
-//   3. MieruInbound <-> make_mieru_landing UDP (inner SOCKS5 0x03 framed
-//      UDP ASSOCIATE datagrams, small + multi-KB).
-//   4. MieruInbound::listen_udp <-> make_mieru_landing(Transport::Udp) for
-//      both inner TCP and inner UDP over mieru UDP outer transport.
-//   5. Outbound landing policy failover [wrong_creds_mieru, good_mieru].
-//   6. IPv6 (::1) MieruInbound <-> make_mieru_landing when ::1 is available.
-
 #include "inbound.hpp"
 #include "mieru.hpp"
 
@@ -42,6 +26,7 @@ using namespace kerlico;
 namespace m = kerlico::mieru;
 
 namespace kerlico {
+void fail_next_mieru_listener_launch_for_test(bool after_start) noexcept;
 void set_mieru_test_clock_offset_sec(int64_t offset_sec) noexcept;
 }
 
@@ -559,9 +544,46 @@ private:
     bool connected_{false};
 };
 
+size_t count_fds() {
+    size_t count = 0;
+#ifdef __linux__
+    DIR* d = ::opendir("/proc/self/fd");
+#else
+    DIR* d = ::opendir("/dev/fd");
+#endif
+    assert(d != nullptr);
+    while (auto* ent = ::readdir(d)) {
+        if (ent->d_name[0] != '.') ++count;
+    }
+    ::closedir(d);
+    return count;
+}
+
+void test_listener_rollback() {
+    Stats stats;
+    Outbound outbound;
+    MieruInbound node("rollback", outbound, stats);
+    for (Transport carrier : {Transport::Tcp, Transport::Udp}) {
+        const auto port = carrier == Transport::Tcp ? free_tcp_port() : free_udp_port();
+        assert(port != 0);
+        const size_t baseline = count_fds();
+        fail_next_mieru_listener_launch_for_test(false);
+        assert(!node.listen("127.0.0.1", port, carrier, 1400));
+        assert(count_fds() == baseline);
+        if (carrier == Transport::Udp) {
+            // The first reader already owns its socket and wake pipe.
+            fail_next_mieru_listener_launch_for_test(true);
+            assert(!node.listen("127.0.0.1", port, carrier, 1400));
+            assert(count_fds() == baseline);
+        }
+        assert(node.listen("127.0.0.1", port, carrier, 1400));
+    }
+}
+
 }  // namespace
 
 int main() {
+    test_listener_rollback();
     uint16_t echo_port = start_tcp_echo(false);
     uint16_t oneshot_echo_port = start_tcp_echo(true);
     uint16_t udp_echo_port = start_udp_echo();
@@ -677,9 +699,7 @@ int main() {
         writer.join();
         assert(echoed == big);
 
-        // While `stream` is still open on the multiplexed link, a second dial
-        // to a closed TCP target fails cleanly via inner SOCKS5 reply without
-        // breaking `stream`!
+        // A SOCKS5 rejection on a sibling session must leave this stream usable.
         uint16_t closed_port = free_tcp_port(AF_INET);
         bool threw_closed = false;
         try {
@@ -1944,20 +1964,6 @@ int main() {
     //     threads, never 2x targets), echo live UDP targets reliably, and
     //     release target descriptors promptly after session close.
     {
-        auto count_fds = []() -> size_t {
-            size_t count = 0;
-#ifdef __linux__
-            DIR* d = ::opendir("/proc/self/fd");
-#else
-            DIR* d = ::opendir("/dev/fd");
-#endif
-            if (!d) return 0;
-            while (auto* ent = ::readdir(d)) {
-                if (ent->d_name[0] != '.') ++count;
-            }
-            ::closedir(d);
-            return count;
-        };
         auto count_threads = []() -> size_t {
 #ifdef __APPLE__
             thread_act_array_t list = nullptr;

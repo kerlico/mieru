@@ -1,5 +1,5 @@
 # kerlico/mieru — builds standalone (top level) or as a submodule of kerlico/kerlico.
-cmake_minimum_required(VERSION 3.21)
+cmake_minimum_required(VERSION 3.22)
 project(kerlico-mieru LANGUAGES C CXX)
 
 if(PROJECT_IS_TOP_LEVEL)
@@ -10,6 +10,20 @@ option(KERLICO_BUILD_TESTS "Build protocol tests" ON)
 add_library(kerlico-mieru STATIC
   src/mieru.cpp
   src/inbound.cpp
+  src/session_types.cpp
+  src/users.cpp
+  src/session.cpp
+  src/session_read.cpp
+  src/session_write.cpp
+  src/link.cpp
+  src/tcp_read.cpp
+  src/tcp_write.cpp
+  src/udp_read.cpp
+  src/udp_write.cpp
+  src/tcp_relay.cpp
+  src/landing.cpp
+  src/inner_socks.cpp
+  src/udp_relay.cpp
   src/module.cpp)
 target_include_directories(kerlico-mieru PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(kerlico-mieru PUBLIC kerlico-module  PRIVATE kerlico-crypto pthread)

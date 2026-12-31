@@ -1,5 +1,5 @@
 // mieru module entry point: TCP / UDP inbound and landing, interoperable with
-// the official mita server and client. See docs/architecture.md.
+// the official mita server and client. See docs/design.md.
 
 #include "kerlico/module/module.hpp"
 #include "inbound.hpp"
