@@ -209,8 +209,10 @@ inline size_t max_fragment_payload(bool is_tcp, uint16_t mtu,
     }
     constexpr size_t kUdpReserve =
         48 + m::NONCE_LEN + m::METADATA_LEN + m::TAG_LEN + m::TAG_LEN + 32;
+    const size_t capped_mtu =
+        std::min<size_t>(mtu, m::RefWireSlab::kMaxWireBytes);
     const size_t wire_max =
-        (mtu > kUdpReserve + 64) ? (static_cast<size_t>(mtu) - kUdpReserve) : 1024;
+        (capped_mtu > kUdpReserve + 64) ? (capped_mtu - kUdpReserve) : 1024;
     if (low_mode == 0) return wire_max;
     const size_t src_w =
         (low_mode == 1) ? 4u : (low_mode == 2) ? 5u : (low_mode == 3) ? 6u : 7u;

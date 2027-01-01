@@ -30,11 +30,16 @@ class MieruUdpRelayReactor::Shard {
 public:
     Shard() {
         if (::pipe(wake_pipe_) == 0) {
+            (void)::fcntl(wake_pipe_[0], F_SETFD, FD_CLOEXEC);
+            (void)::fcntl(wake_pipe_[1], F_SETFD, FD_CLOEXEC);
             set_nonblocking(wake_pipe_[0], true);
             set_nonblocking(wake_pipe_[1], true);
         }
 #if defined(__APPLE__) || defined(__FreeBSD__)
         kq_fd_ = ::kqueue();
+        if (kq_fd_ >= 0) {
+            (void)::fcntl(kq_fd_, F_SETFD, FD_CLOEXEC);
+        }
         if (kq_fd_ >= 0 && wake_pipe_[0] >= 0) {
             struct kevent kev{};
             EV_SET(&kev, static_cast<uintptr_t>(wake_pipe_[0]), EVFILT_READ,
@@ -168,7 +173,7 @@ private:
         std::lock_guard<std::mutex> plock(wake_mu_);
         if (wake_pipe_[1] >= 0) {
             const uint8_t b = 1;
-            (void)::write(wake_pipe_[1], &b, 1);
+            while (::write(wake_pipe_[1], &b, 1) < 0 && errno == EINTR) {}
         }
     }
 
@@ -278,8 +283,9 @@ private:
 
 #if defined(__APPLE__) || defined(__FreeBSD__)
             struct timespec ts{1, 0};
+            const struct timespec* ts_ptr = entries_.empty() ? nullptr : &ts;
             const int nev = ::kevent(kq_fd_, nullptr, 0, events.data(),
-                                     static_cast<int>(events.size()), &ts);
+                                     static_cast<int>(events.size()), ts_ptr);
             if (nev < 0) {
                 if (errno == EINTR) continue;
                 break;
@@ -290,8 +296,9 @@ private:
                 receive_ready(static_cast<uint64_t>(token), buf);
             }
 #elif defined(__linux__)
+            const int timeout_ms = entries_.empty() ? -1 : 1000;
             const int nev = ::epoll_wait(
-                ep_fd_, events.data(), static_cast<int>(events.size()), 1000);
+                ep_fd_, events.data(), static_cast<int>(events.size()), timeout_ms);
             if (nev < 0) {
                 if (errno == EINTR) continue;
                 break;

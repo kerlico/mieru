@@ -118,6 +118,7 @@ MieruLink::SendStatus MieruLink::send_tcp_batch(const TcpSegmentSpec* specs, siz
             }
         }
 
+        bool link_dead = false;
         {
             std::lock_guard<std::mutex> slock(send_mutex_);
             const int fd = fd_.load(std::memory_order_acquire);
@@ -360,7 +361,8 @@ MieruLink::SendStatus MieruLink::send_tcp_batch(const TcpSegmentSpec* specs, siz
                     }
                 }
                 if (!write_ok) {
-                    close_link_locked_fd();
+                    interrupt_carrier_fd();
+                    link_dead = true;
                     if (current_list) {
                         if (batch_done_tail) {
                             batch_done_tail->next = current_list;
@@ -390,6 +392,9 @@ MieruLink::SendStatus MieruLink::send_tcp_batch(const TcpSegmentSpec* specs, siz
                 }
             }
         }
+        if (link_dead) {
+            close_link();
+        }
     }
     return my_status;
 }
@@ -417,7 +422,7 @@ void MieruLink::end_tcp_cork() noexcept {
             tcp_cork_filled_ = 0;
             if (!is_alive() || fd < 0 ||
                 !write_all_fd(fd, tcp_tx_buf_.data(), n)) {
-                close_link_locked_fd();
+                interrupt_carrier_fd();
                 dead = true;
             } else {
                 last_wire_activity_ns_.store(steady_now_ns(),
@@ -451,7 +456,7 @@ bool MieruLink::recv_and_seal_tcp_downlink_direct(int target_fd, MieruSession& s
             const size_t pending = tcp_cork_filled_;
             tcp_cork_filled_ = 0;
             if (!write_all_fd(carrier_fd, tcp_tx_buf_.data(), pending)) {
-                close_link_locked_fd();
+                interrupt_carrier_fd();
                 link_dead = true;
             } else {
                 last_wire_activity_ns_.store(steady_now_ns(),
@@ -592,7 +597,7 @@ bool MieruLink::recv_and_seal_tcp_downlink_direct(int target_fd, MieruSession& s
                             pads[b].prefix_len, chunk_len, pads[b].suffix,
                             pads[b].suffix_len, base_ptr + frame_off[b],
                             frame_end)) {
-                        close_link_locked_fd();
+                        interrupt_carrier_fd();
                         link_dead = true;
                         break;
                     }
@@ -609,7 +614,7 @@ bool MieruLink::recv_and_seal_tcp_downlink_direct(int target_fd, MieruSession& s
                     const size_t flush_n = tcp_cork_filled_;
                     tcp_cork_filled_ = 0;
                     if (!write_all_fd(carrier_fd, base_ptr, flush_n)) {
-                        close_link_locked_fd();
+                        interrupt_carrier_fd();
                         link_dead = true;
                     } else {
                         last_wire_activity_ns_.store(
@@ -636,8 +641,6 @@ void MieruLink::seal_and_send_tcp_pbuf_batch(m::LinuxIoUring& ring,
         return;
     }
 
-    static constexpr size_t kDummy = 0;
-    (void)kDummy;
     (void)ring;
     bool link_dead = false;
     {
@@ -771,7 +774,7 @@ void MieruLink::seal_and_send_tcp_pbuf_batch(m::LinuxIoUring& ring,
                         });
                     if (niov >= 64 || total_wire >= kFlatCombineFlushCap) {
                         if (!flush_iovs()) {
-                            close_link_locked_fd();
+                            interrupt_carrier_fd();
                             link_dead = true;
                             break;
                         }
@@ -786,7 +789,7 @@ void MieruLink::seal_and_send_tcp_pbuf_batch(m::LinuxIoUring& ring,
                             it.sess->user_hint(), v_meta[k], v_pad[k].prefix,
                             v_pad[k].prefix_len, it.n_plain, v_pad[k].suffix,
                             v_pad[k].suffix_len, v_fstart[k], fend)) {
-                        close_link_locked_fd();
+                        interrupt_carrier_fd();
                         link_dead = true;
                         it.ok = false;
                         break;
@@ -803,7 +806,7 @@ void MieruLink::seal_and_send_tcp_pbuf_batch(m::LinuxIoUring& ring,
                 if (!link_dead &&
                     (niov >= 64 || total_wire >= kFlatCombineFlushCap) &&
                     !flush_iovs()) {
-                    close_link_locked_fd();
+                    interrupt_carrier_fd();
                     link_dead = true;
                 }
                 continue;
@@ -841,7 +844,7 @@ void MieruLink::seal_and_send_tcp_pbuf_batch(m::LinuxIoUring& ring,
                     it.sess->user_hint(), meta32, pad.prefix,
                     pad.prefix_len, it.n_plain, pad.suffix, pad.suffix_len,
                     frame_start, frame_end)) {
-                close_link_locked_fd();
+                interrupt_carrier_fd();
                 link_dead = true;
                 it.ok = false;
                 break;
@@ -855,7 +858,7 @@ void MieruLink::seal_and_send_tcp_pbuf_batch(m::LinuxIoUring& ring,
             ++niov;
             if (niov >= 64 || total_wire >= kFlatCombineFlushCap) {
                 if (!flush_iovs()) {
-                    close_link_locked_fd();
+                    interrupt_carrier_fd();
                     link_dead = true;
                     break;
                 }
@@ -863,7 +866,7 @@ void MieruLink::seal_and_send_tcp_pbuf_batch(m::LinuxIoUring& ring,
         }
         if (!link_dead && niov > 0) {
             if (!flush_iovs()) {
-                close_link_locked_fd();
+                interrupt_carrier_fd();
                 link_dead = true;
             }
         }
@@ -907,7 +910,7 @@ void MieruLink::recv_and_seal_tcp_downlink_uring_batch(m::LinuxIoUring& ring,
                 tcp_cork_filled_ = 0;
                 if (!write_all_fd(carrier_fd, tcp_tx_buf_.data(),
                                   pending)) {
-                    close_link_locked_fd();
+                    interrupt_carrier_fd();
                     link_dead = true;
                     break;
                 }
@@ -988,7 +991,7 @@ void MieruLink::recv_and_seal_tcp_downlink_uring_batch(m::LinuxIoUring& ring,
                 });
             if (!drained) {
                 for (size_t s = pos; s < count; ++s) items[s].ok = false;
-                close_link_locked_fd();
+                interrupt_carrier_fd();
                 link_dead = true;
                 break;
             }
@@ -1059,7 +1062,7 @@ void MieruLink::recv_and_seal_tcp_downlink_uring_batch(m::LinuxIoUring& ring,
                             pads[s][b].prefix_len, chunk_len,
                             pads[s][b].suffix, pads[s][b].suffix_len,
                             base_ptr + frame_off[s][b], frame_end)) {
-                        close_link_locked_fd();
+                        interrupt_carrier_fd();
                         link_dead = true;
                         break;
                     }
@@ -1075,7 +1078,7 @@ void MieruLink::recv_and_seal_tcp_downlink_uring_batch(m::LinuxIoUring& ring,
 
             if (!link_dead && out_iov_cnt > 0) {
                 if (!write_all_iov_fd(carrier_fd, out_iov, out_iov_cnt)) {
-                    close_link_locked_fd();
+                    interrupt_carrier_fd();
                     link_dead = true;
                 } else {
                     last_wire_activity_ns_.store(
@@ -1087,6 +1090,18 @@ void MieruLink::recv_and_seal_tcp_downlink_uring_batch(m::LinuxIoUring& ring,
                 break;
             }
             pos += batch;
+        }
+        if (!link_dead && tcp_cork_depth_ == 0 && tcp_cork_filled_ > 0) {
+            const size_t pending = tcp_cork_filled_;
+            tcp_cork_filled_ = 0;
+            if (!write_all_fd(carrier_fd, tcp_tx_buf_.data(), pending)) {
+                interrupt_carrier_fd();
+                link_dead = true;
+                for (size_t s = 0; s < count; ++s) items[s].ok = false;
+            } else {
+                last_wire_activity_ns_.store(steady_now_ns(),
+                                             std::memory_order_relaxed);
+            }
         }
     }
     if (link_dead) {
@@ -1263,7 +1278,7 @@ bool MieruLink::recv_and_seal_tcp_downlink_direct_locked(int carrier_fd,
                     hint, meta32, pads[b].prefix, pads[b].prefix_len,
                     chunk_len, pads[b].suffix, pads[b].suffix_len,
                     base_ptr + frame_off[b], frame_end)) {
-                close_link_locked_fd();
+                interrupt_carrier_fd();
                 out_link_dead = true;
                 return false;
             }
@@ -1276,7 +1291,7 @@ bool MieruLink::recv_and_seal_tcp_downlink_direct_locked(int carrier_fd,
         const size_t flush_n = tcp_cork_filled_;
         tcp_cork_filled_ = 0;
         if (!write_all_fd(carrier_fd, base_ptr, flush_n)) {
-            close_link_locked_fd();
+            interrupt_carrier_fd();
             out_link_dead = true;
             return false;
         }

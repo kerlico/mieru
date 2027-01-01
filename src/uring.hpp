@@ -452,6 +452,12 @@ public:
                                         &reg, 1u);
             pbuf_ready_ = false;
         }
+        // Close ring_fd_ before unmapping shared SQ/CQ/SQE and provided-buffer
+        // pages so in-flight kernel operations finish accessing user mappings.
+        if (ring_fd_ >= 0) {
+            (void)::close(ring_fd_);
+            ring_fd_ = -1;
+        }
         if (sqes_ptr_ != nullptr) {
             (void)::munmap(sqes_ptr_, sqes_sz_);
             sqes_ptr_ = nullptr;
@@ -467,10 +473,6 @@ public:
             sq_ring_ptr_ = nullptr;
             cq_ring_ptr_ = nullptr;
             sq_ring_sz_ = 0;
-        }
-        if (ring_fd_ >= 0) {
-            (void)::close(ring_fd_);
-            ring_fd_ = -1;
         }
         if (pbuf_ring_ != nullptr) {
             (void)::munmap(pbuf_ring_, pbuf_ring_sz_);

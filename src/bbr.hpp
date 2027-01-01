@@ -203,7 +203,9 @@ public:
             // Apply BBRv3 0.85 headroom below inflight_hi when not probing UP.
             size_t cap = inflight_hi_;
             if (state_ != State::ProbeBW || (cycle_index_ & 7u) != 0) {
-                cap = std::max(bdp + 2 * mss_, (inflight_hi_ * 85) / 100);
+                const size_t headroom = static_cast<size_t>(
+                    (static_cast<uint64_t>(inflight_hi_) * 85ULL) / 100ULL);
+                cap = std::max(bdp + 2 * mss_, headroom);
             }
             target = std::min(target, cap);
         }
@@ -217,10 +219,12 @@ public:
     // Computes RACK-TLP Probe Timeout (PTO) in microseconds for tail loss probing.
     int64_t tlp_pto_us(int64_t srtt_us, int64_t rttvar_us,
                        bool single_inflight) const noexcept {
-        const int64_t base = (srtt_us > 0) ? srtt_us : min_rtt_us_;
+        const int64_t base = std::clamp<int64_t>(
+            (srtt_us > 0) ? srtt_us : min_rtt_us_, 0, 10'000'000);
+        const int64_t var = std::clamp<int64_t>(rttvar_us, 0, 10'000'000);
         int64_t pto = (base * 3) / 2;
         if (single_inflight) {
-            pto = std::max(pto, base + 2 * std::max<int64_t>(0, rttvar_us) + 2'000);
+            pto = std::max(pto, base + 2 * var + 2'000);
         } else {
             pto += 1'000;
         }
@@ -252,10 +256,12 @@ public:
         }
         const auto send_at = std::min(next_send_time_, now + kMaxPacingLead);
         const uint64_t rate = pacing_rate_bps_u64();
+        const unsigned __int128 raw_us =
+            (static_cast<unsigned __int128>(wire_bytes) * 1'000'000ULL) / rate;
         const int64_t spacing_us = static_cast<int64_t>(
-            (static_cast<uint64_t>(wire_bytes) * 1'000'000ULL) / rate);
+            std::min<unsigned __int128>(raw_us, 1'000'000ULL));
         next_send_time_ = std::min(
-            send_at + std::chrono::microseconds(std::max<int64_t>(0, spacing_us)),
+            send_at + std::chrono::microseconds(spacing_us),
             now + kMaxPacingLead);
         return send_at;
     }
@@ -282,7 +288,10 @@ public:
         }
 
         // Fixed-point BBR delivery-rate estimator.
-        const uint64_t delta_bytes = delivered_bytes_ - latest_stamp.delivered_bytes;
+        const uint64_t delta_bytes =
+            (delivered_bytes_ > latest_stamp.delivered_bytes)
+                ? (delivered_bytes_ - latest_stamp.delivered_bytes)
+                : 0ULL;
         int64_t ack_elapsed_us = 0;
         if (latest_stamp.delivered_time != std::chrono::steady_clock::time_point{}) {
             ack_elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(
@@ -312,15 +321,18 @@ public:
         // BBRv3 ProbeBW_UP inflight_hi exponential probing when pipeline fills ceiling.
         if (inflight_hi_ < kMaxCwndSegs * mss_ && state_ == State::ProbeBW &&
             (cycle_index_ & 7u) == 0 &&
-            (inflight_bytes + acked_bytes) * 10 >= inflight_hi_ * 9) {
+            static_cast<uint64_t>(inflight_bytes + acked_bytes) * 10ULL >=
+                static_cast<uint64_t>(inflight_hi_) * 9ULL) {
             inflight_hi_ = std::min(kMaxCwndSegs * mss_,
                                     inflight_hi_ + probe_up_cnt_ * mss_);
             if (probe_up_cnt_ < 64) probe_up_cnt_ <<= 1;
         }
 
-        // Update windowed min_rtt (10s expiry).
+        // Update windowed min_rtt (10s expiry). Negative sample_rtt_us indicates
+        // an acknowledgment without a fresh RTT measurement (Karn's rule);
+        // 0 us sub-microsecond loopback samples clamp to the 500 us floor.
         const bool rtt_expired = has_min_rtt_ && (now - min_rtt_stamp_ >= kMinRttExpiry);
-        if (sample_rtt_us > 0) {
+        if (sample_rtt_us >= 0) {
             const int64_t clamped_rtt =
                 std::clamp<int64_t>(sample_rtt_us, 500, 10'000'000);
             if (!has_min_rtt_ || clamped_rtt <= min_rtt_us_ || rtt_expired) {
@@ -429,10 +441,12 @@ private:
     void evaluate_round_loss_envelope(size_t sample_inflight) noexcept {
         if (round_lost_bytes_ == 0 || round_sent_bytes_ < 16 * mss_) return;
         // Tolerate up to 5% random cross-border loss without touching inflight_hi.
-        if (round_lost_bytes_ * 20ULL > round_sent_bytes_ &&
+        if (round_lost_bytes_ > round_sent_bytes_ / 20ULL &&
             sample_inflight > bdp_bytes() + 4 * mss_) {
             const size_t floor_hi = std::max(kMinCwndSegs * mss_, (bdp_bytes() * 6) / 5);
-            inflight_hi_ = std::max(floor_hi, (sample_inflight * 85) / 100);
+            const size_t reduced = static_cast<size_t>(
+                (static_cast<uint64_t>(sample_inflight) * 85ULL) / 100ULL);
+            inflight_hi_ = std::max(floor_hi, reduced);
             probe_up_cnt_ = 1;
         }
     }

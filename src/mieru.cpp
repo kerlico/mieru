@@ -247,8 +247,22 @@ void hchacha20_avx2_x8(const uint8_t key[KEY_LEN], const uint8_t nonces16[8][16]
     }
 }
 
+bool os_supports_avx_ymm() noexcept {
+    unsigned eax = 0, ebx = 0, ecx = 0, edx = 0;
+    if (!__get_cpuid(1, &eax, &ebx, &ecx, &edx)) return false;
+    // Require both OSXSAVE (bit 27) and AVX (bit 28) before reading XCR0.
+    constexpr unsigned kOsxsaveAvx = (1u << 27) | (1u << 28);
+    if ((ecx & kOsxsaveAvx) != kOsxsaveAvx) return false;
+    uint32_t xcr0_lo = 0, xcr0_hi = 0;
+    __asm__ volatile(".byte 0x0f, 0x01, 0xd0"
+                     : "=a"(xcr0_lo), "=d"(xcr0_hi)
+                     : "c"(0));
+    return (xcr0_lo & 0x6u) == 0x6u;
+}
+
 bool cpu_has_avx2() noexcept {
     static const bool supported = []() noexcept {
+        if (!os_supports_avx_ymm()) return false;
         unsigned eax = 0, ebx = 0, ecx = 0, edx = 0;
         if (!__get_cpuid_count(7, 0, &eax, &ebx, &ecx, &edx)) return false;
         return (ebx & (1u << 5)) != 0;  // AVX2
@@ -267,6 +281,7 @@ bool cpu_has_sse41() noexcept {
 
 bool cpu_has_avx2_bmi2() noexcept {
     static const bool supported = []() noexcept {
+        if (!os_supports_avx_ymm()) return false;
         unsigned eax = 0, ebx = 0, ecx = 0, edx = 0;
         if (!__get_cpuid_count(7, 0, &eax, &ebx, &ecx, &edx)) return false;
         return ((ebx & (1u << 5)) != 0) && ((ebx & (1u << 8)) != 0);
@@ -302,8 +317,8 @@ bool cpu_has_fast_bmi2() noexcept {
 
 #endif  // x86_64
 
-// Thread-local 16 KiB SIMD ChaCha20 CSPRNG cache seeded & periodically re-keyed
-// (every 256 KiB) from BoringSSL RAND_bytes, slashing per-batch DRBG overhead by >15x.
+// Thread-local 16 KiB ChaCha20 CSPRNG pool seeded and re-keyed every 256 KiB
+// from BoringSSL RAND_bytes.
 struct ThreadCsprngPool {
     static constexpr size_t kPoolBytes = 16384;
     static constexpr uint32_t kReseedBlocks = 16;  // 16 * 16 KiB = 256 KiB per RAND_bytes seed
@@ -986,9 +1001,6 @@ inline void chacha20_meta32_dual_x4_neon(
     run_halfblock(0, out_poly_keys);
     run_halfblock(1, out_keystreams);
 }
-#if defined(__GNUC__) && !defined(__clang__)
-#pragma GCC pop_options
-#endif
 #endif
 
 #if (defined(__x86_64__) || defined(_M_X64)) && defined(__SIZEOF_INT128__) && \
@@ -1150,9 +1162,9 @@ void chacha20_meta32_dual_x8_avx2(const uint8_t subkeys[8][KEY_LEN],
 
 #if (defined(__aarch64__) || defined(_M_ARM64)) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
 // 4-way transposed ARM64 NEON HChaCha20: processes 4 independent packets in
-// parallel across all 4 NEON SIMD execution pipes with ZERO diagonal row
-// shuffles (`vextq_u32`), 1-cycle `REV32`/`TBL` byte rotations, and 2-instruction
-// `USHR + SLI` bit rotations.
+// parallel across all 4 NEON SIMD execution pipes without diagonal row
+// shuffles (`vextq_u32`), using `REV32`/`TBL` byte rotations and `USHR + SLI`
+// bit rotations.
 void hchacha20_neon_x4(const uint8_t key[KEY_LEN],
                        const uint8_t nonces16[4][16],
                        uint8_t out_subkeys[4][KEY_LEN]) noexcept {
@@ -1300,7 +1312,7 @@ void hchacha20_sse2_x4(const uint8_t key[KEY_LEN],
 }  // namespace
 
 void csprng_bytes(uint8_t* out, size_t len) noexcept {
-    if (len == 0) return;
+    if (len == 0 || out == nullptr) return;
     thread_local ThreadCsprngPool pool;
     pool.next(out, len);
 }
@@ -1469,6 +1481,7 @@ std::vector<std::vector<uint8_t>> time_salts(uint64_t unix_now) {
 }
 
 PreKeyedPbkdf2::PreKeyedPbkdf2(const uint8_t hashed_password[KEY_LEN]) noexcept {
+    if (hashed_password == nullptr) return;
     alignas(64) uint8_t ipad[64];
     alignas(64) uint8_t opad[64];
     std::memset(ipad, 0x36, sizeof(ipad));
@@ -1517,7 +1530,7 @@ void PreKeyedPbkdf2::derive_from_salt(const uint8_t salt[KEY_LEN],
     std::memcpy(acc, u, sizeof(acc));
 
     // Iterations 2..64: both inner and outer messages are 64B + 32B = 96B (768 bits),
-    // so `blk[32] = 0x80` and `blk[56..64] = BE64(768)` stay constant across all 63 rounds!
+    // so `blk[32] = 0x80` and `blk[56..64] = BE64(768)` stay constant across all 63 rounds.
     for (int iter = 1; iter < 64; ++iter) {
         for (int w = 0; w < 8; ++w) store_be32(blk + 4 * w, u[w]);
         std::memcpy(st, ipad_state_, sizeof(st));
@@ -1916,6 +1929,7 @@ void StreamAead::reset_key(const uint8_t master_key[KEY_LEN]) noexcept {
 }
 
 void StreamAead::bind_first_nonce(const uint8_t first_nonce[NONCE_LEN]) noexcept {
+    if (first_nonce == nullptr) return;
     std::memcpy(nonce_, first_nonce, NONCE_LEN);
     nonce_lo64_ = load_be64(nonce_ + 16);
     std::memset(ietf_nonce_, 0, 4);
@@ -2019,7 +2033,9 @@ bool StreamAead::seal_frame_into(const UserHintHasher& hint,
                                  const uint8_t* suffix, size_t suffix_len,
                                  uint8_t*& dst) noexcept {
     if (!key_valid_ || dst == nullptr || meta32 == nullptr ||
-        (payload_len > 0 && payload == nullptr)) {
+        (prefix_len > 0 && prefix == nullptr) ||
+        (payload_len > 0 && payload == nullptr) ||
+        (suffix_len > 0 && suffix == nullptr)) {
         return false;
     }
     if (!has_nonce_) [[unlikely]] {
@@ -2062,16 +2078,26 @@ bool StreamAead::seal_frame_low_entropy_into(
     const uint8_t* suffix, size_t suffix_len,
     uint8_t*& dst) noexcept {
     if (!key_valid_ || dst == nullptr || meta32 == nullptr ||
-        (payload_len > 0 && payload == nullptr)) {
+        (prefix_len > 0 && prefix == nullptr) ||
+        (payload_len > 0 && payload == nullptr) ||
+        (suffix_len > 0 && suffix == nullptr)) {
         return false;
     }
     std::optional<uint16_t> enc_len;
+    thread_local std::vector<uint8_t> tls_cipher;
     if (payload_len > 0) {
         enc_len = low_entropy_encoded_len(payload_len, low_mode);
         if (!enc_len.has_value() ||
             !low_entropy_valid_params(low_mode, low_mask, low_rot) ||
             low_pad_bit > 1) {
             return false;
+        }
+        if (tls_cipher.size() < payload_len) {
+            try {
+                tls_cipher.resize(std::max<size_t>(payload_len, DATA_FRAGMENT_MAX));
+            } catch (...) {
+                return false;
+            }
         }
     }
     if (!has_nonce_) [[unlikely]] {
@@ -2095,14 +2121,6 @@ bool StreamAead::seal_frame_low_entropy_into(
     }
     if (payload_len > 0) {
         advance_nonce();
-        thread_local std::vector<uint8_t> tls_cipher;
-        if (tls_cipher.size() < payload_len) {
-            try {
-                tls_cipher.resize(std::max<size_t>(payload_len, DATA_FRAGMENT_MAX));
-            } catch (...) {
-                return false;
-            }
-        }
         uint8_t tag[TAG_LEN];
         direct_ietf_seal_scatter(subkey_, ietf_nonce_, payload, payload_len,
                                  tls_cipher.data(), tag);
@@ -2131,7 +2149,9 @@ bool StreamAead::seal_frame_inplace(const UserHintHasher& hint,
                                     size_t suffix_len,
                                     uint8_t* frame_start,
                                     uint8_t*& out_frame_end) noexcept {
-    if (!key_valid_ || frame_start == nullptr || meta32 == nullptr) {
+    if (!key_valid_ || frame_start == nullptr || meta32 == nullptr ||
+        (prefix_len > 0 && prefix == nullptr) ||
+        (suffix_len > 0 && suffix == nullptr)) {
         return false;
     }
     uint8_t* p = frame_start;
@@ -2156,8 +2176,7 @@ bool StreamAead::seal_frame_inplace(const UserHintHasher& hint,
     }
     if (payload_len > 0) {
         advance_nonce();
-        // 100% in-place encryption (`out_cipher == plaintext == p`) right where
-        // `::readv(target_fd)` deposited the plaintext!
+        // Encrypt the payload in place at the ::readv buffer offset.
         direct_ietf_seal_scatter(subkey_, ietf_nonce_, p, payload_len, p,
                                  p + payload_len);
         p += payload_len + TAG_LEN;
@@ -2173,7 +2192,8 @@ bool StreamAead::seal_frame_inplace(const UserHintHasher& hint,
 bool StreamAead::try_reserve_parallel_nonces(size_t num_ops,
                                              uint8_t out_subkey[KEY_LEN],
                                              uint64_t& out_first_lo64) noexcept {
-    if (!key_valid_ || !has_nonce_ || !sub_ok_ || num_ops == 0) {
+    if (!key_valid_ || !has_nonce_ || !sub_ok_ || num_ops == 0 ||
+        out_subkey == nullptr) {
         return false;
     }
     if (UINT64_MAX - nonce_lo64_ < num_ops) [[unlikely]] {
@@ -2208,7 +2228,8 @@ void StreamAead::seal_reserved_inplace(const uint8_t subkey[KEY_LEN],
 bool StreamAead::can_parallel_no_wrap(size_t max_ops,
                                       uint8_t out_subkey[KEY_LEN],
                                       uint64_t& out_cur_lo64) const noexcept {
-    if (!key_valid_ || !has_nonce_ || !sub_ok_ || max_ops == 0) {
+    if (!key_valid_ || !has_nonce_ || !sub_ok_ || max_ops == 0 ||
+        out_subkey == nullptr) {
         return false;
     }
     if (UINT64_MAX - nonce_lo64_ < max_ops) [[unlikely]] {
@@ -2221,9 +2242,18 @@ bool StreamAead::can_parallel_no_wrap(size_t max_ops,
 
 void StreamAead::commit_parallel_advance(size_t used_ops) noexcept {
     if (used_ops == 0) return;
+    const uint64_t prev = nonce_lo64_;
     nonce_lo64_ += used_ops;
     store_be64(nonce_ + 16, nonce_lo64_);
     store_be64(ietf_nonce_ + 4, nonce_lo64_);
+    if (nonce_lo64_ < prev) [[unlikely]] {
+        uint64_t hi_lo = load_be64(nonce_ + 8) + 1ULL;
+        store_be64(nonce_ + 8, hi_lo);
+        if (hi_lo == 0) {
+            store_be64(nonce_, load_be64(nonce_) + 1ULL);
+        }
+        refresh_subkey();
+    }
 }
 
 bool StreamAead::open_reserved_to(const uint8_t subkey[KEY_LEN],
@@ -2431,17 +2461,11 @@ bool low_entropy_encode_to(const uint8_t* __restrict src, size_t length,
 #endif
 
     if (!handled_full && full_chunks > 0) {
-        const size_t period = std::min(low_orbit_period(rotation), full_chunks);
+        const size_t orbit_len = low_orbit_period(rotation);
+        const size_t period_mask = orbit_len - 1;
         HalfMaskPlan orbit[32];
-        for (size_t k = 0; k < period; ++k) {
+        for (size_t k = 0; k < orbit_len; ++k) {
             orbit[k] = make_half_mask_plan(low_half_mask_at(half_mask, rotation, k));
-        }
-        const size_t period_mask = low_orbit_period(rotation) - 1;
-        // Fill remaining power-of-2 orbit slots when full_chunks >= low_orbit_period
-        if (period < low_orbit_period(rotation)) {
-            for (size_t k = period; k < low_orbit_period(rotation); ++k) {
-                orbit[k] = make_half_mask_plan(low_half_mask_at(half_mask, rotation, k));
-            }
         }
 
         size_t i = 0;
@@ -2794,84 +2818,5 @@ std::optional<DataMetadata> decode_data_metadata(const uint8_t* data,
     }
     return metadata;
 }
-
-#if defined(__x86_64__) || defined(_M_X64)
-// 4-way transposed x86_64 SSE2 HChaCha20: processes 4 independent 16-byte nonces
-// across the 4 32-bit XMM lanes with zero diagonal row shuffles and 8-instruction
-// in-register 4x4 transpose on load/store.
-void hchacha20_sse2_x4(const uint8_t key[KEY_LEN],
-                       const uint8_t nonces16[4][16],
-                       uint8_t out_subkeys[4][KEY_LEN]) noexcept {
-    __m128i x[16];
-    x[0] = _mm_set1_epi32(static_cast<int>(kChaChaSigma[0]));
-    x[1] = _mm_set1_epi32(static_cast<int>(kChaChaSigma[1]));
-    x[2] = _mm_set1_epi32(static_cast<int>(kChaChaSigma[2]));
-    x[3] = _mm_set1_epi32(static_cast<int>(kChaChaSigma[3]));
-    for (int w = 0; w < 8; ++w) {
-        x[4 + w] = _mm_set1_epi32(static_cast<int>(load_le32(key + 4 * w)));
-    }
-
-    const __m128i n0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(nonces16[0]));
-    const __m128i n1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(nonces16[1]));
-    const __m128i n2 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(nonces16[2]));
-    const __m128i n3 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(nonces16[3]));
-    const __m128i nt0 = _mm_unpacklo_epi32(n0, n1);
-    const __m128i nt1 = _mm_unpackhi_epi32(n0, n1);
-    const __m128i nt2 = _mm_unpacklo_epi32(n2, n3);
-    const __m128i nt3 = _mm_unpackhi_epi32(n2, n3);
-    x[12] = _mm_unpacklo_epi64(nt0, nt2);
-    x[13] = _mm_unpackhi_epi64(nt0, nt2);
-    x[14] = _mm_unpacklo_epi64(nt1, nt3);
-    x[15] = _mm_unpackhi_epi64(nt1, nt3);
-
-    auto qr = [&](int a, int b, int c, int d) noexcept {
-        x[a] = _mm_add_epi32(x[a], x[b]);
-        __m128i t16 = _mm_xor_si128(x[d], x[a]);
-        x[d] = _mm_or_si128(_mm_slli_epi32(t16, 16), _mm_srli_epi32(t16, 16));
-
-        x[c] = _mm_add_epi32(x[c], x[d]);
-        __m128i t12 = _mm_xor_si128(x[b], x[c]);
-        x[b] = _mm_or_si128(_mm_slli_epi32(t12, 12), _mm_srli_epi32(t12, 20));
-
-        x[a] = _mm_add_epi32(x[a], x[b]);
-        __m128i t8 = _mm_xor_si128(x[d], x[a]);
-        x[d] = _mm_or_si128(_mm_slli_epi32(t8, 8), _mm_srli_epi32(t8, 24));
-
-        x[c] = _mm_add_epi32(x[c], x[d]);
-        __m128i t7 = _mm_xor_si128(x[b], x[c]);
-        x[b] = _mm_or_si128(_mm_slli_epi32(t7, 7), _mm_srli_epi32(t7, 25));
-    };
-
-    for (int i = 0; i < 10; ++i) {
-        qr(0, 4, 8, 12);
-        qr(1, 5, 9, 13);
-        qr(2, 6, 10, 14);
-        qr(3, 7, 11, 15);
-        qr(0, 5, 10, 15);
-        qr(1, 6, 11, 12);
-        qr(2, 7, 8, 13);
-        qr(3, 4, 9, 14);
-    }
-
-    auto store_transposed16 = [&](__m128i a0, __m128i a1, __m128i a2,
-                                  __m128i a3, size_t off) noexcept {
-        const __m128i u0 = _mm_unpacklo_epi32(a0, a1);
-        const __m128i u1 = _mm_unpackhi_epi32(a0, a1);
-        const __m128i u2 = _mm_unpacklo_epi32(a2, a3);
-        const __m128i u3 = _mm_unpackhi_epi32(a2, a3);
-        _mm_storeu_si128(reinterpret_cast<__m128i*>(out_subkeys[0] + off),
-                         _mm_unpacklo_epi64(u0, u2));
-        _mm_storeu_si128(reinterpret_cast<__m128i*>(out_subkeys[1] + off),
-                         _mm_unpackhi_epi64(u0, u2));
-        _mm_storeu_si128(reinterpret_cast<__m128i*>(out_subkeys[2] + off),
-                         _mm_unpacklo_epi64(u1, u3));
-        _mm_storeu_si128(reinterpret_cast<__m128i*>(out_subkeys[3] + off),
-                         _mm_unpackhi_epi64(u1, u3));
-    };
-
-    store_transposed16(x[0], x[1], x[2], x[3], 0);
-    store_transposed16(x[12], x[13], x[14], x[15], 16);
-}
-#endif
 
 }  // namespace kerlico::mieru

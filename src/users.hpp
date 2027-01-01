@@ -2,6 +2,8 @@
 
 #include "session_types.hpp"
 
+#include <openssl/mem.h>
+
 namespace kerlico::mieru_internal {
 
 struct WindowKeyEntry {
@@ -15,7 +17,7 @@ struct WindowKeyEntry {
     }
 
     bool key_equals(const uint8_t other[m::KEY_LEN]) const noexcept {
-        return std::memcmp(key, other, m::KEY_LEN) == 0;
+        return other != nullptr && CRYPTO_memcmp(key, other, m::KEY_LEN) == 0;
     }
 };
 

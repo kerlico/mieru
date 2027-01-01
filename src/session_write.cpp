@@ -108,8 +108,9 @@ bool MieruSession::emit_segment(uint8_t proto, uint32_t seq, uint8_t fragment,
         f.ack_count = 0;
         f.tlp_probed = false;
         f.bbr_stamp = bbr_.on_send(ns_to_steady(now_ns), inflight_bytes_, wire_bytes);
-        inflight_bytes_ += wire_bytes;
-        (void)flights_.insert(seq, std::move(f));
+        if (flights_.insert(seq, std::move(f)) != nullptr) {
+            inflight_bytes_ += wire_bytes;
+        }
         atomic_flight_count_.store(static_cast<uint32_t>(flights_.size()),
                                    std::memory_order_release);
         rearm_tlp_tx_locked(now_ns);
@@ -352,6 +353,12 @@ size_t MieruSession::wait_for_udp_window(std::unique_lock<std::mutex>& lock,
     const auto window = [&] {
         return std::max<size_t>(1, std::min<size_t>(peer_window_, bbr_.cwnd_segments()));
     };
+    if (peer_window_ == 0 && !stopped()) {
+        // Arm the 300ms zero-window probe timer outside tx_mu_ before waiting.
+        lock.unlock();
+        refresh_timer_Registration();
+        lock.lock();
+    }
     if (!tx_cv_.wait_for(lock, std::chrono::seconds(15), [&] {
             return stopped() || (peer_window_ != 0 && flights_.size() < window());
         }) || stopped()) {
@@ -402,13 +409,14 @@ bool MieruSession::write_udp_locked(MieruLink& link, const uint8_t* data, size_t
     const uint8_t low_mode = traffic_pattern_.low_entropy_mode;
     const uint32_t low_mask = m::default_low_entropy_half_mask(low_mode);
     const size_t max_frag = max_fragment_payload(false, mtu_, low_mode);
+    const size_t max_pdu = std::min<size_t>(m::DATA_FRAGMENT_MAX, max_frag * 256);
     MieruLink::UdpSegmentSpec udp_specs[MieruLink::kMaxUdpTxBatch];
     std::array<m::RefWireSlabHandle, MieruLink::kMaxUdpTxBatch> pre_slabs{};
     uint32_t claimed_seqs[MieruLink::kMaxUdpTxBatch];
     const auto& wpool = link.wire_slab_pool();
     size_t pos = 0;
     while (pos < len) {
-        const size_t pdu_len = std::min(m::DATA_FRAGMENT_MAX, len - pos);
+        const size_t pdu_len = std::min(max_pdu, len - pos);
         const size_t frag_count = (pdu_len + max_frag - 1) / max_frag;
         size_t frag_idx = 0;
         while (frag_idx < frag_count) {
@@ -528,8 +536,9 @@ bool MieruSession::write_udp_locked(MieruLink& link, const uint8_t* data, size_t
                     f.ack_count = 0;
                     f.tlp_probed = false;
                     f.bbr_stamp = bbr_.on_send(steady_tp, inflight_bytes_, wire_bytes);
-                    inflight_bytes_ += wire_bytes;
-                    (void)flights_.insert(seq, std::move(f));
+                    if (flights_.insert(seq, std::move(f)) != nullptr) {
+                        inflight_bytes_ += wire_bytes;
+                    }
                 }
                 if (!waiting) (void)bbr_.reserve_pacing_slot(steady_tp, batch_wire_bytes);
 
@@ -585,45 +594,61 @@ size_t MieruSession::query_downlink_budget_bytes(int64_t& retry_after_ns,
     }
     const size_t max_frag =
         max_fragment_payload(false, mtu_, traffic_pattern_.low_entropy_mode);
-    std::lock_guard<std::mutex> lock(tx_mu_);
-    if (is_closed() || aborted_.load(std::memory_order_acquire) ||
-        write_closed_.load(std::memory_order_acquire)) {
-        fatal_out = true;
-        return 0;
-    }
-    const size_t effective_win =
-        std::max<size_t>(1, std::min<size_t>(peer_window_, bbr_.cwnd_segments()));
-    if (flights_.size() >= effective_win) {
-        tx_reactor_paused_.store(true, std::memory_order_release);
-        retry_after_ns = 5'000'000LL;
-        return 0;
-    }
-    const auto now_tp = std::chrono::steady_clock::now();
-    const auto next_tp = bbr_.peek_next_send_time();
-    if (next_tp > now_tp) {
-        const int64_t lead_ns =
-            std::chrono::duration_cast<std::chrono::nanoseconds>(next_tp - now_tp)
-                .count();
-        if (lead_ns > 400'000LL) {
-            retry_after_ns = lead_ns;
+    bool need_zw_timer = false;
+    size_t budget = 0;
+    {
+        std::lock_guard<std::mutex> lock(tx_mu_);
+        if (is_closed() || aborted_.load(std::memory_order_acquire) ||
+            write_closed_.load(std::memory_order_acquire)) {
+            fatal_out = true;
             return 0;
         }
+        const size_t effective_win =
+            (peer_window_ == 0)
+                ? 0
+                : std::max<size_t>(
+                      1, std::min<size_t>(peer_window_, bbr_.cwnd_segments()));
+        if (flights_.size() >= effective_win) {
+            const bool was_paused =
+                tx_reactor_paused_.exchange(true, std::memory_order_acq_rel);
+            retry_after_ns = 5'000'000LL;
+            need_zw_timer =
+                (peer_window_ == 0 && !was_paused && flights_.empty());
+        } else {
+            const auto now_tp = std::chrono::steady_clock::now();
+            const auto next_tp = bbr_.peek_next_send_time();
+            if (next_tp > now_tp) {
+                const int64_t lead_ns =
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(
+                        next_tp - now_tp)
+                        .count();
+                if (lead_ns > 400'000LL) {
+                    retry_after_ns = lead_ns;
+                    return 0;
+                }
+            }
+            // Cap per-burst downlink emission to <= 24 datagrams (~30 KiB, ~0.5 ms
+            // pacing quantum) so concurrent streams do not overflow default Linux
+            // client `net.core.rmem_max` (212 KiB) over real WAN while retaining
+            // full `UDP_SEGMENT` GSO batching.
+            size_t avail_segs =
+                std::min<size_t>(effective_win - flights_.size(), 24);
+            const uint64_t rate_bps = bbr_.pacing_rate_bps_u64();
+            if (rate_bps > 0) {
+                const size_t wire_per_seg = max_frag + 84;
+                const size_t paced_bytes =
+                    static_cast<size_t>((rate_bps * 500ULL) / 1'000'000ULL);
+                const size_t paced_segs = std::clamp<size_t>(
+                    paced_bytes / wire_per_seg, MieruLink::kMaxUdpTxBatch, 24);
+                avail_segs = std::min(avail_segs, paced_segs);
+            }
+            budget = std::min<size_t>(32768, avail_segs * max_frag);
+        }
     }
-    // Cap per-burst downlink emission to <= 24 datagrams (~30 KiB, ~0.5 ms
-    // pacing quantum) so concurrent streams do not overflow default Linux
-    // client `net.core.rmem_max` (212 KiB) over real WAN while retaining
-    // full `UDP_SEGMENT` GSO batching.
-    size_t avail_segs = std::min<size_t>(effective_win - flights_.size(), 24);
-    const uint64_t rate_bps = bbr_.pacing_rate_bps_u64();
-    if (rate_bps > 0) {
-        const size_t wire_per_seg = max_frag + 84;
-        const size_t paced_bytes =
-            static_cast<size_t>((rate_bps * 500ULL) / 1'000'000ULL);
-        const size_t paced_segs = std::clamp<size_t>(
-            paced_bytes / wire_per_seg, MieruLink::kMaxUdpTxBatch, 24);
-        avail_segs = std::min(avail_segs, paced_segs);
+    if (need_zw_timer) {
+        refresh_timer_Registration();
     }
-    return std::min<size_t>(32768, avail_segs * max_frag);
+    return budget;
 }
 
 bool MieruSession::write_app_nonblocking(const uint8_t* data, size_t len) {

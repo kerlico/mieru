@@ -4,6 +4,7 @@
 #include "containers.hpp"
 #include "inbound.hpp"
 #include "kerlico/core/listener.hpp"
+#include "link.hpp"
 #include "mieru.hpp"
 #include "session.hpp"
 #include "tcp_relay.hpp"
@@ -78,6 +79,278 @@ void test_relay_launch_rollback() {
     assert(!session->has_adopted_target());
     assert(::recv(pair[1], &byte, 1, MSG_DONTWAIT) == 0);
     ::close(pair[1]);
+}
+
+void test_container_and_bbr_regressions() {
+    using namespace kerlico::mieru_internal;
+
+    // 1. SmallVec self-aliasing push_back on growth, strong exception rollback,
+    //    and move-assignment / self-move-assignment lifetime accounting.
+    {
+        static int live_objs = 0;
+        static int throw_countdown = -1;
+        struct ThrowingCounted {
+            int val{0};
+            explicit ThrowingCounted(int v) : val(v) {
+                if (throw_countdown == 0) throw std::runtime_error("boom");
+                if (throw_countdown > 0) --throw_countdown;
+                ++live_objs;
+            }
+            ThrowingCounted(const ThrowingCounted& o) : val(o.val) {
+                if (throw_countdown == 0) throw std::runtime_error("copy-boom");
+                if (throw_countdown > 0) --throw_countdown;
+                ++live_objs;
+            }
+            ThrowingCounted(ThrowingCounted&& o) noexcept(false) : val(o.val) {
+                if (throw_countdown == 0) throw std::runtime_error("move-boom");
+                if (throw_countdown > 0) --throw_countdown;
+                ++live_objs;
+                o.val = -1;
+            }
+            ~ThrowingCounted() { --live_objs; }
+        };
+
+        {
+            m::SmallVec<ThrowingCounted, 4> sv;
+            for (int i = 0; i < 4; ++i) sv.emplace_back(10 + i);
+            assert(sv.size() == 4 && live_objs == 4);
+
+            // Self-aliasing push_back across inline->heap (4->8) and heap->heap (8->16).
+            sv.push_back(sv[0]);
+            assert(sv.size() == 5 && sv.back().val == 10 && live_objs == 5);
+            while (sv.size() < 8) sv.emplace_back(99);
+            sv.push_back(sv[0]);
+            assert(sv.size() == 9 && sv.back().val == 10 && live_objs == 9);
+
+            // Exception partway through growth leaves existing elements intact.
+            m::SmallVec<ThrowingCounted, 4> ex_sv;
+            for (int i = 0; i < 4; ++i) ex_sv.emplace_back(i + 1);
+            throw_countdown = 2;  // New item succeeds, 2nd existing copy throws.
+            bool caught = false;
+            try {
+                ex_sv.emplace_back(77);
+            } catch (const std::runtime_error&) {
+                caught = true;
+            }
+            throw_countdown = -1;
+            assert(caught);
+            assert(ex_sv.size() == 4);
+            for (int i = 0; i < 4; ++i) assert(ex_sv[size_t(i)].val == i + 1);
+
+            // Move-assignment (heap->inline, inline->heap, self-move).
+            ex_sv = std::move(sv);
+            assert(ex_sv.size() == 9 && sv.empty());
+            auto& alias = ex_sv;
+            ex_sv = std::move(alias);
+            assert(ex_sv.size() == 9 && ex_sv[0].val == 10);
+
+            m::SmallVec<ThrowingCounted, 4> inline_src;
+            inline_src.emplace_back(501);
+            inline_src.emplace_back(502);
+            ex_sv = std::move(inline_src);
+            assert(ex_sv.size() == 2 && ex_sv[0].val == 501 && ex_sv[1].val == 502);
+            assert(inline_src.empty());
+        }
+        assert(live_objs == 0);
+    }
+
+    // 2. RFC 1982 antipode asymmetry, SeqRing backward-span cap,
+    //    ReorderBitmapRing::max_seq_plus_one floor, and ContiguousByteRing shrink.
+    {
+        assert(!m::seq32_lt(0u, 0x80000000u) && !m::seq32_lt(0x80000000u, 0u));
+        assert(!m::seq32_le(0u, 0x80000000u) && !m::seq32_le(0x80000000u, 0u));
+        assert(m::seq32_lt(0xFFFFFFFEu, 2u) && !m::seq32_lt(2u, 0xFFFFFFFEu));
+
+        m::SeqRing<int> sr;
+        assert(sr.insert(100, 1) != nullptr);
+        assert(sr.insert(100 + uint32_t(m::SeqRing<int>::kMaxCap) - 2, 2) != nullptr);
+        assert(sr.insert(99, 0) != nullptr);  // Exact kMaxCap span succeeds.
+        assert(sr.insert(98, -1) == nullptr); // Exceeding kMaxCap rejects cleanly.
+
+        m::SlabPacketPool pool;
+        m::ReorderBitmapRing rring;
+        const uint8_t b = 0xCC;
+        assert(rring.insert(1, 2, pool.copy_from(&b, 1)));
+        // Held max_end is 3; higher fallback (e.g. CloseSessionRequest seq=5) must not shrink.
+        assert(rring.max_seq_plus_one(5) == 5);
+        assert(rring.max_seq_plus_one(2) == 3);
+        rring.clear_and_release(pool);
+
+        m::ContiguousByteRing cring;
+        std::vector<uint8_t> burst(300 * 1024, 0x5A);
+        cring.push_back(burst.data(), burst.size());
+        cring.consume(burst.size());
+        assert(cring.empty());
+        const uint8_t msg[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+        cring.push_back(msg, sizeof(msg));
+        uint8_t out[8]{};
+        assert(cring.pop_front(out, sizeof(out)) == sizeof(out));
+        assert(std::memcmp(msg, out, sizeof(msg)) == 0);
+    }
+
+    // 3. UdpBbr 0 us sub-microsecond loopback RTT, Karn's -1 exclusion,
+    //    underflow guard, and extreme overflow clamping.
+    {
+        m::UdpBbr bbr(1280);
+        auto now = std::chrono::steady_clock::now();
+        auto st = bbr.on_send(now, 4096, 1280);
+        bbr.on_ack(now, 1280, st, /*sample_rtt_us=*/-1, 0);
+        assert(!bbr.has_min_rtt());
+
+        bbr.on_ack(now, 1280, st, /*sample_rtt_us=*/0, 0);
+        assert(bbr.has_min_rtt() && bbr.min_rtt_us() == 500);
+
+        m::UdpBbr::SendStamp future_stamp = st;
+        future_stamp.delivered_bytes = UINT64_MAX;
+        const uint64_t bw_before = bbr.btl_bw_bps_u64();
+        bbr.on_ack(now + std::chrono::milliseconds(10), 1280, future_stamp, 10'000, 0);
+        assert(bbr.btl_bw_bps_u64() == bw_before);
+
+        const auto slot = bbr.reserve_pacing_slot(now, SIZE_MAX / 2);
+        assert(slot >= now && slot <= now + m::UdpBbr::kMaxPacingLead);
+        const int64_t pto = bbr.tlp_pto_us(INT64_MAX / 2, INT64_MAX / 2, true);
+        assert(pto >= 12'000 && pto <= 200'000);
+    }
+
+    // 4. UDP client early reordered DataServerToClient (seq=2 before seq=1 while
+    //    OpenSessionResponse seq=0 is delayed) must not stall at next_recv == 0.
+    {
+        auto cli_sess = std::make_shared<MieruSession>(
+            std::weak_ptr<MieruLink>{}, 1, Role::Client, /*is_tcp=*/false, 1400,
+            77, PeerKey{}, "alice", m::UserHintHasher("alice"), "",
+            std::weak_ptr<void>{}, nullptr);
+
+        const uint8_t banner[6] = {'H', 'E', 'L', 'L', 'O', '!'};
+        UnifiedMeta m2{};
+        m2.protocol = m::DataServerToClient;
+        m2.session_id = 77;
+        m2.sequence = 2;
+        m2.unack_sequence = 1;
+        m2.window_size = 4096;
+        m2.payload_length = sizeof(banner);
+        cli_sess->on_segment(m2, banner, sizeof(banner));
+        assert(cli_sess->wait_open_response(std::chrono::milliseconds(10)));
+
+        const uint8_t socks_ok[10] = {5, 0, 0, 1, 0, 0, 0, 0, 0, 0};
+        UnifiedMeta m1 = m2;
+        m1.sequence = 1;
+        m1.payload_length = sizeof(socks_ok);
+        cli_sess->on_segment(m1, socks_ok, sizeof(socks_ok));
+
+        UnifiedMeta m0{};
+        m0.protocol = m::OpenSessionResponse;
+        m0.session_id = 77;
+        m0.sequence = 0;
+        m0.status = 0;
+        cli_sess->on_segment(m0, nullptr, 0);
+
+        assert(cli_sess->read_inner_socks_reply(std::chrono::milliseconds(10)));
+        uint8_t got[6]{};
+        assert(cli_sess->read_app(got, sizeof(got), std::chrono::milliseconds(10)) ==
+               sizeof(got));
+        assert(std::memcmp(got, banner, sizeof(banner)) == 0);
+    }
+
+    // 5. Out-of-order CloseSessionRequest(seq=4) arriving while held_ holds seq=2
+    //    (max_end=3) must wait for both missing seq=1 and missing seq=3.
+    {
+        auto srv_sess = std::make_shared<MieruSession>(
+            std::weak_ptr<MieruLink>{}, 2, Role::Server, /*is_tcp=*/false, 1400,
+            88, PeerKey{}, "alice", m::UserHintHasher("alice"), "a@b",
+            std::weak_ptr<void>{}, nullptr);
+
+        const uint8_t p_a = 'A', p_b = 'B', p_c = 'C', p_d = 'D';
+        UnifiedMeta open_m{};
+        open_m.protocol = m::OpenSessionRequest;
+        open_m.session_id = 88;
+        open_m.sequence = 0;
+        open_m.payload_length = 1;
+        srv_sess->on_segment(open_m, &p_a, 1);
+
+        UnifiedMeta d2{};
+        d2.protocol = m::DataClientToServer;
+        d2.session_id = 88;
+        d2.sequence = 2;
+        d2.window_size = 4096;
+        d2.payload_length = 1;
+        srv_sess->on_segment(d2, &p_c, 1);
+
+        UnifiedMeta close_m{};
+        close_m.protocol = m::CloseSessionRequest;
+        close_m.session_id = 88;
+        close_m.sequence = 4;
+        srv_sess->on_segment(close_m, nullptr, 0);
+
+        UnifiedMeta d1 = d2;
+        d1.sequence = 1;
+        srv_sess->on_segment(d1, &p_b, 1);
+
+        // seq=1 drained seq=1 and seq=2 (next_recv == 3), but seq=3 is still missing!
+        uint8_t partial[3]{};
+        assert(srv_sess->read_app(partial, sizeof(partial),
+                                  std::chrono::milliseconds(10)) == 3);
+        assert(partial[0] == 'A' && partial[1] == 'B' && partial[2] == 'C');
+
+        UnifiedMeta d3 = d2;
+        d3.sequence = 3;
+        srv_sess->on_segment(d3, &p_d, 1);
+
+        uint8_t tail = 0;
+        assert(srv_sess->read_app(&tail, 1, std::chrono::milliseconds(10)) == 1);
+        assert(tail == 'D');
+        assert(srv_sess->read_app(&tail, 1, std::chrono::milliseconds(10)) == 0);
+    }
+
+    // 6. UDP peer zero-window (window_size == 0) pauses query_downlink_budget_bytes
+    //    even with 0 in-flight packets, then resumes when peer_window > 0 arrives.
+    {
+        int ufd = ::socket(AF_INET, SOCK_DGRAM, 0);
+        assert(ufd >= 0);
+        sockaddr_in uaddr{};
+        uaddr.sin_family = AF_INET;
+        uaddr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        assert(::bind(ufd, reinterpret_cast<sockaddr*>(&uaddr), sizeof(uaddr)) == 0);
+        socklen_t ulen = sizeof(uaddr);
+        assert(::getsockname(ufd, reinterpret_cast<sockaddr*>(&uaddr), &ulen) == 0);
+        assert(::connect(ufd, reinterpret_cast<sockaddr*>(&uaddr), ulen) == 0);
+        auto link = std::make_shared<MieruLink>(
+            Role::Client, /*is_tcp=*/false, ufd, 1400, PeerKey{},
+            std::make_shared<m::SimdReplayFilter>(), nullptr, nullptr, nullptr);
+        const auto hp = m::hash_password("pw", "alice");
+        auto kc = std::make_shared<UserWindowKeyCache>(hp.data());
+        auto ke = kc->get_or_derive(m::rounded_time_window(
+            static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::seconds>(
+                                      std::chrono::system_clock::now().time_since_epoch())
+                                      .count())));
+        link->init_client("alice", ke, kc);
+        auto sess = link->create_client_session();
+        assert(sess != nullptr);
+
+        UnifiedMeta open_ok{};
+        open_ok.protocol = m::OpenSessionResponse;
+        open_ok.session_id = sess->id();
+        open_ok.sequence = 0;
+        open_ok.status = 0;
+        sess->on_segment(open_ok, nullptr, 0);
+
+        int64_t retry_ns = 0;
+        bool fatal = false;
+        assert(sess->query_downlink_budget_bytes(retry_ns, fatal) > 0 && !fatal);
+
+        UnifiedMeta zw_ack{};
+        zw_ack.protocol = m::AckServerToClient;
+        zw_ack.session_id = sess->id();
+        zw_ack.unack_sequence = 0;
+        zw_ack.window_size = 0;
+        sess->on_segment(zw_ack, nullptr, 0);
+        assert(sess->query_downlink_budget_bytes(retry_ns, fatal) == 0 && !fatal);
+        assert(retry_ns > 0);
+
+        zw_ack.window_size = 64;
+        sess->on_segment(zw_ack, nullptr, 0);
+        assert(sess->query_downlink_budget_bytes(retry_ns, fatal) > 0 && !fatal);
+        link->shutdown_and_join();
+    }
 }
 
 size_t current_rss_bytes() noexcept {
@@ -287,6 +560,8 @@ int main() {
     const size_t baseline_fds = count_open_fds();
 
     test_relay_launch_rollback();
+    assert(count_open_fds() == baseline_fds);
+    test_container_and_bbr_regressions();
     assert(count_open_fds() == baseline_fds);
     test_mieru_reader_release();
     assert(count_open_fds() == baseline_fds);
@@ -801,7 +1076,7 @@ int main() {
             ::close(probe_fd);
             churner.join();
 
-            // Removed user must no longer authenticate on new sessions!
+            // Removed user must fail authentication on new sessions.
             assert(inbound.remove_user("u199@s"));
             auto dead_land = make_mieru_landing(MieruLandingConfig{
                 "127.0.0.1", tcp_port, Transport::Tcp, u199, "pw-" + u199, nullptr});
@@ -812,6 +1087,37 @@ int main() {
                 rejected = true;
             }
             assert(rejected);
+        }
+
+        // 4b. Out-of-range MTU (9000, 240) is rejected by `listen_udp()`, while
+        //     `max_fragment_payload()` clamps jumbo MTU to the 2 KiB wire slab and
+        //     minimum valid MTU (1280) transfers 36 KiB cleanly over UDP.
+        {
+            assert(mieru_internal::max_fragment_payload(false, 9000, 0) <
+                   m::RefWireSlab::kMaxWireBytes);
+            assert(mieru_internal::max_fragment_payload(false, 240, 0) > 0);
+            const uint16_t mtu_port = reserve_port(SOCK_DGRAM);
+            MieruInbound mtu_in("mtu-node", outbound, stats);
+            assert(mtu_in.add_user({"m@s", "muser", "mpass"}));
+            assert(!mtu_in.listen_udp("127.0.0.1", mtu_port, 9000));
+            assert(!mtu_in.listen_udp("127.0.0.1", mtu_port, 240));
+            assert(mtu_in.listen_udp("127.0.0.1", mtu_port, 1280));
+
+            auto mtu_land = make_mieru_landing(MieruLandingConfig{
+                "127.0.0.1", mtu_port, Transport::Udp, "muser", "mpass", nullptr});
+            auto s = mtu_land(Destination{"127.0.0.1", echo.tcp_port(), Transport::Tcp});
+            assert(s != nullptr);
+            std::vector<uint8_t> payload(36 * 1024);
+            for (size_t i = 0; i < payload.size(); ++i) {
+                payload[i] = static_cast<uint8_t>((i * 43 + 1280) & 0xFF);
+            }
+            std::thread writer([&]() {
+                write_stream_all(*s, payload.data(), payload.size());
+            });
+            std::vector<uint8_t> echoed(payload.size());
+            read_stream_exact(*s, echoed.data(), echoed.size());
+            writer.join();
+            assert(echoed == payload);
         }
 
         // =====================================================================

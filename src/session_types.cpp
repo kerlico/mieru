@@ -162,6 +162,7 @@ std::optional<UnifiedMeta> parse_unified_meta(const uint8_t* plain,
 
 PeerKey PeerKey::from_sockaddr(const sockaddr* sa) noexcept {
     PeerKey k;
+    if (!sa) return k;
     if (sa->sa_family == AF_INET) {
         const auto* sin = reinterpret_cast<const sockaddr_in*>(sa);
         k.family = AF_INET;

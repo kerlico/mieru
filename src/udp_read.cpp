@@ -229,6 +229,10 @@ void MieruLink::run_due_timers(int64_t& last_peer_sweep_ns) {
             }
         }
         for (auto& s : due_sessions) {
+            if (!s->is_user_current()) {
+                s->abort_session();
+                continue;
+            }
             s->on_timer_fired(now_ns);
         }
         if (!due_sessions.empty()) {
@@ -606,6 +610,7 @@ void MieruLink::udp_reactor_loop() {
         }
     } kq_guard{kq_fd};
     if (kq_fd >= 0) {
+        (void)::fcntl(kq_fd, F_SETFD, FD_CLOEXEC);
         struct kevent reg[2]{};
         int nreg = 0;
         EV_SET(&reg[nreg++], static_cast<uintptr_t>(init_fd), EVFILT_READ,
@@ -766,9 +771,10 @@ void MieruLink::udp_reactor_loop() {
                         else proactor_need_rearm = true;
                         return;
                     }
-                    if (!has_buf ||
-                        static_cast<size_t>(c.res) <
-                            sizeof(m::uring_abi::UringRecvmsgOut)) {
+                    const size_t name_off = sizeof(m::uring_abi::UringRecvmsgOut);
+                    const size_t ctrl_off = name_off + rx_tpl_msg.msg_namelen;
+                    const size_t pay_off = ctrl_off + rx_tpl_msg.msg_controllen;
+                    if (!has_buf || static_cast<size_t>(c.res) < pay_off) {
                         if (has_buf) rx_uring.recycle_pbuf(bid);
                         if (!has_more) proactor_need_rearm = true;
                         return;
@@ -776,11 +782,12 @@ void MieruLink::udp_reactor_loop() {
                     uint8_t* raw = rx_uring.pbuf_data(bid);
                     m::uring_abi::UringRecvmsgOut out{};
                     std::memcpy(&out, raw, sizeof(out));
-                    const size_t name_off = sizeof(out);
-                    const size_t ctrl_off = name_off + rx_tpl_msg.msg_namelen;
-                    const size_t pay_off = ctrl_off + rx_tpl_msg.msg_controllen;
-                    if ((out.flags & MSG_TRUNC) != 0 ||
+                    const size_t avail_payload =
+                        static_cast<size_t>(c.res) - pay_off;
+                    if ((out.flags & (MSG_TRUNC | MSG_CTRUNC)) != 0 ||
+                        out.controllen > rx_tpl_msg.msg_controllen ||
                         out.payloadlen < 72 ||
+                        out.payloadlen > avail_payload ||
                         pay_off + out.payloadlen > kLinuxGroSlotBytes + 256u) {
                         rx_uring.recycle_pbuf(bid);
                         if (!has_more) proactor_need_rearm = true;
@@ -1421,7 +1428,17 @@ void MieruLink::udp_reactor_loop() {
     pending_delack.clear();
     flush_reactor_tx_queue();
     rx_cache.clear();
+#if defined(__linux__) && KERLICO_HAS_LINUX_IO_URING
+    rx_uring.shutdown();
+#endif
+#if defined(__APPLE__) || defined(__FreeBSD__)
+    if (kq_guard.fd >= 0) {
+        ::close(kq_guard.fd);
+        kq_guard.fd = -1;
+    }
+#endif
     close_link();
+    reap_carrier_fd_after_reader();
 }
 
 }  // namespace kerlico::mieru_internal

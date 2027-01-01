@@ -324,11 +324,12 @@ MieruLink::SendStatus MieruLink::submit_or_drain_udp_slot(UdpTxBatchSlot* slot) 
             udp_q_head_ = udp_q_tail_ = nullptr;
         }
 
-        const int fd = fd_.load(std::memory_order_acquire);
-        if (fd < 0 || !is_alive()) {
-            status = SendStatus::Fatal;
-        } else {
+        {
             std::lock_guard<std::mutex> slock(udp_socket_send_mu_);
+            const int fd = fd_.load(std::memory_order_acquire);
+            if (fd < 0 || !is_alive()) {
+                status = SendStatus::Fatal;
+            } else {
 #ifdef __linux__
             if (role_ == Role::Server) {
                 static std::atomic<bool> g_linux_udp_gso_ok{true};
@@ -383,6 +384,7 @@ MieruLink::SendStatus MieruLink::submit_or_drain_udp_slot(UdpTxBatchSlot* slot) 
                             ucbufs[kUdpIoBatchSize][kCmsgSp];
                         UringMsgDesc udescs[kUdpIoBatchSize];
                         size_t ucnt = 0;
+                        size_t queued_sqes = 0;
                         size_t u_idx = 0;
                         const bool try_gso = g_linux_udp_gso_ok.load(
                             std::memory_order_relaxed);
@@ -459,16 +461,21 @@ MieruLink::SendStatus MieruLink::submit_or_drain_udp_slot(UdpTxBatchSlot* slot) 
                             if (!d.is_zc) {
                                 d.user_data = kNormTag | ucnt;
                             }
-                            (void)udp_tx_uring_.prep_sendmsg(
-                                fd, &mh, send_flags_nowait(), d.user_data,
-                                d.is_zc);
+                            if (udp_tx_uring_.prep_sendmsg(
+                                    fd, &mh, send_flags_nowait(), d.user_data,
+                                    d.is_zc)) {
+                                ++queued_sqes;
+                            } else if (d.is_zc) {
+                                udp_zc_slabs_.release_by_user_data(d.user_data);
+                                d.is_zc = false;
+                            }
                             ++ucnt;
                             u_idx += run;
                         }
 
                         const bool ok_drain =
                             udp_tx_uring_.submit_and_drain_matching(
-                                ucnt,
+                                queued_sqes,
                                 [&](const m::uring_abi::Cqe& c) noexcept {
                                     if (m::UringZcSlabTable<
                                             64, 48>::is_zc_user_data(
@@ -524,6 +531,10 @@ MieruLink::SendStatus MieruLink::submit_or_drain_udp_slot(UdpTxBatchSlot* slot) 
                                                 const sockaddr*>(&fss),
                                             flen);
                                     }
+                                }
+                                if (!d.is_gso && d.res == -EIO) {
+                                    (void)::sendmsg(fd, &uhdrs[m],
+                                                    send_flags());
                                 }
                             }
                             pcnt = 0;
@@ -670,6 +681,7 @@ MieruLink::SendStatus MieruLink::submit_or_drain_udp_slot(UdpTxBatchSlot* slot) 
                     }
                     if (status == SendStatus::Fatal) break;
                 }
+            }
             }
         }
 
@@ -891,18 +903,18 @@ void MieruLink::flush_uplinks_and_reactor_tx_uring(
     }
 
     const size_t ack_cnt = reactor_tx_count_;
-    const int cfd = fd_.load(std::memory_order_acquire);
     sockaddr_storage ack_addrs[kUdpIoBatchSize];
     struct iovec ack_iovs[kUdpIoBatchSize];
     struct msghdr ack_hdrs[kUdpIoBatchSize];
     bool locked_udp_tx = false;
     if (ack_cnt > 0) {
         reactor_tx_count_ = 0;
-        if (cfd >= 0) {
+        if (is_alive() && fd_.load(std::memory_order_acquire) >= 0) {
             materialize_deferred_reactor_acks(ack_cnt);
             udp_socket_send_mu_.lock();
             locked_udp_tx = true;
-            for (size_t a = 0; a < ack_cnt; ++a) {
+            const int cfd = fd_.load(std::memory_order_acquire);
+            for (size_t a = 0; is_alive() && cfd >= 0 && a < ack_cnt; ++a) {
                 ack_iovs[a].iov_base =
                     reactor_tx_slab_.data() + a * kReactorTxSlotBytes;
                 ack_iovs[a].iov_len = reactor_tx_meta_[a].len;
@@ -990,8 +1002,7 @@ void MieruLink::flush_reactor_tx_queue() noexcept {
     if (reactor_tx_count_ == 0) return;
     const size_t cnt_sz = reactor_tx_count_;
     reactor_tx_count_ = 0;
-    const int fd = fd_.load(std::memory_order_acquire);
-    if (fd < 0) {
+    if (!is_alive() || fd_.load(std::memory_order_acquire) < 0) {
         for (size_t i = 0; i < cnt_sz; ++i) {
             reactor_tx_meta_[i].deferred_ack = false;
             reactor_tx_meta_[i].ack_sess.reset();
@@ -1001,6 +1012,8 @@ void MieruLink::flush_reactor_tx_queue() noexcept {
     }
     materialize_deferred_reactor_acks(cnt_sz);
     std::lock_guard<std::mutex> slock(udp_socket_send_mu_);
+    const int fd = fd_.load(std::memory_order_acquire);
+    if (!is_alive() || fd < 0) return;
 #ifdef __linux__
     if (role_ == Role::Server && cnt_sz > 1) {
         std::array<sockaddr_storage, kUdpIoBatchSize> addrs{};

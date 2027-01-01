@@ -6,6 +6,7 @@
 #include "pending_socket.hpp"
 #include "tcp_relay.hpp"
 #include "udp_relay.hpp"
+#include "kerlico/core/listener.hpp"
 #include "kerlico/core/parallel_crypto.hpp"
 
 #ifdef KERLICO_MIERU_TESTS
@@ -118,7 +119,7 @@ public:
     bool is_closed_or_dead() const noexcept override {
         if (closed_flag_.load(std::memory_order_acquire)) return true;
         auto s = weak_sess_.lock();
-        return !s || s->is_closed() || s->is_aborted();
+        return !s || s->is_closed() || s->is_aborted() || !s->is_user_current();
     }
 
     bool try_adopt_native_udp_fd(int target_fd, const TrafficCounters& counters,
@@ -138,7 +139,8 @@ public:
         {
             std::lock_guard<std::mutex> lock(mutex_);
             auto sess = weak_sess_.lock();
-            if (closed_ || !sess || sess->is_closed() || sess->is_aborted()) {
+            if (closed_ || !sess || sess->is_closed() || sess->is_aborted() ||
+                !sess->is_user_current()) {
                 (void)::close(target_fd);
                 return true;
             }
@@ -209,7 +211,10 @@ public:
         const size_t max_pkt = std::min<size_t>(cap, 65535);
         for (int i = 0; i < 16; ++i) {
             auto s = weak_sess_.lock();
-            if (!s || s->is_closed() || s->is_aborted()) return false;
+            if (!s || s->is_closed() || s->is_aborted() ||
+                !s->is_user_current()) {
+                return false;
+            }
             ssize_t n = ::recv(fd, buf, max_pkt, MSG_DONTWAIT);
             if (n < 0) {
                 if (errno == EINTR) continue;
@@ -271,7 +276,7 @@ public:
             throw OpenError(OpenError::Kind::Transport);
         }
         auto s = weak_sess_.lock();
-        if (!s || s->is_closed() || s->is_aborted()) {
+        if (!s || s->is_closed() || s->is_aborted() || !s->is_user_current()) {
             throw OpenError(OpenError::Kind::Transport);
         }
         const uint8_t* frame_ptr = nullptr;
@@ -379,12 +384,6 @@ private:
 // ------------------------- InboundSharedState -------------------------------
 
 struct InboundSharedState {
-    static uint64_t next_instance_id() noexcept {
-        static std::atomic<uint64_t> g_id{1};
-        return g_id.fetch_add(1, std::memory_order_relaxed);
-    }
-
-    const uint64_t instance_id{next_instance_id()};
     std::string tag;
     Outbound& outbound;
     Stats& stats;
@@ -396,7 +395,6 @@ struct InboundSharedState {
     m::FlatHashMap<std::string, StoredUser> users;
     std::shared_ptr<const UserDirectory> users_dir{
         std::make_shared<UserDirectory>()};
-    std::atomic<uint64_t> users_version{1};
 
     std::mutex links_mutex;
     std::vector<std::weak_ptr<MieruLink>> links;
@@ -431,31 +429,17 @@ struct InboundSharedState {
         });
         auto dir = std::make_shared<UserDirectory>(std::move(list));
         users_dir = std::move(dir);
-        users_version.fetch_add(1, std::memory_order_release);
     }
 
-    // The thread-local strong reference keeps the borrowed directory alive.
-    // The instance ID prevents reuse across nodes allocated at the same address.
-    const UserDirectory* fast_user_dir() noexcept {
-        struct TlsCache {
-            uint64_t instance_id{0};
-            uint64_t version{0};
-            std::shared_ptr<const UserDirectory> dir;
-        };
-        thread_local TlsCache tls;
-        const uint64_t cur_v = users_version.load(std::memory_order_acquire);
-        if (tls.instance_id == instance_id && tls.version == cur_v && tls.dir) {
-            return tls.dir.get();
-        }
+    // Returning a stack-scoped snapshot avoids retaining an older directory in
+    // thread-local storage after `remove_user()` revokes an account's generation.
+    std::shared_ptr<const UserDirectory> snapshot_user_dir() noexcept {
         std::lock_guard<std::mutex> lock(users_mutex);
-        tls.instance_id = instance_id;
-        tls.version = users_version.load(std::memory_order_relaxed);
-        tls.dir = users_dir;
-        return tls.dir.get();
+        return users_dir;
     }
 
-    static const UserDirectory* get_user_dir_cb(void* ctx) noexcept {
-        return static_cast<InboundSharedState*>(ctx)->fast_user_dir();
+    static std::shared_ptr<const UserDirectory> get_user_dir_cb(void* ctx) noexcept {
+        return static_cast<InboundSharedState*>(ctx)->snapshot_user_dir();
     }
 
     void register_link(const std::shared_ptr<MieruLink>& link) {
@@ -611,13 +595,28 @@ void run_server_udp_fanout(const std::shared_ptr<InboundSharedState>& state,
         if (!route.destination) continue;
 
         Handoff flow{state->tag, sess->user_email(), std::move(*route.destination), route.stream};
-        state->worker_pool.submit([state, targets, flow = std::move(flow), key = frame.key,
-                                   stream = route.stream]() mutable {
-            state->outbound.dispatch_node(std::move(flow), state->stats);
-            if (!stream->is_adopted()) {
-                stream->close_input();
-                targets->remove_if_same(key, stream);
+        struct TargetDropGuard {
+            std::shared_ptr<UdpSessionTargets> targets;
+            BinaryUdpTargetKey key;
+            std::shared_ptr<MieruInboundUdpTargetStream> stream;
+            TargetDropGuard(std::shared_ptr<UdpSessionTargets> t,
+                            BinaryUdpTargetKey k,
+                            std::shared_ptr<MieruInboundUdpTargetStream> s)
+                : targets(std::move(t)), key(k), stream(std::move(s)) {}
+            TargetDropGuard(const TargetDropGuard&) = delete;
+            TargetDropGuard& operator=(const TargetDropGuard&) = delete;
+            ~TargetDropGuard() {
+                if (stream && !stream->is_adopted()) {
+                    stream->close_input();
+                    if (targets) targets->remove_if_same(key, stream);
+                }
             }
+        };
+        auto drop_guard = std::make_shared<TargetDropGuard>(
+            targets, frame.key, route.stream);
+        state->worker_pool.submit([state, flow = std::move(flow),
+                                   drop_guard = std::move(drop_guard)]() mutable {
+            state->outbound.dispatch_node(std::move(flow), state->stats);
         });
     }
 
@@ -701,6 +700,7 @@ void test_mieru_reader_release() {
 struct MieruInbound::Impl {
     std::shared_ptr<InboundSharedState> state;
     std::mutex listeners_mutex;
+    StopPipe stop_pipe;
     std::vector<int> listen_fds;
     std::vector<CompactThread> accept_threads;
     std::vector<std::shared_ptr<MieruLink>> udp_links;
@@ -717,6 +717,7 @@ MieruInbound::MieruInbound(std::string tag, Outbound& outbound, Stats& stats)
 
 MieruInbound::~MieruInbound() {
     impl_->state->stopping.store(true, std::memory_order_release);
+    impl_->stop_pipe.signal();
     std::vector<int> fds;
     std::vector<CompactThread> threads;
     std::vector<std::shared_ptr<MieruLink>> ulinks;
@@ -731,7 +732,7 @@ MieruInbound::~MieruInbound() {
             (void)::shutdown(lfd, SHUT_RDWR);
         }
     }
-    // Join accept threads before closing listen_fds or sweeping active links so
+    // Join accept threads before closing listen_fds or resetting stop_pipe so
     // an in-flight `accept()` can never race a recycled FD or register a new link.
     for (auto& t : threads) {
         if (t.joinable()) t.join();
@@ -741,6 +742,7 @@ MieruInbound::~MieruInbound() {
             (void)::close(lfd);
         }
     }
+    impl_->stop_pipe.reset();
     for (auto& ulink : ulinks) {
         if (ulink) ulink->shutdown_and_join();
     }
@@ -844,8 +846,21 @@ std::shared_ptr<MieruLink> make_server_link(
         Role::Server, tcp, socket.get(), mtu, peer, state->replay, state.get(),
         &InboundSharedState::get_user_dir_cb,
         [state](std::shared_ptr<MieruLink> owner, std::shared_ptr<MieruSession> session) {
+            struct SessionDropGuard {
+                std::shared_ptr<MieruSession> sess;
+                explicit SessionDropGuard(std::shared_ptr<MieruSession> s)
+                    : sess(std::move(s)) {}
+                SessionDropGuard(const SessionDropGuard&) = delete;
+                SessionDropGuard& operator=(const SessionDropGuard&) = delete;
+                ~SessionDropGuard() {
+                    if (sess && !sess->is_closed()) sess->close_session(false);
+                }
+            };
+            auto drop_guard = std::make_shared<SessionDropGuard>(session);
             state->worker_pool.submit(
-                [state, owner = std::move(owner), session = std::move(session)] {
+                [state, owner = std::move(owner), session = std::move(session),
+                 drop_guard = std::move(drop_guard)] {
+                    drop_guard->sess.reset();
                     handle_server_session(state, owner, session);
                 });
         },
@@ -855,26 +870,15 @@ std::shared_ptr<MieruLink> make_server_link(
     return link;
 }
 
-void accept_tcp_links(const std::shared_ptr<InboundSharedState>& state, int fd, uint16_t mtu) {
+void accept_tcp_links(const std::shared_ptr<InboundSharedState>& state,
+                      const StopPipe& stop, int fd, uint16_t mtu) {
     while (!state->stopping.load(std::memory_order_acquire)) {
-        pollfd listener{fd, POLLIN, 0};
-        const int ready = ::poll(&listener, 1, 50);
-        if (ready < 0) {
-            if (errno == EINTR) continue;
-            break;
-        }
-        if (ready == 0) continue;
-        if (listener.revents & POLLNVAL) break;
-
         sockaddr_storage address{};
         auto* remote = reinterpret_cast<sockaddr*>(&address);
         socklen_t length = sizeof(address);
-        PendingSocket client(::accept(fd, remote, &length));
+        PendingSocket client(accept_client(fd, stop, remote, &length));
+        if (client.get() < 0) break;
         if (state->stopping.load(std::memory_order_acquire)) break;
-        if (client.get() < 0) {
-            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
-            break;
-        }
         set_nonblocking(client.get(), false);
         set_socket_common(client.get(), true);
         try {
@@ -906,25 +910,30 @@ bool configure_listener(int fd, int family, bool tcp) {
 bool MieruInbound::Impl::start_tcp(const sockaddr* address, socklen_t length, uint16_t mtu) {
     const int fd = ::socket(address->sa_family, SOCK_STREAM, 0);
     if (fd < 0) return false;
+    (void)::fcntl(fd, F_SETFD, FD_CLOEXEC);
     PendingSocket listener(fd);
     if (!configure_listener(fd, address->sa_family, true) ||
-        ::bind(fd, address, length) < 0 || ::listen(fd, 256) < 0) {
+        ::bind(fd, address, length) < 0 || ::listen(fd, 256) < 0 ||
+        !prepare_listener(fd)) {
         return false;
     }
-    set_nonblocking(fd, true);
+    std::lock_guard<std::mutex> lock(listeners_mutex);
+    if (!stop_pipe.open()) return false;
     try {
         // Reserve both slots before launch so publication cannot strand a
         // joinable thread if either vector needs to grow.
-        std::lock_guard<std::mutex> lock(listeners_mutex);
         listen_fds.reserve(listen_fds.size() + 1);
         accept_threads.reserve(accept_threads.size() + 1);
 #ifdef KERLICO_MIERU_TESTS
         check_listener_launch_for_test();
 #endif
-        accept_threads.emplace_back([owner = state, fd, mtu] { accept_tcp_links(owner, fd, mtu); });
+        const StopPipe* stop_ptr = &stop_pipe;
+        accept_threads.emplace_back(
+            [owner = state, stop_ptr, fd, mtu] { accept_tcp_links(owner, *stop_ptr, fd, mtu); });
         listen_fds.push_back(listener.release());
         return true;
     } catch (...) {
+        if (accept_threads.empty()) stop_pipe.reset();
         return false;
     }
 }

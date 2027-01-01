@@ -12,7 +12,7 @@
 ///                    | prefixPadding? | (sealed(payload) | tag 16)?
 ///                    | suffixPadding?
 ///
-/// Algebraic data-plane specializations (100% byte-identical on the wire):
+/// Data-plane specializations (wire-compatible with upstream):
 ///   - Vectorized HChaCha20 subkey derivation (NEON / SSE2 / 8-way AVX2).
 ///   - StreamAead caches K_sub = HChaCha20(K, nonce[0..16)) in an inline
 ///     12-byte IETF ChaCha20-Poly1305 context across 2^64 TCP increments,
@@ -72,8 +72,8 @@ void apply_nonce_pattern(uint8_t nonce[NONCE_LEN],
 // 0x3F3F3F3F, 0x7F7F7F7F); returns 0 for unsupported modes.
 uint32_t default_low_entropy_half_mask(uint8_t mode) noexcept;
 
-// Thread-local batched CSPRNG backed by BoringSSL RAND_bytes (cuts DRBG lock
-// transitions by ~170x on per-packet UDP nonces).
+// Fills `out[0..len)` from a thread-local 16 KiB ChaCha20 pool seeded via
+// BoringSSL RAND_bytes.
 void csprng_bytes(uint8_t* out, size_t len) noexcept;
 
 // Vectorized HChaCha20 subkey derivation (draft-irtf-cfrg-xchacha §2.2).
@@ -113,7 +113,7 @@ void derive_key_raw(const uint8_t hashed_password[KEY_LEN],
                     uint8_t out_key[KEY_LEN]) noexcept;
 
 // Pre-keyed PBKDF2-HMAC-SHA256 holding pre-transformed ipad/opad SHA-256
-// midstates for a user's 32-byte hashedPassword (zero HMAC_CTX overhead).
+// midstates for a user's 32-byte hashedPassword.
 class PreKeyedPbkdf2 {
 public:
     PreKeyedPbkdf2() noexcept = default;
@@ -190,8 +190,7 @@ private:
 };
 
 // 4-packet transposed SIMD ChaCha20-Poly1305 specialized for fixed 32-byte
-// mieru metadata (`ad_len = 0`, 100% SIMD lane occupancy across 4 packets +
-// unrolled 3-block 128-bit radix-2^44 Poly1305).
+// mieru metadata (`ad_len = 0`, 3-block 128-bit radix-2^44 Poly1305).
 void chacha20_poly1305_seal_meta32_batch4(
     const uint8_t subkeys[4][KEY_LEN],
     const uint8_t nonces[4][NONCE_LEN],
@@ -260,10 +259,10 @@ public:
                          uint8_t*& dst) noexcept;
 
     // Zero-copy in-place TCP segment sealer for `::readv` headroom buffers:
-    // assumes `payload_len` bytes of plaintext ALREADY sit inside `frame_start`
-    // at exact offset `(has_nonce() ? 0 : NONCE_LEN) + METADATA_LEN + TAG_LEN + prefix_len`,
-    // seals metadata + encrypts payload 100% in-place + appends tag & suffix,
-    // and sets `out_frame_end` to the byte immediately past the sealed frame.
+    // assumes `payload_len` bytes of plaintext sit inside `frame_start` at
+    // offset `(has_nonce() ? 0 : NONCE_LEN) + METADATA_LEN + TAG_LEN + prefix_len`,
+    // seals metadata, encrypts payload in place, appends tag and suffix, and
+    // sets `out_frame_end` to the byte immediately past the sealed frame.
     bool seal_frame_inplace(const UserHintHasher& hint,
                             const uint8_t meta32[METADATA_LEN],
                             const uint8_t* prefix, size_t prefix_len,
@@ -342,7 +341,8 @@ private:
     bool sub_ok_{false};
 };
 
-// Zero-heap-allocation XChaCha20-Poly1305 wrapper (inline EVP_AEAD_CTX).
+// Stateless XChaCha20-Poly1305 wrapper delegating per-call subkey derivation to
+// PacketSubkeyAead.
 class Aead {
 public:
     Aead() noexcept = default;

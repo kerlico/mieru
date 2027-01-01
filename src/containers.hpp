@@ -2,18 +2,18 @@
 
 /// High-performance, zero-tree, low-residency C++20 containers for the Mieru
 /// data plane:
+///   - AlignedRawBuf & SmallVec: 64-byte-aligned uninitialized byte buffers and
+///     inline-storage vectors avoiding zero-fill and steady-state heap traffic.
 ///   - SimdReplayFilter: 64-shard, 16-way set-associative SIMD (NEON / SSE2)
-///     post-AEAD 128-bit nonce replay filter with 4-minute TTL expiry (~4 ns,
-///     zero heap allocations after construction).
+///     post-AEAD 128-bit/192-bit nonce replay filter with 4-minute TTL expiry.
 ///   - FlatHashMap: Open-addressing power-of-2 flat hash table with automatic
-///     tombstone compaction (never grows unboundedly under insert/erase churn).
-///   - SlabPacketPool & PacketBuf: Fixed-2KiB recycled packet buffer pool with
-///     exact fallback for oversized chunks and deterministic release on close.
+///     tombstone compaction under insert/erase churn.
+///   - SlabPacketPool & RefWireSlabPool: Fixed-2KiB recycled packet buffers and
+///     intrusive reference-counted wire datagram slabs.
 ///   - SeqRing & ReorderBitmapRing: Power-of-2 dynamic circular sliding-window
-///     rings (64 -> 4096 slots, 32-bit wrap-safe) replacing std::map<uint32_t,...>.
+///     rings (64 -> 4096/8192 slots, 32-bit wrap-safe).
 ///   - ContiguousByteRing: Power-of-2 byte ring exposing direct writable tail
-///     spans so AEAD decrypts straight into the session pipe with zero intermediate
-///     payload buffer.
+///     and readable scatter spans.
 ///   - MicroTimerHeap: O(log_4 N) 4-ary indexed min-heap timer for microsecond
 ///     RTO, RACK-TLP, delayed ACK, and EDF packet pacing.
 ///   - SessionWorkerPool: Bounded LIFO reusable 1 MiB-stack worker pool with
@@ -48,8 +48,8 @@ namespace kerlico::mieru {
 
 // ----------- 0. 64B-Aligned Uninitialized Slab & Zero-Init SmallVec ---------
 
-// Cache-line (64-byte) aligned raw byte buffer that NEVER pays `std::vector`'s
-// mandatory `memset(0)` zero-initialization tax on construction or growth.
+// 64-byte-aligned raw byte buffer that leaves storage uninitialized on
+// construction and growth.
 class AlignedRawBuf {
 public:
     AlignedRawBuf() noexcept = default;
@@ -86,6 +86,9 @@ public:
 
     void ensure_capacity(size_t min_cap, size_t preserve_bytes = 0) {
         if (min_cap <= cap_) return;
+        if (min_cap > SIZE_MAX - 63u) [[unlikely]] {
+            throw std::bad_alloc();
+        }
         const size_t aligned_cap = (min_cap + 63u) & ~size_t(63u);
         auto* next = static_cast<uint8_t*>(
             ::operator new[](aligned_cap, std::align_val_t{64}));
@@ -110,19 +113,18 @@ private:
     size_t cap_{0};
 };
 
-// Uninitialized inline buffer with rare-overflow heap spill. Constructing an
-// empty `SmallVec<T, InlineN>` executes ONE single integer store (`size_ = 0`)
-// with ZERO `T()` default-constructor calls, ZERO `memset`, and ZERO heap
-// allocations while `size() <= InlineN`.
+// Inline buffer with heap spill beyond InlineN. Empty construction avoids
+// element default construction, zeroing, and heap allocation while
+// `size() <= InlineN`.
 template <typename T, size_t InlineN>
 class SmallVec {
 public:
     static_assert(InlineN > 0, "InlineN must be > 0");
 
-    SmallVec() noexcept : data_(inline_ptr()) {}
+    SmallVec() noexcept : data_(inline_storage()) {}
     ~SmallVec() noexcept {
         clear();
-        if (data_ != inline_ptr()) {
+        if (data_ != inline_storage()) {
             ::operator delete[](data_, std::align_val_t{alignof(T)});
         }
     }
@@ -130,22 +132,51 @@ public:
     SmallVec(const SmallVec&) = delete;
     SmallVec& operator=(const SmallVec&) = delete;
 
-    SmallVec(SmallVec&& o) noexcept : data_(inline_ptr()) {
-        if (o.data_ != o.inline_ptr()) {
+    SmallVec(SmallVec&& o) noexcept(std::is_nothrow_move_constructible_v<T>)
+        : data_(inline_storage()) {
+        if (o.data_ != o.inline_storage()) {
             data_ = o.data_;
             size_ = o.size_;
             cap_ = o.cap_;
-            o.data_ = o.inline_ptr();
+            o.data_ = o.inline_storage();
             o.size_ = 0;
             o.cap_ = InlineN;
         } else {
-            for (size_t i = 0; i < o.size_; ++i) {
-                new (data_ + i) T(std::move(o.data_[i]));
-                o.data_[i].~T();
+            try {
+                for (; size_ < o.size_; ++size_) {
+                    new (data_ + size_) T(std::move(o.data_[size_]));
+                }
+            } catch (...) {
+                clear();
+                throw;
             }
-            size_ = o.size_;
-            o.size_ = 0;
+            o.clear();
         }
+    }
+
+    SmallVec& operator=(SmallVec&& o) noexcept(
+        std::is_nothrow_move_constructible_v<T>) {
+        if (this == &o) return *this;
+        clear();
+        if (data_ != inline_storage()) {
+            ::operator delete[](data_, std::align_val_t{alignof(T)});
+            data_ = inline_storage();
+            cap_ = InlineN;
+        }
+        if (o.data_ != o.inline_storage()) {
+            data_ = o.data_;
+            size_ = o.size_;
+            cap_ = o.cap_;
+            o.data_ = o.inline_storage();
+            o.size_ = 0;
+            o.cap_ = InlineN;
+        } else {
+            for (; size_ < o.size_; ++size_) {
+                new (data_ + size_) T(std::move(o.data_[size_]));
+            }
+            o.clear();
+        }
+        return *this;
     }
 
     T* data() noexcept { return data_; }
@@ -167,7 +198,7 @@ public:
     template <typename... Args>
     T& emplace_back(Args&&... args) {
         if (size_ >= cap_) [[unlikely]] {
-            grow(cap_ * 2);
+            return emplace_back_slow(std::forward<Args>(args)...);
         }
         T* slot = new (data_ + size_) T(std::forward<Args>(args)...);
         ++size_;
@@ -179,42 +210,82 @@ public:
 
     void pop_back() noexcept {
         --size_;
-        data_[size_].~T();
+        if constexpr (!std::is_trivially_destructible_v<T>) {
+            data_[size_].~T();
+        }
     }
 
     void resize_truncate(size_t new_size) noexcept {
-        while (size_ > new_size) {
-            --size_;
-            data_[size_].~T();
+        if (new_size >= size_) return;
+        if constexpr (!std::is_trivially_destructible_v<T>) {
+            while (size_ > new_size) {
+                --size_;
+                data_[size_].~T();
+            }
+        } else {
+            size_ = new_size;
         }
     }
 
     void clear() noexcept {
         if constexpr (!std::is_trivially_destructible_v<T>) {
-            for (size_t i = 0; i < size_; ++i) {
-                data_[i].~T();
+            for (size_t i = size_; i > 0; --i) {
+                data_[i - 1].~T();
             }
         }
         size_ = 0;
     }
 
 private:
-    T* inline_ptr() noexcept {
-        return std::launder(reinterpret_cast<T*>(inline_raw_));
+    T* inline_storage() noexcept {
+        return reinterpret_cast<T*>(inline_raw_);
     }
 
-    void grow(size_t new_cap) {
+    template <typename... Args>
+    T& emplace_back_slow(Args&&... args) {
+        if (cap_ > (SIZE_MAX / sizeof(T)) / 2) [[unlikely]] {
+            throw std::bad_alloc();
+        }
+        const size_t new_cap = cap_ * 2;
         auto* next = static_cast<T*>(
             ::operator new[](sizeof(T) * new_cap, std::align_val_t{alignof(T)}));
-        for (size_t i = 0; i < size_; ++i) {
-            new (next + i) T(std::move(data_[i]));
-            data_[i].~T();
+        // Construct the new element before moving or destroying existing items
+        // so `v.push_back(v[i])` reads from live storage and throwing leaves
+        // `*this` unchanged.
+        try {
+            new (next + size_) T(std::forward<Args>(args)...);
+        } catch (...) {
+            ::operator delete[](next, std::align_val_t{alignof(T)});
+            throw;
         }
-        if (data_ != inline_ptr()) {
+        size_t built = 0;
+        try {
+            for (; built < size_; ++built) {
+                new (next + built) T(std::move_if_noexcept(data_[built]));
+            }
+        } catch (...) {
+            if constexpr (!std::is_trivially_destructible_v<T>) {
+                next[size_].~T();
+                while (built > 0) {
+                    --built;
+                    next[built].~T();
+                }
+            }
+            ::operator delete[](next, std::align_val_t{alignof(T)});
+            throw;
+        }
+        if constexpr (!std::is_trivially_destructible_v<T>) {
+            for (size_t i = size_; i > 0; --i) {
+                data_[i - 1].~T();
+            }
+        }
+        if (data_ != inline_storage()) {
             ::operator delete[](data_, std::align_val_t{alignof(T)});
         }
         data_ = next;
         cap_ = new_cap;
+        ++size_;
+        return data_[size_ - 1];
     }
 
     T* data_;
@@ -444,7 +515,6 @@ public:
             }
             idx = (idx + 1) & mask;
         }
-        // Unreachable due to load factor < 0.75, but safe fallback:
         rehash(slots_.size() * 2);
         return upsert(std::move(key), std::move(value));
     }
@@ -499,11 +569,18 @@ public:
                 s.value = V{};
                 --size_;
                 ++tombstones_;
-                if (size_ == 0 && slots_.size() > 32) {
-                    clear_and_release();
+                if (size_ == 0) {
+                    if (slots_.size() > 32) {
+                        clear_and_release();
+                    } else {
+                        clear();
+                    }
                 } else if (slots_.size() > 32 && size_ * 8 < slots_.size() &&
                            tombstones_ * 2 > slots_.size()) {
-                    rehash(std::max<size_t>(16, slots_.size() / 2));
+                    try {
+                        rehash(std::max<size_t>(16, slots_.size() / 2));
+                    } catch (...) {
+                    }
                 }
                 return true;
             }
@@ -527,8 +604,12 @@ public:
             }
         }
         if (removed > 0) {
-            if (size_ == 0 && slots_.size() > 32) {
-                clear_and_release();
+            if (size_ == 0) {
+                if (slots_.size() > 32) {
+                    clear_and_release();
+                } else {
+                    clear();
+                }
             } else if (slots_.size() > 32 && size_ * 8 < slots_.size()) {
                 rehash(std::max<size_t>(16, slots_.size() / 2));
             }
@@ -642,11 +723,9 @@ private:
     std::vector<std::unique_ptr<uint8_t[]>> free_;
 };
 
-// Intrusive reference-counted 2 KiB wire datagram slab shared zero-copy between
-// `MieruSession::flights_` (for rare <0.1% loss recovery via AEAD open) and
-// `MieruLink`'s async UDP Flat-Combiner / Linux `UDP_SEGMENT` GSO writer,
-// eliminating the per-packet plaintext backup `memcpy` under `tx_mu_` and the
-// 16 KiB `UdpTxBatchSlot` duplicate buffer.
+// Intrusive reference-counted 2 KiB wire datagram slab shared between
+// `MieruSession::flights_` (which decrypts the sealed payload on retransmission)
+// and `MieruLink`'s asynchronous UDP send queue, GSO batcher, and zero-copy DMA table.
 class RefWireSlabPool;
 
 struct alignas(64) RefWireSlab {
@@ -687,18 +766,25 @@ public:
         }
         if (got < count) {
             auto self = shared_from_this();
-            while (got < count) {
-                auto* s = new RefWireSlab();
-                s->owner = self;
-                out[got++] = s;
+            try {
+                while (got < count) {
+                    auto* s = new RefWireSlab();
+                    s->owner = self;
+                    out[got++] = s;
+                }
+            } catch (...) {
+                while (got > 0) {
+                    release_one(out[--got]);
+                }
+                throw;
             }
         }
     }
 
     void release_one(RefWireSlab* s) noexcept {
         if (!s) return;
-        // Break `owner` shared_ptr before caching in `free_head_` so there is
-        // zero reference cycle keeping `RefWireSlabPool` alive after teardown!
+        // Clear `owner` before caching on `free_head_` so cached slabs do not
+        // retain a cyclic reference to `RefWireSlabPool`.
         std::shared_ptr<RefWireSlabPool> keep_alive = std::move(s->owner);
         {
             std::lock_guard<std::mutex> lock(mu_);
@@ -779,7 +865,7 @@ public:
         RefWireSlab* s = ptr_;
         ptr_ = nullptr;
         if (s->refs.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-            if (auto pool = s->owner) {
+            if (auto pool = std::move(s->owner)) {
                 pool->release_one(s);
             } else {
                 delete s;
@@ -798,6 +884,12 @@ private:
 inline void acquire_wire_slabs(const std::shared_ptr<RefWireSlabPool>& pool,
                                RefWireSlabHandle* out_handles, size_t count) {
     if (count == 0) return;
+    if (!pool) {
+        for (size_t i = 0; i < count; ++i) {
+            out_handles[i] = RefWireSlabHandle(new RefWireSlab());
+        }
+        return;
+    }
     RefWireSlab* raw[16];
     size_t pos = 0;
     while (pos < count) {
@@ -813,9 +905,9 @@ inline void acquire_wire_slabs(const std::shared_ptr<RefWireSlabPool>& pool,
 
 // ------------- 4. Power-of-2 Dynamic Circular Sequence Rings ----------------
 
-// Wrap-safe 32-bit sequence helpers.
+// Wrap-safe 32-bit sequence helpers (RFC 1982 serial number arithmetic).
 inline bool seq32_le(uint32_t a, uint32_t b) noexcept {
-    return static_cast<uint32_t>(b - a) <= 0x80000000u;
+    return static_cast<uint32_t>(b - a) < 0x80000000u;
 }
 inline bool seq32_lt(uint32_t a, uint32_t b) noexcept {
     return a != b && seq32_le(a, b);
@@ -852,8 +944,13 @@ public:
         } else if (seq32_lt(seq, base_)) {
             const uint32_t need_back = base_ - seq;
             const uint32_t cur_span = end_ - base_;
-            if (need_back + cur_span >= kMaxCap) return nullptr;
-            ensure_span(need_back + cur_span + 1);
+            if (static_cast<uint64_t>(need_back) +
+                    static_cast<uint64_t>(cur_span) >
+                kMaxCap) {
+                return nullptr;
+            }
+            ensure_span(static_cast<size_t>(need_back) +
+                        static_cast<size_t>(cur_span));
             base_ = seq;
         }
         const uint32_t off = seq - base_;
@@ -990,7 +1087,7 @@ public:
     size_t size() const noexcept { return count_; }
     size_t held_bytes() const noexcept { return held_bytes_; }
     uint32_t max_seq_plus_one(uint32_t fallback) const noexcept {
-        return (count_ > 0) ? max_end_ : fallback;
+        return (count_ > 0 && seq32_lt(fallback, max_end_)) ? max_end_ : fallback;
     }
 
     bool contains(uint32_t seq) const noexcept {
@@ -1007,11 +1104,17 @@ public:
 
         ensure_capacity(next_recv, offset + 1);
         const size_t idx = seq & (slots_.size() - 1);
-        bitmap_[idx >> 6] |= (1ULL << (idx & 63));
+        const uint64_t bit = 1ULL << (idx & 63);
+        if ((bitmap_[idx >> 6] & bit) != 0) {
+            if (held_bytes_ >= slots_[idx].size) held_bytes_ -= slots_[idx].size;
+            else held_bytes_ = 0;
+        } else {
+            bitmap_[idx >> 6] |= bit;
+            ++count_;
+        }
         seqs_[idx] = seq;
         held_bytes_ += pkt.size;
         slots_[idx] = std::move(pkt);
-        ++count_;
         if (count_ == 1 || seq32_le(max_end_, seq)) {
             max_end_ = seq + 1;
         }
@@ -1055,16 +1158,21 @@ private:
         std::vector<uint32_t> new_seqs(new_cap, 0);
         std::array<uint64_t, kMaxWindow / 64> new_bm{};
 
+        size_t new_count = 0;
+        size_t new_held = 0;
         if (count_ > 0 && !slots_.empty()) {
             const size_t old_cap = slots_.size();
             for (size_t i = 0; i < old_cap; ++i) {
                 if (((bitmap_[i >> 6] >> (i & 63)) & 1ULL) != 0) {
                     const uint32_t s = seqs_[i];
-                    if (s - next_recv < new_cap) {
+                    const uint32_t off = s - next_recv;
+                    if (off > 0 && off < new_cap) {
                         const size_t nidx = s & (new_cap - 1);
                         new_bm[nidx >> 6] |= (1ULL << (nidx & 63));
                         new_seqs[nidx] = s;
+                        new_held += slots_[i].size;
                         new_slots[nidx] = std::move(slots_[i]);
+                        ++new_count;
                     }
                 }
             }
@@ -1072,6 +1180,8 @@ private:
         slots_.swap(new_slots);
         seqs_.swap(new_seqs);
         bitmap_ = new_bm;
+        count_ = new_count;
+        held_bytes_ = new_held;
     }
 
     std::vector<PacketBuf> slots_;
@@ -1185,9 +1295,14 @@ public:
             // Reclaim only oversized (> 256 KiB) rings down to 32 KiB once empty
             // so 64–128 KiB relay bursts never thrash malloc/free/munmap.
             if (cap_ > 262144) {
-                buf_.release();
-                buf_.ensure_capacity(32768);
-                cap_ = 32768;
+                try {
+                    AlignedRawBuf shrunk(32768);
+                    buf_ = std::move(shrunk);
+                    cap_ = 32768;
+                } catch (...) {
+                    buf_.release();
+                    cap_ = 0;
+                }
             }
             return;
         }
@@ -1204,10 +1319,18 @@ public:
 
 private:
     void reserve_extra(size_t extra) {
+        if (extra > SIZE_MAX - size_) [[unlikely]] {
+            throw std::bad_alloc();
+        }
         const size_t needed = size_ + extra;
         if (needed <= cap_) return;
         size_t new_cap = (cap_ == 0) ? 16384 : cap_;
-        while (new_cap < needed) new_cap <<= 1;
+        while (new_cap < needed) {
+            if (new_cap > (SIZE_MAX >> 1)) [[unlikely]] {
+                throw std::bad_alloc();
+            }
+            new_cap <<= 1;
+        }
         AlignedRawBuf grown(new_cap);
         if (size_ > 0) {
             const size_t first = std::min(size_, cap_ - head_);
@@ -1266,7 +1389,9 @@ public:
         }
         nodes_[pos] = nodes_[last];
         nodes_.pop_back();
-        index_.upsert(nodes_[pos].key, pos);
+        if (size_t* moved_idx = index_.find(nodes_[pos].key)) {
+            *moved_idx = pos;
+        }
         if (pos > 0 && nodes_[pos].deadline_ns < nodes_[(pos - 1) >> 2].deadline_ns) {
             sift_up(pos);
         } else {
@@ -1323,8 +1448,8 @@ private:
 
     void swap_nodes(size_t a, size_t b) noexcept {
         std::swap(nodes_[a], nodes_[b]);
-        index_.upsert(nodes_[a].key, a);
-        index_.upsert(nodes_[b].key, b);
+        if (size_t* pa = index_.find(nodes_[a].key)) *pa = a;
+        if (size_t* pb = index_.find(nodes_[b].key)) *pb = b;
     }
 
     std::vector<Node> nodes_;

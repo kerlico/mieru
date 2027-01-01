@@ -4,7 +4,7 @@ namespace kerlico::mieru_internal {
 
 std::optional<UserDirectory::MatchResult> UserDirectory::discover(
     uint32_t peer_ip_hash32, const uint8_t nonce[m::NONCE_LEN], const uint8_t sealed_meta[48]) const {
-    if (users_.empty()) return std::nullopt;
+    if (users_.empty() || nonce == nullptr || sealed_meta == nullptr) return std::nullopt;
     const uint64_t center = m::rounded_time_window(unix_now());
     uint8_t plain[m::METADATA_LEN];
 
@@ -42,7 +42,7 @@ std::optional<UserDirectory::MatchResult> UserDirectory::discover(
     for (size_t i = 0; i < users_.size(); ++i) {
         if (i == predicted_idx) continue;
         if (auto hit = try_user(i)) {
-            if (peer_ip_hash32 != 0) {
+            if (peer_ip_hash32 != 0 && i <= UINT32_MAX) {
                 const uint64_t packed =
                     (static_cast<uint64_t>(peer_ip_hash32) << 32) |
                     static_cast<uint32_t>(i);

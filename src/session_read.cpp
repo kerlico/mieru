@@ -209,12 +209,22 @@ void MieruSession::commit_tcp_direct_uplink_uring_rx_locked(
         }
         if (idx < tcp_direct_iov_cnt_) {
             // Partial write: spill unwritten tail into `pipe_` & arm POLLOUT.
-            for (size_t k = idx; k < tcp_direct_iov_cnt_; ++k) {
-                if (tcp_direct_iov_[k].iov_len > 0) {
-                    pipe_.push_back(
-                        static_cast<const uint8_t*>(tcp_direct_iov_[k].iov_base),
-                        tcp_direct_iov_[k].iov_len);
+            try {
+                for (size_t k = idx; k < tcp_direct_iov_cnt_; ++k) {
+                    if (tcp_direct_iov_[k].iov_len > 0) {
+                        pipe_.push_back(
+                            static_cast<const uint8_t*>(
+                                tcp_direct_iov_[k].iov_base),
+                            tcp_direct_iov_[k].iov_len);
+                    }
                 }
+            } catch (...) {
+                tcp_direct_iov_cnt_ = 0;
+                tcp_direct_bytes_ = 0;
+                adopted_uplink_error_ = true;
+                pipe_.clear_and_release();
+                out_close_cb = adopted_cb_;
+                return;
             }
             adopted_uplink_waiting_write_ = true;
             if (adopted_cb_.on_need_writable) {
@@ -225,6 +235,7 @@ void MieruSession::commit_tcp_direct_uplink_uring_rx_locked(
         tcp_direct_iov_cnt_ = 0;
         tcp_direct_bytes_ = 0;
         refresh_advertised_window_locked();
+        if (rx_space_waiters_ > 0) rx_space_cv_.notify_all();
         if (pipe_.empty() && remote_eof_.load(std::memory_order_acquire) &&
             !adopted_uplink_fin_sent_) {
             if (aborted_.load(std::memory_order_acquire)) {
@@ -238,12 +249,22 @@ void MieruSession::commit_tcp_direct_uplink_uring_rx_locked(
         return;
     }
     if (cqe_res == -EAGAIN || cqe_res == -EWOULDBLOCK) {
-        for (size_t k = 0; k < tcp_direct_iov_cnt_; ++k) {
-            if (tcp_direct_iov_[k].iov_len > 0) {
-                pipe_.push_back(
-                    static_cast<const uint8_t*>(tcp_direct_iov_[k].iov_base),
-                    tcp_direct_iov_[k].iov_len);
+        try {
+            for (size_t k = 0; k < tcp_direct_iov_cnt_; ++k) {
+                if (tcp_direct_iov_[k].iov_len > 0) {
+                    pipe_.push_back(
+                        static_cast<const uint8_t*>(
+                            tcp_direct_iov_[k].iov_base),
+                        tcp_direct_iov_[k].iov_len);
+                }
             }
+        } catch (...) {
+            tcp_direct_iov_cnt_ = 0;
+            tcp_direct_bytes_ = 0;
+            adopted_uplink_error_ = true;
+            pipe_.clear_and_release();
+            out_close_cb = adopted_cb_;
+            return;
         }
         tcp_direct_iov_cnt_ = 0;
         tcp_direct_bytes_ = 0;
@@ -333,6 +354,7 @@ size_t MieruSession::read_app(uint8_t* buf, size_t cap,
                     self->has_parked_reader_ = false;
                     self->parked_read_buf_ = nullptr;
                     self->parked_read_cap_ = 0;
+                    self->parked_read_filled_ = 0;
                 }
             } unpark{this};
 
@@ -445,7 +467,7 @@ std::optional<std::pair<uint8_t, Destination>> MieruSession::read_inner_socks_re
             pipe_.pop_front(hdr, static_cast<size_t>(hlen));
             note_rx_consumed_locked(static_cast<size_t>(hlen));
             refresh_advertised_window_locked();
-            if (is_tcp_) rx_space_cv_.notify_all();
+            if (is_tcp_ && rx_space_waiters_ > 0) rx_space_cv_.notify_all();
             if (hdr[0] != 0x05 || (hdr[1] != 0x01 && hdr[1] != 0x03) ||
                 hdr[2] != 0x00) {
                 return std::nullopt;
@@ -485,7 +507,7 @@ bool MieruSession::read_inner_socks_reply(std::chrono::milliseconds timeout) {
             pipe_.pop_front(hdr, static_cast<size_t>(hlen));
             note_rx_consumed_locked(static_cast<size_t>(hlen));
             refresh_advertised_window_locked();
-            if (is_tcp_) rx_space_cv_.notify_all();
+            if (is_tcp_ && rx_space_waiters_ > 0) rx_space_cv_.notify_all();
             return hdr[0] == 0x05 && hdr[1] == 0x00 && hdr[2] == 0x00;
         }
         if (remote_eof_.load(std::memory_order_acquire) ||
@@ -545,26 +567,40 @@ int MieruSession::read_udp_payload_direct(
                         const uint8_t* pkt = scratch_pkt.data();
                         if (pkt_len < 10 || pkt[0] != 0 || pkt[1] != 0 ||
                             pkt[2] != 0) {
-                            return -1;
+                            status = -1;
+                            break;
                         }
                         size_t hdr_end = 0;
                         if (pkt[3] == 0x01) {
                             hdr_end = 10;
                         } else if (pkt[3] == 0x04) {
-                            if (pkt_len < 22) return -1;
+                            if (pkt_len < 22) {
+                                status = -1;
+                                break;
+                            }
                             hdr_end = 22;
                         } else if (pkt[3] == 0x03) {
                             const size_t dlen = pkt[4];
-                            if (dlen == 0 || pkt_len < 7 + dlen) return -1;
+                            if (dlen == 0 || pkt_len < 7 + dlen) {
+                                status = -1;
+                                break;
+                            }
                             hdr_end = 7 + dlen;
                         } else {
-                            return -1;
+                            status = -1;
+                            break;
                         }
                         const uint16_t dport = static_cast<uint16_t>(
                             (uint16_t(pkt[hdr_end - 2]) << 8) | pkt[hdr_end - 1]);
-                        if (dport == 0) return -1;
+                        if (dport == 0) {
+                            status = -1;
+                            break;
+                        }
                         const size_t body_len = pkt_len - hdr_end;
-                        if (body_len > out_cap) return -1;
+                        if (body_len > out_cap) {
+                            status = -1;
+                            break;
+                        }
                         if (body_len > 0) {
                             std::memcpy(out_buf, pkt + hdr_end, body_len);
                         }
@@ -707,7 +743,16 @@ void MieruSession::drain_adopted_uplink_rx_locked(bool from_writable_event,
     }
     if (adopted_uplink_waiting_write_ && !from_writable_event) {
         if (tcp_direct_iov_cnt_ > 0) {
-            materialize_tcp_direct_to_pipe_rx_locked();
+            try {
+                materialize_tcp_direct_to_pipe_rx_locked();
+            } catch (...) {
+                tcp_direct_iov_cnt_ = 0;
+                tcp_direct_bytes_ = 0;
+                adopted_uplink_error_ = true;
+                out_fatal_err = true;
+                pipe_.clear_and_release();
+                return;
+            }
         }
         out_need_write_poll = true;
         return;
@@ -747,13 +792,22 @@ void MieruSession::drain_adopted_uplink_rx_locked(bool from_writable_event,
                 continue;
             }
             if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-                for (size_t k = iov_idx; k < tcp_direct_iov_cnt_; ++k) {
-                    if (tcp_direct_iov_[k].iov_len > 0) {
-                        pipe_.push_back(
-                            static_cast<const uint8_t*>(
-                                tcp_direct_iov_[k].iov_base),
-                            tcp_direct_iov_[k].iov_len);
+                try {
+                    for (size_t k = iov_idx; k < tcp_direct_iov_cnt_; ++k) {
+                        if (tcp_direct_iov_[k].iov_len > 0) {
+                            pipe_.push_back(
+                                static_cast<const uint8_t*>(
+                                    tcp_direct_iov_[k].iov_base),
+                                tcp_direct_iov_[k].iov_len);
+                        }
                     }
+                } catch (...) {
+                    tcp_direct_iov_cnt_ = 0;
+                    tcp_direct_bytes_ = 0;
+                    adopted_uplink_error_ = true;
+                    out_fatal_err = true;
+                    pipe_.clear_and_release();
+                    break;
                 }
                 tcp_direct_iov_cnt_ = 0;
                 tcp_direct_bytes_ = 0;

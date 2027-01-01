@@ -23,7 +23,8 @@ class MieruLink : public std::enable_shared_from_this<MieruLink> {
 #endif
 public:
     static constexpr size_t kMaxUdpTxBatch = 8;
-    using UserDirGetterFn = const UserDirectory* (*)(void*) noexcept;
+    using UserDirGetterFn =
+        std::shared_ptr<const UserDirectory> (*)(void*) noexcept;
 
     struct TcpSegmentSpec {
         const m::UserHintHasher* hint{nullptr};
@@ -346,7 +347,9 @@ private:
 
     void close_wake_pipe() noexcept;
 
-    void close_link_locked_fd() noexcept;
+    void interrupt_carrier_fd() noexcept;
+
+    void reap_carrier_fd_after_reader() noexcept;
 
     void schedule_session_timer_locked(MieruSession& sess, int64_t now_ns);
 
@@ -360,7 +363,7 @@ private:
         std::string email;
         std::string username;
         m::UserHintHasher hint;
-        std::shared_ptr<void> generation;
+        std::weak_ptr<void> generation;
         std::shared_ptr<const WindowKeyEntry> key_entry;
         std::shared_ptr<UserWindowKeyCache> key_cache;
         UnifiedMeta meta;
@@ -504,8 +507,10 @@ private:
     m::MicroTimerHeap timer_heap_;
     uint64_t next_timer_token_{1};
 
+    std::mutex fd_lifecycle_mu_;
     std::mutex reader_join_mu_;
     std::mutex wake_pipe_mu_;
+    bool reader_started_{false};
     CompactThread reader_thread_;
 };
 

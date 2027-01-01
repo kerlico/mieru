@@ -46,6 +46,18 @@ bool parse_traffic_pattern(const json& settings, MieruTrafficPattern& out,
     out = MieruTrafficPattern{};
     if (!settings.is_object()) return true;
 
+    if (settings.contains("noncePrefix") &&
+        !settings["noncePrefix"].is_null() &&
+        !settings["noncePrefix"].is_string()) {
+        error = "noncePrefix must be a string";
+        return false;
+    }
+    if (settings.contains("noncePrefixHex") &&
+        !settings["noncePrefixHex"].is_null() &&
+        !settings["noncePrefixHex"].is_string()) {
+        error = "noncePrefixHex must be a string";
+        return false;
+    }
     const std::string prefix = str(settings, "noncePrefix");
     const std::string prefix_hex = str(settings, "noncePrefixHex");
     if (!prefix.empty() && !prefix_hex.empty()) {
@@ -69,6 +81,12 @@ bool parse_traffic_pattern(const json& settings, MieruTrafficPattern& out,
         has_prefix = true;
     }
 
+    if (settings.contains("nonceType") &&
+        !settings["nonceType"].is_null() &&
+        !settings["nonceType"].is_string()) {
+        error = "nonceType must be random, printable, or fixed";
+        return false;
+    }
     const std::string ntype = str(settings, "nonceType");
     if (ntype.empty()) {
         out.nonce.type = has_prefix ? mieru::NonceType::Fixed
@@ -91,7 +109,19 @@ bool parse_traffic_pattern(const json& settings, MieruTrafficPattern& out,
 
     if (settings.contains("lowEntropyMode")) {
         const auto& v = settings["lowEntropyMode"];
-        if (v.is_number_integer() || v.is_number_unsigned()) {
+        if (v.is_number_unsigned()) {
+            const uint64_t m = v.get<uint64_t>();
+            switch (m) {
+                case 0: out.low_entropy_mode = 0; break;
+                case 1: case 32: out.low_entropy_mode = 1; break;
+                case 2: case 40: out.low_entropy_mode = 2; break;
+                case 3: case 48: out.low_entropy_mode = 3; break;
+                case 4: case 56: out.low_entropy_mode = 4; break;
+                default:
+                    error = "lowEntropyMode must be 0, 1/32, 2/40, 3/48, or 4/56";
+                    return false;
+            }
+        } else if (v.is_number_integer()) {
             const int64_t m = v.get<int64_t>();
             switch (m) {
                 case 0: out.low_entropy_mode = 0; break;
@@ -127,16 +157,24 @@ bool parse_traffic_pattern(const json& settings, MieruTrafficPattern& out,
 
     if (settings.contains("lowEntropyPaddingBit")) {
         const auto& v = settings["lowEntropyPaddingBit"];
-        if (!v.is_number_integer() && !v.is_number_unsigned()) {
+        if (v.is_number_unsigned()) {
+            const uint64_t b = v.get<uint64_t>();
+            if (b > 1) {
+                error = "lowEntropyPaddingBit must be 0 or 1";
+                return false;
+            }
+            out.low_entropy_padding_bit = static_cast<uint8_t>(b);
+        } else if (v.is_number_integer()) {
+            const int64_t b = v.get<int64_t>();
+            if (b != 0 && b != 1) {
+                error = "lowEntropyPaddingBit must be 0 or 1";
+                return false;
+            }
+            out.low_entropy_padding_bit = static_cast<uint8_t>(b);
+        } else {
             error = "lowEntropyPaddingBit must be 0 or 1";
             return false;
         }
-        const int64_t b = v.get<int64_t>();
-        if (b != 0 && b != 1) {
-            error = "lowEntropyPaddingBit must be 0 or 1";
-            return false;
-        }
-        out.low_entropy_padding_bit = static_cast<uint8_t>(b);
     }
 
     const bool default_expand =
@@ -160,11 +198,15 @@ std::unique_ptr<InboundNode> make_inbound(const InboundSpec& spec, Outbound& out
     for (const auto& account : spec.accounts) {
         auto username = str(account.fields, "username", "user");
         auto password = str(account.fields, "password", "pass");
+        if (password.empty()) password = account.password;
         if (username.empty() || password.empty()) {
             error = "every user needs username and password";
             return nullptr;
         }
-        inbound->add_user({account.email, username, password});
+        if (!inbound->add_user({account.email, username, password})) {
+            error = "duplicate mieru username";
+            return nullptr;
+        }
     }
     if (!inbound->listen(spec.listen, spec.port, transport(spec.settings), mtu)) {
         error = "listen failed";

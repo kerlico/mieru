@@ -28,6 +28,8 @@ MieruLink::MieruLink(Role role, bool is_tcp, int fd, uint16_t mtu, PeerKey defau
     } else {
         set_nonblocking(fd, true);
         if (::pipe(wake_pipe_) == 0) {
+            (void)::fcntl(wake_pipe_[0], F_SETFD, FD_CLOEXEC);
+            (void)::fcntl(wake_pipe_[1], F_SETFD, FD_CLOEXEC);
             set_nonblocking(wake_pipe_[0], true);
             set_nonblocking(wake_pipe_[1], true);
         }
@@ -37,15 +39,18 @@ MieruLink::MieruLink(Role role, bool is_tcp, int fd, uint16_t mtu, PeerKey defau
 MieruLink::~MieruLink() {
     shutdown_and_join();
     // The reader holds self until its loop exits. If it drops the last
-    // reference, it detaches instead of joining and still owns the pipe.
+    // reference, it detaches instead of joining and still owns the descriptors.
+    reap_carrier_fd_after_reader();
     close_wake_pipe();
 }
 
 void MieruLink::shutdown_and_join() {
     close_link();
     CompactThread rt;
+    bool was_started = false;
     {
         std::lock_guard<std::mutex> jlock(reader_join_mu_);
+        was_started = reader_started_;
         if (reader_thread_.joinable()) {
             if (reader_thread_.is_current_thread()) {
                 reader_thread_.detach();
@@ -57,6 +62,10 @@ void MieruLink::shutdown_and_join() {
     if (rt.joinable()) {
         rt.join();
         // Only the joining caller knows the reader has stopped polling.
+        reap_carrier_fd_after_reader();
+        close_wake_pipe();
+    } else if (!was_started) {
+        reap_carrier_fd_after_reader();
         close_wake_pipe();
     }
 }
@@ -85,6 +94,7 @@ void MieruLink::start() {
     } else {
         reader_thread_ = CompactThread([self]() { self->udp_reactor_loop(); });
     }
+    reader_started_ = true;
 }
 
 bool MieruLink::has_open_sessions() {
@@ -266,8 +276,8 @@ MieruLink::SendStatus MieruLink::send_wire_segment(
 
 void MieruLink::close_link() {
     if (!alive_.exchange(false, std::memory_order_acq_rel)) return;
-    udp_tx_fatal_.store(true, std::memory_order_relaxed);
-    close_link_locked_fd();
+    udp_tx_fatal_.store(true, std::memory_order_release);
+    interrupt_carrier_fd();
     signal_wake_pipe();
 
     // Wake any UDP slot waiters cleanly.
@@ -284,16 +294,6 @@ void MieruLink::close_link() {
         }
         udp_slot_cv_.notify_all();
     }
-#if defined(__linux__) && KERLICO_HAS_LINUX_IO_URING
-    {
-        std::lock_guard<std::mutex> slock(udp_socket_send_mu_);
-        // Closing `ring_fd_` inside `shutdown()` synchronously drains all
-        // kernel `SENDMSG_ZC` page refs BEFORE `udp_zc_slabs_.clear()`
-        // releases `RefWireSlabHandle`s back to `wire_slab_pool_`.
-        udp_tx_uring_.shutdown();
-        udp_zc_slabs_.clear();
-    }
-#endif
     wire_slab_pool_->clear_and_release();
 
     std::vector<std::shared_ptr<MieruSession>> live;
@@ -336,7 +336,7 @@ void MieruLink::signal_wake_pipe() noexcept {
     std::lock_guard<std::mutex> plock(wake_pipe_mu_);
     if (wake_pipe_[1] >= 0) {
         const uint8_t b = 1;
-        (void)::write(wake_pipe_[1], &b, 1);
+        while (::write(wake_pipe_[1], &b, 1) < 0 && errno == EINTR) {}
     }
 }
 
@@ -364,12 +364,37 @@ void MieruLink::close_wake_pipe() noexcept {
     }
 }
 
-void MieruLink::close_link_locked_fd() noexcept {
-    const int fd = fd_.exchange(-1, std::memory_order_acq_rel);
+void MieruLink::interrupt_carrier_fd() noexcept {
+    std::lock_guard<std::mutex> flock(fd_lifecycle_mu_);
+    const int fd = fd_.load(std::memory_order_relaxed);
+    if (fd >= 0) {
+        (void)::shutdown(fd, SHUT_RDWR);
+    }
+}
+
+void MieruLink::reap_carrier_fd_after_reader() noexcept {
+    std::unique_lock<std::mutex> slock(is_tcp_ ? send_mutex_
+                                               : udp_socket_send_mu_);
+#if defined(__linux__) && KERLICO_HAS_LINUX_IO_URING
+    if (!is_tcp_) {
+        // Closing `ring_fd_` inside `shutdown()` synchronously drains all
+        // kernel `SENDMSG_ZC` page refs before `udp_zc_slabs_.clear()`
+        // releases `RefWireSlabHandle`s back to `wire_slab_pool_`.
+        udp_tx_uring_.shutdown();
+        udp_zc_slabs_.clear();
+    }
+#endif
+    int fd = -1;
+    {
+        std::lock_guard<std::mutex> flock(fd_lifecycle_mu_);
+        fd = fd_.exchange(-1, std::memory_order_acq_rel);
+    }
     if (fd >= 0) {
         (void)::shutdown(fd, SHUT_RDWR);
         (void)::close(fd);
     }
+    slock.unlock();
+    wire_slab_pool_->clear_and_release();
 }
 
 void MieruLink::schedule_session_timer_locked(MieruSession& sess, int64_t now_ns) {
@@ -433,8 +458,8 @@ std::optional<MieruLink::DiscoveredAccount> MieruLink::discover_first(uint32_t p
                     auto meta = parse_unified_meta(plain, m::METADATA_LEN);
                     if (!meta.has_value()) return std::nullopt;
                     return DiscoveredAccount{"", bound_username_, bound_hint_,
-                                             nullptr, entry, client_key_cache_,
-                                             *meta};
+                                             std::weak_ptr<void>{}, entry,
+                                             client_key_cache_, *meta};
                 }
             }
             return std::nullopt;
@@ -445,12 +470,12 @@ std::optional<MieruLink::DiscoveredAccount> MieruLink::discover_first(uint32_t p
         }
         auto meta = parse_unified_meta(plain, m::METADATA_LEN);
         if (!meta.has_value()) return std::nullopt;
-        return DiscoveredAccount{"", bound_username_, bound_hint_, nullptr,
-                                 client_key_entry_, client_key_cache_,
-                                 *meta};
+        return DiscoveredAccount{"", bound_username_, bound_hint_,
+                                 std::weak_ptr<void>{}, client_key_entry_,
+                                 client_key_cache_, *meta};
     }
 
-    const UserDirectory* dir =
+    const auto dir =
         get_user_dir_fn_ ? get_user_dir_fn_(user_dir_ctx_) : nullptr;
     if (!dir || dir->empty()) return std::nullopt;
     auto hit = dir->discover(peer_ip_hash32, nonce, sealed_meta);

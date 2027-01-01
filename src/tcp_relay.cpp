@@ -38,6 +38,7 @@ public:
     bool start() {
         if (::pipe(wake_pipe_) != 0) return false;
         for (int fd : wake_pipe_) {
+            (void)::fcntl(fd, F_SETFD, FD_CLOEXEC);
             const int flags = ::fcntl(fd, F_GETFL, 0);
             if (flags < 0 || ::fcntl(fd, F_SETFL, flags | O_NONBLOCK) != 0) return false;
         }
@@ -186,6 +187,7 @@ private:
 #if defined(__APPLE__) || defined(__FreeBSD__)
         kq_fd_ = ::kqueue();
         if (kq_fd_ < 0) return false;
+        (void)::fcntl(kq_fd_, F_SETFD, FD_CLOEXEC);
         struct kevent ev{};
         EV_SET(&ev, static_cast<uintptr_t>(wake_pipe_[0]), EVFILT_READ,
                EV_ADD | EV_ENABLE | EV_CLEAR, 0, 0, nullptr);
@@ -516,7 +518,8 @@ private:
         auto* found = entries_.find(id);
         if (!found || !*found) return;
         Entry& e = **found;
-        if (!e.sess || e.sess->is_closed() || e.sess->is_aborted()) {
+        if (!e.sess || e.sess->is_closed() || e.sess->is_aborted() ||
+            !e.sess->is_user_current()) {
             close_entry(id, false);
             return;
         }
@@ -614,7 +617,8 @@ private:
         auto* found = entries_.find(id);
         if (!found || !*found) return;
         Entry& e = **found;
-        if (!e.sess || e.sess->is_closed() || e.sess->is_aborted()) {
+        if (!e.sess || e.sess->is_closed() || e.sess->is_aborted() ||
+            !e.sess->is_user_current()) {
             close_entry(id, false);
             return;
         }
@@ -646,6 +650,7 @@ private:
             if (!e) continue;
             if (stopping_.load(std::memory_order_acquire) || !e->sess ||
                 e->sess->is_closed() || e->sess->is_aborted() ||
+                !e->sess->is_user_current() ||
                 e->sess->has_adopted_uplink_error()) {
                 const int cfd = e->sess ? e->sess->detach_adopted_fd() : e->fd;
                 if (cfd >= 0) {
@@ -667,6 +672,7 @@ private:
             if (!found || !*found) continue;
             Entry& e = **found;
             if (!e.sess || e.sess->is_closed() || e.sess->is_aborted() ||
+                !e.sess->is_user_current() ||
                 e.sess->has_adopted_uplink_error() ||
                 e.sess->is_both_directions_closed()) {
                 close_entry(op.id, false);
@@ -719,7 +725,8 @@ private:
             auto* found = entries_.find(ids[i]);
             if (!found || !*found) continue;
             Entry& e = **found;
-            if (!e.sess || e.sess->is_closed() || e.sess->is_aborted()) {
+            if (!e.sess || e.sess->is_closed() || e.sess->is_aborted() ||
+                !e.sess->is_user_current()) {
                 close_entry(ids[i], false);
                 continue;
             }
@@ -1382,6 +1389,7 @@ private:
                 entries_.for_each([&](uint64_t id, std::unique_ptr<Entry>& ep) {
                     if (!ep || !ep->sess || ep->sess->is_closed() ||
                         ep->sess->is_aborted() ||
+                        !ep->sess->is_user_current() ||
                         ep->sess->is_both_directions_closed() ||
                         post_ns - ep->last_activity_ns->load(
                                       std::memory_order_relaxed) >=

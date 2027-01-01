@@ -116,7 +116,7 @@ void MieruSession::acknowledge_tx(uint32_t unack, uint16_t peer_win, int64_t now
     const auto now_tp = ns_to_steady(now_ns);
     bool acked_any = false;
     size_t acked_wire_bytes = 0;
-    int64_t best_rtt_us = 0;
+    int64_t best_rtt_us = -1;
     m::UdpBbr::SendStamp latest_stamp{};
     bool have_stamp = false;
 
@@ -130,7 +130,7 @@ void MieruSession::acknowledge_tx(uint32_t unack, uint16_t peer_win, int64_t now
                 const int64_t elapsed_us =
                     std::max<int64_t>(1, (now_ns - f.sent_at_ns) / 1'000LL);
                 update_rtt_tx_locked(elapsed_us);
-                if (best_rtt_us == 0 || elapsed_us < best_rtt_us) {
+                if (best_rtt_us < 0 || elapsed_us < best_rtt_us) {
                     best_rtt_us = elapsed_us;
                 }
             }
@@ -163,7 +163,7 @@ void MieruSession::acknowledge_tx(uint32_t unack, uint16_t peer_win, int64_t now
     } else if (peer_win > 0 && tx_waiters_ > 0) {
         tx_cv_.notify_all();
     }
-    if (tx_reactor_paused_.load(std::memory_order_relaxed)) {
+    if (tx_reactor_paused_.load(std::memory_order_relaxed) && peer_window_ > 0) {
         const size_t effective_win = std::max<size_t>(
             1, std::min<size_t>(peer_window_, bbr_.cwnd_segments()));
         if (flights_.size() < effective_win) {
@@ -247,7 +247,10 @@ std::optional<int64_t> MieruSession::compute_next_deadline_ns(int64_t now_ns) {
         if (tlp_armed_ && tlp_deadline_ns_ > 0) {
             best = std::min(best, tlp_deadline_ns_);
         }
-        if (peer_window_ == 0 && tx_waiters_ > 0 && !closing_) {
+        if (peer_window_ == 0 &&
+            (tx_waiters_ > 0 ||
+             tx_reactor_paused_.load(std::memory_order_relaxed)) &&
+            !closing_) {
             best = std::min<int64_t>(best, last_zw_probe_ns_ + 300'000'000LL);
         }
         if (role_ == Role::Client && !closing_ && flights_.empty()) {
@@ -498,11 +501,14 @@ void MieruSession::on_segment(const UnifiedMeta& meta, const uint8_t* payload,
         bool reply_close = false;
         bool need_gap_ack = false;
         bool both_closed = false;
+        const bool quota_close = (meta.status == kStatusQuotaExhausted);
+        // Compute grace duration before locking rx_mu_ so rx_mu_ and tx_mu_ never nest.
+        const int64_t close_grace_ns =
+            (!is_tcp_ && !quota_close) ? remote_close_grace_ns() : 0;
         {
             std::lock_guard<std::mutex> lock(rx_mu_);
             const uint32_t target_seq =
                 remote_close_target_seq_rx_locked(meta.sequence);
-            const bool quota_close = (meta.status == kStatusQuotaExhausted);
             if (is_tcp_ || quota_close ||
                 (m::seq32_le(target_seq, next_recv_) && held_.empty())) {
                 pending_remote_close_seq_.reset();
@@ -511,7 +517,7 @@ void MieruSession::on_segment(const UnifiedMeta& meta, const uint8_t* payload,
                 reply_close = true;
             } else {
                 if (!pending_remote_close_seq_.has_value()) {
-                    remote_close_deadline_ns_ = now_ns + remote_close_grace_ns();
+                    remote_close_deadline_ns_ = now_ns + close_grace_ns;
                 }
                 pending_remote_close_seq_ = target_seq;
                 need_gap_ack = true;
@@ -586,6 +592,7 @@ void MieruSession::on_segment(const UnifiedMeta& meta, const uint8_t* payload,
                     } else {
                         inflight_bytes_ = 0;
                     }
+                    f0.wire_slab.reset();
                     tx_slab_pool_.recycle(std::move(f0.payload));
                 }
                 rearm_tlp_tx_locked(now_ns);
@@ -613,28 +620,47 @@ void MieruSession::on_segment(const UnifiedMeta& meta, const uint8_t* payload,
         if (!is_tcp_) {
             const uint32_t cur_next =
                 atomic_next_recv_.load(std::memory_order_acquire);
-            const bool early_client_seq1 =
+            const bool pending_client_open =
                 role_ == Role::Client &&
-                !open_resp_received_.load(std::memory_order_acquire) &&
-                cur_next == 0 && meta.sequence == 1 &&
+                !open_resp_received_.load(std::memory_order_acquire);
+            if (pending_client_open && cur_next == 0 && meta.sequence == 0) {
+                // Sequence 0 on UDP server-to-client belongs to OpenSessionResponse.
+                return;
+            }
+            const bool early_client_data =
+                pending_client_open && cur_next == 0 && meta.sequence > 0 &&
+                meta.sequence <= kDefaultWindow &&
                 (meta.protocol == m::DataServerToClient ||
                  meta.protocol == m::DataServerToClientLowEntropy);
-            if (!early_client_seq1) {
+            if (!early_client_data) {
                 const uint32_t fwd_off = meta.sequence - cur_next;
                 const uint32_t back_dist = cur_next - meta.sequence;
                 if (fwd_off >= kDefaultWindow && back_dist > kDefaultWindow) {
                     return;
                 }
             }
-            if (role_ == Role::Client &&
-                !open_resp_received_.load(std::memory_order_acquire) &&
+            if (pending_client_open &&
                 (meta.protocol == m::DataServerToClient ||
                  meta.protocol == m::DataServerToClientLowEntropy)) {
                 {
                     std::lock_guard<std::mutex> lock(rx_mu_);
-                    if (next_recv_ == 0 && meta.sequence == 1) {
+                    if (next_recv_ == 0 && meta.sequence > 0 &&
+                        meta.sequence <= kDefaultWindow) {
+                        // OpenSessionResponse carries 0 payload bytes at sequence 0;
+                        // advance past sequence 0 even when segments 1..N arrive reordered.
                         next_recv_ = 1;
-                        atomic_next_recv_.store(1, std::memory_order_release);
+                        m::PacketBuf ready;
+                        while (held_.pop_ready(next_recv_, ready)) {
+                            if (!ready.empty()) {
+                                append_to_reader_or_pipe_rx_locked(
+                                    ready.data.get(), ready.size);
+                            }
+                            rx_slab_pool_.recycle(std::move(ready));
+                            ++next_recv_;
+                        }
+                        atomic_next_recv_.store(next_recv_,
+                                                std::memory_order_release);
+                        refresh_advertised_window_locked();
                     }
                 }
                 open_status_.store(0, std::memory_order_relaxed);
@@ -642,11 +668,15 @@ void MieruSession::on_segment(const UnifiedMeta& meta, const uint8_t* payload,
                     std::lock_guard<std::mutex> lock(tx_mu_);
                     Flight f0;
                     if (flights_.erase(0, &f0)) {
+                        atomic_flight_count_.store(
+                            static_cast<uint32_t>(flights_.size()),
+                            std::memory_order_release);
                         if (inflight_bytes_ >= f0.wire_bytes) {
                             inflight_bytes_ -= f0.wire_bytes;
                         } else {
                             inflight_bytes_ = 0;
                         }
+                        f0.wire_slab.reset();
                         tx_slab_pool_.recycle(std::move(f0.payload));
                     }
                     rearm_tlp_tx_locked(now_ns);
@@ -857,7 +887,10 @@ void MieruSession::on_timer_fired(int64_t now_ns) {
             } else if (closing_ && close_req_sent_ && flights_.empty()) {
                 finalize_close = true;
             }
-            if (peer_window_ == 0 && tx_waiters_ > 0 && !closing_ &&
+            if (peer_window_ == 0 &&
+                (tx_waiters_ > 0 ||
+                 tx_reactor_paused_.load(std::memory_order_relaxed)) &&
+                !closing_ &&
                 now_ns - last_zw_probe_ns_ >= 300'000'000LL) {
                 last_zw_probe_ns_ = now_ns;
                 send_zw_probe = true;
@@ -916,18 +949,24 @@ void MieruSession::on_timer_fired(int64_t now_ns) {
             // emit a single Tail Loss Probe without penalizing consecutive RTO count.
             if (due.empty() && !finalize_close && !give_up && tlp_armed_ &&
                 now_ns >= tlp_deadline_ns_) {
-                tlp_armed_ = false;
                 uint32_t top_seq = 0;
                 if (Flight* top = flights_.highest_occupied(&top_seq);
                     top && top->protocol != m::CloseSessionRequest &&
                     !top->tlp_probed) {
                     m::PacketBuf probe_pay;
                     if (materialize_retx_payload_tx_locked(*top, probe_pay)) {
+                        tlp_armed_ = false;
+                        tlp_deadline_ns_ = 0;
                         top->tlp_probed = true;
                         due.push_back(RetxItem{top_seq, top->protocol,
                                                top->fragment,
                                                std::move(probe_pay)});
+                    } else {
+                        tlp_deadline_ns_ = now_ns + 1'000'000LL;
                     }
+                } else {
+                    tlp_armed_ = false;
+                    tlp_deadline_ns_ = 0;
                 }
             }
         }

@@ -229,6 +229,9 @@ void MieruLink::tcp_reader_loop() {
         if (!has_recv_dir) {
             return std::chrono::steady_clock::now() < first_deadline;
         }
+        if (role_ == Role::Server && bound_gen.expired()) {
+            return false;
+        }
         const bool any_open =
             open_session_count_.load(std::memory_order_relaxed) > 0 ||
             has_open_sessions();
@@ -241,6 +244,9 @@ void MieruLink::tcp_reader_loop() {
     };
 
     while (is_alive()) {
+        if (role_ == Role::Server && has_recv_dir && bound_gen.expired()) {
+            break;
+        }
         // Read ahead only after the first frame establishes the receive state.
         if (has_recv_dir) [[likely]] {
 #ifdef MSG_DONTWAIT
@@ -370,6 +376,7 @@ void MieruLink::tcp_reader_loop() {
                             if (cslot.sess &&
                                 cslot.sid == pmeta.session_id &&
                                 !cslot.sess->is_closed() &&
+                                cslot.sess->is_user_current() &&
                                 cslot.sess->key_equals(
                                     bound_key_entry->key)) [[likely]] {
                                 raw_sess = cslot.sess.get();
@@ -529,6 +536,7 @@ void MieruLink::tcp_reader_loop() {
                                      (kTcpCacheSlots - 1)];
             if (cslot.sess && cslot.sid == meta.session_id &&
                 !cslot.sess->is_closed() &&
+                cslot.sess->is_user_current() &&
                 cslot.sess->key_equals(bound_key_entry->key)) [[likely]] {
                 raw_sess = cslot.sess.get();
                 if (!tcp_batch_dirty.empty() &&
@@ -571,6 +579,7 @@ void MieruLink::tcp_reader_loop() {
     flush_tcp_dirty();
     clear_sess_cache();
     close_link();
+    reap_carrier_fd_after_reader();
 }
 
 }  // namespace kerlico::mieru_internal

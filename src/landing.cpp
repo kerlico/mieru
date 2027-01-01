@@ -24,6 +24,7 @@ int dial_carrier_socket(const std::string& ip, uint16_t port, Transport transpor
     const int socktype = (transport == Transport::Tcp) ? SOCK_STREAM : SOCK_DGRAM;
     const int fd = ::socket(family, socktype, 0);
     if (fd < 0) return -1;
+    (void)::fcntl(fd, F_SETFD, FD_CLOEXEC);
     PendingSocket pending(fd);
     set_socket_common(fd, transport == Transport::Tcp);
 
@@ -33,8 +34,25 @@ int dial_carrier_socket(const std::string& ip, uint16_t port, Transport transpor
         const int rc = ::connect(fd, reinterpret_cast<const sockaddr*>(&ss), ss_len);
         if (rc < 0) {
             if (errno != EINPROGRESS) return -1;
-            struct pollfd pfd{fd, POLLOUT, 0};
-            if (::poll(&pfd, 1, 5000) <= 0) return -1;
+            const auto deadline =
+                std::chrono::steady_clock::now() + std::chrono::milliseconds(5000);
+            for (;;) {
+                const auto now = std::chrono::steady_clock::now();
+                if (now >= deadline) return -1;
+                int rem_ms = static_cast<int>(
+                    std::chrono::duration_cast<std::chrono::milliseconds>(
+                        deadline - now)
+                        .count());
+                if (rem_ms <= 0) rem_ms = 1;
+                struct pollfd pfd{fd, POLLOUT, 0};
+                const int pr = ::poll(&pfd, 1, rem_ms);
+                if (pr < 0) {
+                    if (errno == EINTR) continue;
+                    return -1;
+                }
+                if (pr == 0) return -1;
+                break;
+            }
             int so_err = 0;
             socklen_t err_len = sizeof(so_err);
             if (::getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &err_len) < 0 ||
